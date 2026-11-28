@@ -32,7 +32,8 @@ pub use ratv_mrp::proto::{AudioFormat, Command, LanguageOption};
 pub use ratv_mrp::proto::{repeat_mode::Enum as RepeatMode, shuffle_mode::Enum as ShuffleMode};
 pub use ratv_mrp::{
     Artwork, Chapter, Envelope, LanguageType, MediaSubType, MediaType, NowPlaying, OutputDevice,
-    PlaybackState, QueueItem, SubtitleState, Volume, cocoa_time, four_cc,
+    PlaybackState, QueueItem, SubtitleState, Volume, chapter_index, cocoa_time, four_cc,
+    language_index, next_chapter_start, previous_chapter_start,
 };
 use ratv_mrp::{
     Fields, NowPlayingState, Payload, VolumeState, encode, encode_type, frames, messages, proto,

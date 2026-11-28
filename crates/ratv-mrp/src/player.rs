@@ -28,8 +28,9 @@ const AUTO_LANGUAGE: &str = "__AUTO__";
 const MAX_PLAYBACK_SPEED: f32 = 2.0;
 
 impl LanguageOption {
-    /// True for automatic subtitles: the device shows them only when needed,
-    /// for example when the audio is not in the device language. Tag `__AUTO__`.
+    /// True for an automatic option (tag `__AUTO__`). The device shows
+    /// automatic subtitles only when needed, for example when the audio is
+    /// not in the device language.
     #[must_use]
     pub fn is_auto(&self) -> bool {
         self.language_tag() == AUTO_LANGUAGE
@@ -284,24 +285,16 @@ impl NowPlaying {
         )
     }
 
-    /// Start of the chapter after `position` seconds.
+    /// Start of the chapter after `position` seconds, see [`next_chapter_start`].
     #[must_use]
     pub fn next_chapter_start(&self, position: f64) -> Option<f64> {
-        // Small margin, so a seek to a chapter start does not count as before it.
-        self.chapters
-            .iter()
-            .filter_map(|c| c.start)
-            .find(|&s| s > position + 1.0)
+        next_chapter_start(&self.chapters, position)
     }
 
-    /// Start of the current chapter, or of the previous one in the first 3 s of a chapter.
+    /// Start of the current or previous chapter, see [`previous_chapter_start`].
     #[must_use]
     pub fn previous_chapter_start(&self, position: f64) -> Option<f64> {
-        self.chapters
-            .iter()
-            .filter_map(|c| c.start)
-            .take_while(|&s| s < position - 3.0)
-            .last()
+        previous_chapter_start(&self.chapters, position)
     }
 
     /// True if subtitles are set to automatic, see [`LanguageOption::is_auto`].
@@ -312,48 +305,26 @@ impl NowPlaying {
             .is_some_and(LanguageOption::is_auto)
     }
 
-    /// Index of the chapter that plays at `position` seconds. Uses the same
-    /// 1 s margin as [`next_chapter_start`](Self::next_chapter_start), so a
-    /// seek to a chapter start counts as in that chapter. Chapters without a
-    /// start are skipped. Expects chapters sorted by start: the result is the
-    /// last chapter before the first one that starts after the margin.
-    /// `None` before the first chapter with a start, or if `position` is NaN.
+    /// Index of the chapter that plays at `position` seconds, see [`chapter_index`].
     #[must_use]
     pub fn chapter_index(&self, position: f64) -> Option<usize> {
-        self.chapters
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| Some((i, c.start?)))
-            .take_while(|&(_, s)| s <= position + 1.0)
-            .last()
-            .map(|(i, _)| i)
+        chapter_index(&self.chapters, position)
     }
 
     /// Index of [`audio_language`](Self::audio_language) in
-    /// [`audio_languages`](Self::audio_languages). The current option often
-    /// differs from its list entry. If it has an identifier, the first entry
-    /// with that identifier. Without an identifier, the first equal entry.
+    /// [`audio_languages`](Self::audio_languages), see [`language_index`].
     #[must_use]
     pub fn audio_language_index(&self) -> Option<usize> {
         language_index(&self.audio_languages, self.audio_language.as_ref()?)
     }
 
     /// Index of [`subtitle_language`](Self::subtitle_language) in
-    /// [`subtitle_languages`](Self::subtitle_languages). For automatic
-    /// subtitles, the first automatic entry. Else as in
-    /// [`audio_language_index`](Self::audio_language_index). Does not use
-    /// [`captions_enabled`](Self::captions_enabled), see
+    /// [`subtitle_languages`](Self::subtitle_languages), see [`language_index`].
+    /// Does not use [`captions_enabled`](Self::captions_enabled), see
     /// [`subtitle_state`](Self::subtitle_state).
     #[must_use]
     pub fn subtitle_language_index(&self) -> Option<usize> {
-        let current = self.subtitle_language.as_ref()?;
-        if current.is_auto() {
-            return self
-                .subtitle_languages
-                .iter()
-                .position(LanguageOption::is_auto);
-        }
-        language_index(&self.subtitle_languages, current)
+        language_index(&self.subtitle_languages, self.subtitle_language.as_ref()?)
     }
 
     /// Subtitle setting. In this order: `None` if
@@ -462,8 +433,61 @@ impl NowPlaying {
     }
 }
 
-/// See [`NowPlaying::audio_language_index`].
-fn language_index(options: &[LanguageOption], current: &LanguageOption) -> Option<usize> {
+/// Index of the chapter that plays at `position` seconds.
+///
+/// Uses the same 1 s margin as [`next_chapter_start`], so a seek to a chapter
+/// start counts as in that chapter. Chapters without a start are skipped.
+/// Expects chapters sorted by start: the result is the last chapter before
+/// the first one that starts after the margin. `None` before the first
+/// chapter with a start, or if `position` is NaN.
+#[must_use]
+pub fn chapter_index(chapters: &[Chapter], position: f64) -> Option<usize> {
+    chapters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| Some((i, c.start?)))
+        .take_while(|&(_, s)| s <= position + 1.0)
+        .last()
+        .map(|(i, _)| i)
+}
+
+/// Start of the first chapter that starts more than 1 s after `position` seconds.
+///
+/// The margin makes a seek to a chapter start count as in that chapter.
+/// Chapters without a start are skipped. Expects chapters sorted by start.
+/// `None` if `position` is NaN.
+#[must_use]
+pub fn next_chapter_start(chapters: &[Chapter], position: f64) -> Option<f64> {
+    chapters
+        .iter()
+        .filter_map(|c| c.start)
+        .find(|&s| s > position + 1.0)
+}
+
+/// Start of the current chapter, or of the previous one in the first 3 s of
+/// a chapter. Chapters without a start are skipped. Expects chapters sorted
+/// by start. `None` if there is no such chapter, or if `position` is NaN.
+#[must_use]
+pub fn previous_chapter_start(chapters: &[Chapter], position: f64) -> Option<f64> {
+    chapters
+        .iter()
+        .filter_map(|c| c.start)
+        .take_while(|&s| s < position - 3.0)
+        .last()
+}
+
+/// Index of `current` in `options`.
+///
+/// The current option the device sends often differs from its list entry.
+/// For an automatic option ([`LanguageOption::is_auto`]), the first automatic
+/// entry, `None` if there is none. Else, if `current` has an identifier, the
+/// first entry with that identifier. Without an identifier, the first equal
+/// entry.
+#[must_use]
+pub fn language_index(options: &[LanguageOption], current: &LanguageOption) -> Option<usize> {
+    if current.is_auto() {
+        return options.iter().position(LanguageOption::is_auto);
+    }
     // An equal entry has the same identifier, so a second search finds nothing.
     current.identifier.as_ref().map_or_else(
         || options.iter().position(|o| o == current),
@@ -1787,7 +1811,7 @@ mod tests {
     }
 
     #[test]
-    fn chapter_index() {
+    fn chapter_index_method() {
         let chapter = |start| Chapter {
             start,
             ..Default::default()
@@ -1829,8 +1853,33 @@ mod tests {
         assert_eq!(np.chapter_index(30.0), None);
     }
 
+    /// The free functions work on slices without a `NowPlaying`.
     #[test]
-    fn language_index() {
+    fn slice_functions() {
+        let chapter = |start| Chapter {
+            start: Some(start),
+            ..Default::default()
+        };
+        let chapters = [chapter(0.0), chapter(60.0), chapter(120.0)];
+        assert_eq!(chapter_index(&chapters, 70.0), Some(1));
+        assert_eq!(next_chapter_start(&chapters, 70.0), Some(120.0));
+        assert_eq!(previous_chapter_start(&chapters, 70.0), Some(60.0));
+        assert_eq!(previous_chapter_start(&chapters, 62.0), Some(0.0));
+        assert_eq!(chapter_index(&[], 70.0), None);
+
+        let sv = LanguageOption {
+            identifier: Some("3".into()),
+            ..language(LanguageType::Legible, "sv")
+        };
+        let auto = language(LanguageType::Legible, AUTO_LANGUAGE);
+        let options = [sv.clone(), auto.clone()];
+        assert_eq!(language_index(&options, &auto), Some(1));
+        assert_eq!(language_index(&options, &sv), Some(0));
+        assert_eq!(language_index(&[], &sv), None);
+    }
+
+    #[test]
+    fn language_index_method() {
         let tagged = |kind, tag: &str, id: &str| LanguageOption {
             identifier: Some(id.into()),
             display_name: Some(tag.to_uppercase()),
@@ -1870,6 +1919,11 @@ mod tests {
         // No match.
         np.audio_language = Some(language(LanguageType::Audible, "de"));
         assert_eq!(np.audio_language_index(), None);
+        // An automatic audio option matches the first automatic entry.
+        np.audio_languages
+            .push(tagged(LanguageType::Audible, AUTO_LANGUAGE, "a"));
+        np.audio_language = Some(tagged(LanguageType::Audible, AUTO_LANGUAGE, "b"));
+        assert_eq!(np.audio_language_index(), Some(2));
 
         let sv = tagged(LanguageType::Legible, "sv", "3");
         let auto = language(LanguageType::Legible, AUTO_LANGUAGE);

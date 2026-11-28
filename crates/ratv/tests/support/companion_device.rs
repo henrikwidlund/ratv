@@ -45,9 +45,12 @@ struct Log {
     /// Does not answer `FetchCurrentNowPlayingInfoEvent`.
     no_now_playing: bool,
     /// Sends a now playing event that cannot be read before the answer to
-    /// `FetchCurrentNowPlayingInfoEvent`, and an empty one before the answer
-    /// to `FetchUserAccountsEvent`.
+    /// `FetchCurrentNowPlayingInfoEvent`, and one before the answer to
+    /// `FetchUserAccountsEvent`, empty unless `late_title`.
     late_now_playing: bool,
+    /// With `late_now_playing`: the event before the answer to
+    /// `FetchUserAccountsEvent` has a title.
+    late_title: bool,
     /// Sends the `SupportedActions` event that answers
     /// `FetchSupportedActionsEvent` only before the answer to
     /// `FetchUserAccountsEvent`, followed by a second one for a screen change.
@@ -503,14 +506,17 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                         send(&mut s, &mut conn, FrameType::E_OPACK, &screen_event(guide)).await;
                     }
                 }
-                if log.lock().unwrap().late_now_playing {
-                    send(
-                        &mut s,
-                        &mut conn,
-                        FrameType::E_OPACK,
-                        &empty_now_playing_event(),
-                    )
-                    .await;
+                let late = {
+                    let log = log.lock().unwrap();
+                    log.late_now_playing.then_some(log.late_title)
+                };
+                if let Some(titled) = late {
+                    let ev = if titled {
+                        now_playing_event("Nocturne", 1)
+                    } else {
+                        empty_now_playing_event()
+                    };
+                    send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
                 }
                 Some(response(xid, &id, |e| {
                     e.dict(2, |e| {

@@ -659,13 +659,6 @@ impl Client {
         self.inner.shared.now_playing_known.load(Ordering::Acquire) == NP_KNOWN
     }
 
-    /// True if [`now_playing`](Self::now_playing) was sent since connect. Its
-    /// first send is the first now playing event that could be read.
-    #[cfg(feature = "mrp")]
-    pub(crate) fn now_playing_sent(&self) -> bool {
-        self.inner.now_playing.has_changed().unwrap_or(false)
-    }
-
     /// True if the Guide button does something on the current screen.
     /// Read when connecting and updated with [`Event::ScreenChanged`].
     /// `None` if the device did not say. Keeps the last value after the

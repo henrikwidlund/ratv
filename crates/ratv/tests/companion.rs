@@ -1622,26 +1622,34 @@ async fn apple_tv_now_playing_wait_ends_at_limit() {
 async fn apple_tv_now_playing_wait_ends_on_data() {
     use ratv::{AppleTv, Endpoints};
 
-    let (creds, controller) = pair().await;
-    let log = Arc::new(Mutex::new(Log {
-        late_now_playing: true,
-        ..Log::default()
-    }));
-    let endpoints = Endpoints {
-        companion: Some(listen(controller, log).await),
-        airplay: None,
-    };
-    let tv = AppleTv::connect(&endpoints, &creds, &options())
-        .await
-        .unwrap();
-    assert!(!tv.now_playing_known());
-    let (known, accounts) = tokio::join!(
-        tv.wait_now_playing_known(Duration::from_secs(2)),
-        tv.accounts()
-    );
-    accounts.unwrap();
-    assert!(known);
-    tv.close().await.unwrap();
+    // An empty first event makes the value known too.
+    for title in [None, Some("Nocturne")] {
+        let (creds, controller) = pair().await;
+        let log = Arc::new(Mutex::new(Log {
+            late_now_playing: true,
+            late_title: title.is_some(),
+            ..Log::default()
+        }));
+        let endpoints = Endpoints {
+            companion: Some(listen(controller, log).await),
+            airplay: None,
+        };
+        let tv = AppleTv::connect(&endpoints, &creds, &options())
+            .await
+            .unwrap();
+        assert!(!tv.now_playing_known());
+        let np = tv.now_playing();
+        assert_eq!(np.borrow().title, None);
+        let (known, accounts) = tokio::join!(
+            tv.wait_now_playing_known(Duration::from_secs(2)),
+            tv.accounts()
+        );
+        accounts.unwrap();
+        assert!(known);
+        // The merged value holds the data once it is known.
+        assert_eq!(np.borrow().title.as_deref(), title);
+        tv.close().await.unwrap();
+    }
 }
 
 /// A handle from a Companion client that was connected on its own.

@@ -43,7 +43,8 @@ pub use envelope::{Envelope, Frames, encode, encode_type, frames};
 pub use error::Error;
 pub use player::{
     Chapter, DEFAULT_PLAYER, LanguageType, MediaSubType, MediaType, NowPlaying, NowPlayingState,
-    PlaybackState, PlayerRef, QueueItem, SubtitleState, cocoa_time, four_cc,
+    PlaybackState, PlayerRef, QueueItem, SubtitleState, chapter_index, cocoa_time, four_cc,
+    language_index, next_chapter_start, previous_chapter_start,
 };
 #[cfg(feature = "opus")]
 pub use voice::VoiceEncoder;

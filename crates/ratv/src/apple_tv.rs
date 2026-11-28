@@ -619,44 +619,44 @@ impl AppleTv {
         self.now_playing.clone()
     }
 
-    /// True if a protocol that is open sent now playing data since it
-    /// connected. Over Companion, the answer to the now playing fetch during
-    /// connect and the first now playing event count, see
-    /// [`companion::Client::now_playing`](crate::companion::Client::now_playing).
-    /// Over MRP, only a change from the empty value counts, so a device that
-    /// plays nothing may never make it true over MRP alone. Then an empty [`now_playing`](Self::now_playing) is not
-    /// known to mean that nothing plays.
+    /// True if [`now_playing`](Self::now_playing) holds data from the
+    /// device. Then an empty value means that nothing plays.
+    ///
+    /// With Companion, the merged value counts: true once it holds the answer
+    /// to the now playing fetch during connect, the first Companion now
+    /// playing event (see
+    /// [`companion::Client::now_playing`](crate::companion::Client::now_playing))
+    /// or a value MRP sent since it connected, while MRP is open. When this
+    /// returns true, a later read of `now_playing` sees that value or a newer
+    /// one. After Companion closes, only a value MRP sent counts.
+    ///
+    /// Over MRP alone, only a change from the empty value counts, so a device
+    /// that plays nothing may never make it true. False when no protocol is
+    /// open.
     #[must_use]
     pub fn now_playing_known(&self) -> bool {
-        // The flag is set just after the send, so the send counts too.
-        self.open_companion()
-            .is_some_and(|c| c.now_playing_known() || c.now_playing_sent())
-            || self.open_mrp().is_some_and(mrp::Client::now_playing_sent)
+        let mrp = self.open_mrp();
+        if let Some(merge) = &self.merge {
+            return (self.open_companion().is_some() || mrp.is_some()) && merge.is_known();
+        }
+        mrp.is_some_and(mrp::Client::now_playing_sent)
     }
 
     /// Waits until [`now_playing_known`](Self::now_playing_known) is true, at
     /// most `limit`. Returns its value. Returns `false` at once if no protocol
     /// is open, and before `limit` if all open protocols close.
     pub async fn wait_now_playing_known(&self, limit: Duration) -> bool {
-        let mut companion = self.open_companion().map(companion::Client::now_playing);
-        let mut mrp = self.open_mrp().map(mrp::Client::now_playing);
-        if companion.is_none() && mrp.is_none() {
+        if self.open_companion().is_none() && self.open_mrp().is_none() {
             return false;
         }
-        if self.now_playing_known() {
-            return true;
+        if let Some(merge) = &self.merge {
+            // Ends with an error when the merge task ends.
+            let mut known = merge.known();
+            let _ = tokio::time::timeout(limit, known.wait_for(|&k| k)).await;
+        } else if let Some(mut rx) = self.open_mrp().map(mrp::Client::now_playing) {
+            // A receiver from the client has the version of its first value.
+            let _ = tokio::time::timeout(limit, rx.changed()).await;
         }
-        let wait = async {
-            let companion = first_send(companion.as_mut());
-            let mrp = first_send(mrp.as_mut());
-            tokio::pin!(companion, mrp);
-            // When one channel closes or is missing, wait for the other one.
-            tokio::select! {
-                r = &mut companion => if r.is_err() { let _ = mrp.await; },
-                r = &mut mrp => if r.is_err() { let _ = companion.await; },
-            }
-        };
-        let _ = tokio::time::timeout(limit, wait).await;
         self.now_playing_known()
     }
 
@@ -1511,16 +1511,6 @@ impl AppleTv {
             return None;
         }
         Some(closed_of(companion, mrp).await)
-    }
-}
-
-/// Returns `Ok` when `rx` has a value that was sent since the client
-/// connected. A receiver from a client has the version of the first value.
-/// Returns `Err` without a receiver or when the channel closes first.
-async fn first_send<T: Send + Sync>(rx: Option<&mut watch::Receiver<T>>) -> Result<(), ()> {
-    match rx {
-        Some(rx) => rx.changed().await.map_err(drop),
-        None => Err(()),
     }
 }
 
