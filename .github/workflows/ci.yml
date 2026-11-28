@@ -48,6 +48,8 @@ jobs:
           for f in "" companion mrp discovery companion,mrp mrp,opus; do
             echo "::group::features '$f'"
             cargo clippy --locked -p ratv --no-default-features --features "$f" --all-targets
+            # Without dev-dependencies, which turn on more tokio and ratv-hap features.
+            cargo check --locked -p ratv --no-default-features --features "$f"
             echo "::endgroup::"
           done
 
@@ -90,7 +92,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests
-        run: cargo test --locked --workspace --all-features
+        run: cargo test --locked --workspace --all-features --no-fail-fast
 
   msrv:
     name: Minimum Rust version

@@ -57,6 +57,9 @@ Describe breaking changes in the PR and explain why they are needed.
     cargo deny check
     cargo fmt --manifest-path fuzz/Cargo.toml --check
     RUSTFLAGS="-D warnings" cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets
+    for f in "" companion mrp discovery companion,mrp mrp,opus; do
+      RUSTFLAGS="-D warnings" cargo check --locked -p ratv --no-default-features --features "$f"
+    done
     ```
     - All checks must pass.
 7. Create a PR against the **main** branch.
