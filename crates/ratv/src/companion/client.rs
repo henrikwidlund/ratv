@@ -67,9 +67,7 @@ struct Inner {
     now_playing: watch::Receiver<NowPlaying>,
     xid: AtomicU32,
     timeout: Duration,
-    /// Requests, one after the other, that timed out while nothing was
-    /// received.
-    silent_timeouts: AtomicU32,
+    silent: SilentTimeouts,
     /// Silent timeouts after which the connection is treated as dead. 0 means never.
     max_silent_timeouts: u32,
     session_id: AtomicU64,
@@ -87,6 +85,17 @@ impl Drop for Inner {
     }
 }
 
+/// Requests that timed out while the device sent nothing.
+#[derive(Debug, Default)]
+struct SilentTimeouts {
+    /// Requests, one after the other, that timed out while nothing was
+    /// received.
+    count: AtomicU32,
+    /// Number of counted timeouts. A request counts only if no other
+    /// timeout was counted since it started, so overlapping requests count once.
+    seq: AtomicU64,
+}
+
 /// Written by clients, read by the background task.
 #[derive(Debug, Default)]
 struct Shared {
@@ -96,6 +105,9 @@ struct Shared {
     reads: AtomicU64,
     /// Last [`Event::ScreenChanged`], see [`to_flag`].
     guide_supported: AtomicU8,
+    /// True after the [`Event::ScreenChanged`] that answers the connect fetch,
+    /// or after the fetch failed. That answer is not sent to `events`.
+    screen_fetch_done: AtomicBool,
     /// Siri on in the device settings, see [`to_flag`].
     siri_enabled: AtomicU8,
     /// Last [`Event::MediaControl`] flags with [`MEDIA_KNOWN`] set, or 0 if unknown.
@@ -210,12 +222,15 @@ impl Shared {
         let _ = flag.compare_exchange(old, new, Ordering::Release, Ordering::Relaxed);
     }
 
-    /// After the now playing fetch: an answer makes the value known, unless
-    /// an event that could not be read came first.
-    fn fetch_answered(&self, answered: bool) {
-        if answered {
+    /// After the connect fetches. An answer to the now playing fetch makes
+    /// the value known, unless an event that could not be read came first.
+    /// Without an answer to the screen fetch, the first screen event is a
+    /// real change, so it is sent.
+    fn fetches_answered(&self, now_playing: bool, screen: bool) {
+        if now_playing {
             self.set_now_playing(NP_UNKNOWN, NP_KNOWN);
         }
+        self.screen_fetch_done.fetch_or(!screen, Ordering::Relaxed);
     }
 
     /// Locks the outbox. A panic while locked cannot leave it invalid.
@@ -301,13 +316,13 @@ impl Client {
         );
         let client = Self {
             inner: Arc::new(Inner {
-                shared,
+                shared: shared.clone(),
                 link,
                 events: events.downgrade(),
                 now_playing,
                 xid: AtomicU32::new(rng::u32() >> 16),
                 timeout: options.timeout,
-                silent_timeouts: AtomicU32::new(0),
+                silent: SilentTimeouts::default(),
                 max_silent_timeouts: options.max_silent_timeouts,
                 session_id: AtomicU64::new(0),
                 touch_base: Instant::now(),
@@ -366,7 +381,7 @@ impl Client {
             .and_then(|m| message::siri_enabled(&m));
         tracing::debug!(?siri, "Siri enabled");
         // An `Event::SiriStatus` may have come first. It is newer.
-        let flag = &client.inner.shared.siri_enabled;
+        let flag = &shared.siri_enabled;
         let _ = flag.compare_exchange(0, to_flag(siri), Ordering::Relaxed, Ordering::Relaxed);
         let device = message::session_start_response(&Message::decode(&session?)?)?;
         client.inner.session_id.store(
@@ -374,7 +389,7 @@ impl Client {
             Ordering::Relaxed,
         );
         // If the device sent the now playing event, it came before this reply.
-        client.inner.shared.fetch_answered(playing.is_ok());
+        shared.fetches_answered(playing.is_ok(), actions.is_ok());
         // Older tvOS versions may not support these.
         for (id, result) in [
             ("_touchStart", touch_start),
@@ -450,6 +465,7 @@ impl Client {
         let start = Instant::now();
         let (reply, rx) = oneshot::channel();
         let reads = self.inner.shared.reads.load(Ordering::Relaxed);
+        let seq = self.inner.silent.seq.load(Ordering::Relaxed);
         let queued = self.queue(msg, xid, Some(reply), release)?;
         let reply = match limit {
             Some(limit) => {
@@ -461,11 +477,11 @@ impl Client {
                         return Err(Error::SendTimeout(M::ID));
                     }
                     if count {
-                        self.timed_out(reads);
+                        self.timed_out(reads, seq);
                     }
                     return Err(Error::NoAnswer(M::ID));
                 };
-                self.inner.silent_timeouts.store(0, Ordering::Relaxed);
+                self.inner.silent.count.store(0, Ordering::Relaxed);
                 reply
             }
             None => rx.await,
@@ -495,16 +511,28 @@ impl Client {
     /// Ends the connection after requests, one after the other, time out
     /// while the device sends nothing. TCP keepalive does not run while sent
     /// data waits for acknowledgement, so this finds a device that is gone.
-    fn timed_out(&self, reads_before: u64) {
+    /// `reads_before` and `seq` are the values from the start of the request.
+    /// See [`ClientOptions::max_silent_timeouts`].
+    fn timed_out(&self, reads_before: u64, seq: u64) {
         if self.inner.shared.reads.load(Ordering::Relaxed) != reads_before {
-            self.inner.silent_timeouts.store(0, Ordering::Relaxed);
+            self.inner.silent.count.store(0, Ordering::Relaxed);
             return;
         }
         let max = self.inner.max_silent_timeouts;
         if max == 0 {
             return;
         }
-        let n = self.inner.silent_timeouts.fetch_add(1, Ordering::Relaxed) + 1;
+        // Another timeout was counted after this request started.
+        if self
+            .inner
+            .silent
+            .seq
+            .compare_exchange(seq, seq + 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let n = self.inner.silent.count.fetch_add(1, Ordering::Relaxed) + 1;
         if n >= max {
             tracing::debug!(parent: &self.inner.span, "device sends nothing");
             self.inner.shared.outbox().stalled = true;
@@ -593,6 +621,9 @@ impl Client {
     }
 
     /// Receives device events (media controls, power state, keyboard focus).
+    /// The [`Event::ScreenChanged`] that answers the fetch during connect is
+    /// not sent: it shows the current screen, not a change. Its value is in
+    /// [`guide_supported`](Self::guide_supported).
     ///
     /// A receiver that reads too slowly misses old events and gets `RecvError::Lagged`.
     /// The receiver closes when the connection closes.
@@ -626,6 +657,13 @@ impl Client {
     #[cfg(feature = "mrp")]
     pub(crate) fn now_playing_known(&self) -> bool {
         self.inner.shared.now_playing_known.load(Ordering::Acquire) == NP_KNOWN
+    }
+
+    /// True if [`now_playing`](Self::now_playing) was sent since connect. Its
+    /// first send is the first now playing event that could be read.
+    #[cfg(feature = "mrp")]
+    pub(crate) fn now_playing_sent(&self) -> bool {
+        self.inner.now_playing.has_changed().unwrap_or(false)
     }
 
     /// True if the Guide button does something on the current screen.
@@ -1209,9 +1247,15 @@ fn dispatch(
         Some(MessageType::Event) => {
             if let Some(event) = Event::parse(&msg) {
                 match event {
-                    Event::ScreenChanged { guide_supported } => shared
-                        .guide_supported
-                        .store(to_flag(Some(guide_supported)), Ordering::Relaxed),
+                    Event::ScreenChanged { guide_supported } => {
+                        shared
+                            .guide_supported
+                            .store(to_flag(Some(guide_supported)), Ordering::Relaxed);
+                        // The answer to our fetch: the screen did not change.
+                        if !shared.screen_fetch_done.swap(true, Ordering::Relaxed) {
+                            return;
+                        }
+                    }
                     Event::SiriStatus { enabled } => shared
                         .siri_enabled
                         .store(to_flag(Some(enabled)), Ordering::Relaxed),
@@ -1353,9 +1397,9 @@ mod tests {
         // A fetch that got no answer keeps the value unknown; an answer makes
         // it known.
         let shared = Shared::default();
-        shared.fetch_answered(false);
+        shared.fetches_answered(false, true);
         assert_eq!(shared.now_playing_known.load(Ordering::Relaxed), NP_UNKNOWN);
-        shared.fetch_answered(true);
+        shared.fetches_answered(true, true);
         assert_eq!(shared.now_playing_known.load(Ordering::Relaxed), NP_KNOWN);
 
         // A readable event makes it known and is a change.
@@ -1366,6 +1410,68 @@ mod tests {
         dispatch(FrameType::E_OPACK, event, &shared, &events, &tx);
         assert_eq!(shared.now_playing_known.load(Ordering::Relaxed), NP_KNOWN);
         assert!(rx.has_changed().unwrap());
+    }
+
+    /// `SupportedActions` event.
+    fn screen_event(guide: bool) -> Bytes {
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(3, |e| {
+            e.str("_i").str(event::SUPPORTED_ACTIONS);
+            e.str("_t").int(MessageType::Event as i64);
+            e.str("_c").dict(1, |e| {
+                e.str("GuideSupportedKey").bool(guide);
+            });
+        });
+        out.into()
+    }
+
+    #[test]
+    fn screen_fetch_answer_not_sent() {
+        let shared = Shared::default();
+        let (events, mut rx) = broadcast::channel(4);
+        let (tx, _) = watch::channel(NowPlaying::default());
+        let guide = |shared: &Shared| from_flag(shared.guide_supported.load(Ordering::Relaxed));
+
+        dispatch(
+            FrameType::E_OPACK,
+            screen_event(true),
+            &shared,
+            &events,
+            &tx,
+        );
+        assert_eq!(guide(&shared), Some(true));
+        assert!(rx.try_recv().is_err());
+        dispatch(
+            FrameType::E_OPACK,
+            screen_event(false),
+            &shared,
+            &events,
+            &tx,
+        );
+        assert_eq!(guide(&shared), Some(false));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Event::ScreenChanged {
+                guide_supported: false
+            }
+        );
+
+        // After a failed fetch, the first event is sent.
+        let shared = Shared::default();
+        shared.fetches_answered(true, false);
+        dispatch(
+            FrameType::E_OPACK,
+            screen_event(true),
+            &shared,
+            &events,
+            &tx,
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Event::ScreenChanged {
+                guide_supported: true
+            }
+        );
     }
 
     #[test]
@@ -1386,7 +1492,7 @@ mod tests {
         assert_eq!(state(), NP_UNREADABLE);
         assert!(!rx.has_changed().unwrap());
         // A fetch answer after it does not make the value known.
-        shared.fetch_answered(true);
+        shared.fetches_answered(true, true);
         assert_eq!(state(), NP_UNREADABLE);
 
         // The first event that can be read is a change, also when empty.

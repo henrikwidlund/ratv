@@ -43,11 +43,11 @@ pub use envelope::{Envelope, Frames, encode, encode_type, frames};
 pub use error::Error;
 pub use player::{
     Chapter, DEFAULT_PLAYER, LanguageType, MediaSubType, MediaType, NowPlaying, NowPlayingState,
-    PlaybackState, PlayerRef, QueueItem, cocoa_time, four_cc,
+    PlaybackState, PlayerRef, QueueItem, SubtitleState, cocoa_time, four_cc,
 };
 #[cfg(feature = "opus")]
 pub use voice::VoiceEncoder;
-pub use volume::{OutputDevice, Volume, VolumeState, output_device_uid};
+pub use volume::{OutputDevice, Volume, VolumeState, output_device_uid, own_output_uid};
 
 /// A message that is sent as a payload field of `ProtocolMessage`.
 pub trait Payload: prost::Message + Default {

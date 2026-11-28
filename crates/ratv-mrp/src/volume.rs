@@ -47,6 +47,16 @@ pub fn output_device_uid(info: &DeviceInfoMessage) -> Option<&str> {
     info.cluster_id.as_deref().or(info.device_uid.as_deref())
 }
 
+/// UID of the device itself in output device lists, the same as AirPlay `psi`:
+/// `device_uid`, else `unique_identifier`. It differs from
+/// [`output_device_uid`] when the device is in a group.
+#[must_use]
+pub fn own_output_uid(info: &DeviceInfoMessage) -> Option<&str> {
+    info.device_uid
+        .as_deref()
+        .or(info.unique_identifier.as_deref())
+}
+
 /// Tracks the volume of the connected device from MRP messages.
 #[derive(Debug, Default)]
 pub struct VolumeState {
@@ -78,14 +88,8 @@ impl VolumeState {
     pub fn set_device(&mut self, info: &DeviceInfoMessage) -> bool {
         self.uid = output_device_uid(info).map(str::to_owned);
         // The device itself plays audio only when it leads the group and is no proxy.
-        // Its output UID is `device_uid`, the same as AirPlay `psi`, not `unique_identifier`.
         let own = (info.is_group_leader == Some(true) && info.is_proxy_group_player != Some(true))
-            .then_some((
-                info.device_uid
-                    .as_deref()
-                    .or(info.unique_identifier.as_deref()),
-                info.name.as_str(),
-            ));
+            .then_some((own_output_uid(info), info.name.as_str()));
         let grouped = info
             .grouped_devices
             .iter()
@@ -280,6 +284,20 @@ mod tests {
         assert_eq!(output_device_uid(&info), Some("tv"));
         info.cluster_id = Some("group".into());
         assert_eq!(output_device_uid(&info), Some("group"));
+    }
+
+    #[test]
+    fn own_uid_ignores_cluster() {
+        let mut info = DeviceInfoMessage {
+            unique_identifier: Some("id".into()),
+            cluster_id: Some("group".into()),
+            ..Default::default()
+        };
+        assert_eq!(own_output_uid(&info), Some("id"));
+        info.device_uid = Some("tv".into());
+        assert_eq!(own_output_uid(&info), Some("tv"));
+        info = DeviceInfoMessage::default();
+        assert_eq!(own_output_uid(&info), None);
     }
 
     #[test]

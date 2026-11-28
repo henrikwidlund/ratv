@@ -1184,6 +1184,92 @@ async fn rewind_end_after_failed_skip() {
     assert!(matches!(err, Error::Closed), "{err}");
 }
 
+/// MRP-only `AppleTv` on a new fake device.
+#[cfg(feature = "companion")]
+async fn mrp_tv() -> (Device, ratv::AppleTv) {
+    let device = start_device().await;
+    let endpoints = ratv::Endpoints {
+        companion: None,
+        airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+    };
+    let tv = ratv::AppleTv::connect(&endpoints, &credentials(), &options())
+        .await
+        .unwrap();
+    (device, tv)
+}
+
+/// Only `ChangeRepeatMode` is in the command list, so only `set_repeat` sends.
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn shuffle_and_repeat_need_listed_command() {
+    let (device, tv) = mrp_tv().await;
+    let err = tv.set_shuffle(mrp::ShuffleMode::Songs).await.unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument("shuffle")), "{err}");
+    let err = tv.cycle_shuffle().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument("shuffle")), "{err}");
+    let err = tv.cycle_repeat().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument("repeat")), "{err}");
+    tv.set_repeat(mrp::RepeatMode::All).await.unwrap();
+    tv.close().await.unwrap();
+    assert_eq!(
+        device.log.lock().unwrap().commands,
+        [Command::ChangeRepeatMode as i32]
+    );
+}
+
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn now_playing_known_after_first_state() {
+    let (_device, tv) = mrp_tv().await;
+    assert!(tv.wait_now_playing_known(Duration::from_secs(2)).await);
+    assert!(tv.now_playing_known());
+    tv.close().await.unwrap();
+    assert!(!tv.now_playing_known());
+    assert!(!tv.wait_now_playing_known(Duration::from_secs(1)).await);
+}
+
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn closed_protocol_names_protocol() {
+    use ratv::Protocol;
+
+    let (_device, tv) = mrp_tv().await;
+    let closed = tv.closed_protocol();
+    let close = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tv.mrp().unwrap().close().await.unwrap();
+    };
+    let (closed, ()) = tokio::join!(closed, close);
+    let (protocol, reason) = closed.unwrap();
+    assert_eq!(protocol, Protocol::Mrp);
+    assert!(reason.is_none(), "{reason:?}");
+    // No protocol is open.
+    assert!(tv.closed_protocol().await.is_none());
+    assert!(tv.closed().await.is_none());
+}
+
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn from_clients_uses_given_client() {
+    use ratv::{AppleTv, Protocol};
+
+    let device = start_device().await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    assert_eq!(client.own_output_uid(), Some("UID-1"));
+    let tv = AppleTv::from_clients(None, Some(client), &options()).unwrap();
+    assert!(tv.is_open(Protocol::Mrp));
+    assert!(!tv.is_open(Protocol::Companion));
+    assert!(tv.connect_error(Protocol::Mrp).is_none());
+    tv.pause().await.unwrap();
+    tv.close().await.unwrap();
+    assert_eq!(device.log.lock().unwrap().commands, [Command::Pause as i32]);
+    let err = AppleTv::from_clients(None, None, &options()).unwrap_err();
+    assert!(matches!(err, Error::NoEndpoints), "{err}");
+}
+
 /// Connects to a fake device that sends the command list only with the 404
 /// answer to `SkipForward` or `Stop`.
 #[cfg(feature = "companion")]

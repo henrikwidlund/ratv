@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use ratv_mrp::proto::Command;
-use ratv_mrp::{NowPlayingState, PlaybackState, VolumeState, artwork, frames};
+use ratv_mrp::{NowPlayingState, PlaybackState, SubtitleState, VolumeState, artwork, frames};
 
 fuzz_target!(|data: &[u8]| {
     let mut state = NowPlayingState::new();
@@ -46,6 +46,26 @@ fuzz_target!(|data: &[u8]| {
             // Current automatic subtitles are always in the list.
             let subtitles = &np.subtitle_languages;
             assert!(!np.subtitles_auto() || subtitles.iter().any(|o| o.is_auto()));
+            assert!(
+                np.audio_language_index()
+                    .is_none_or(|i| i < np.audio_languages.len())
+            );
+            assert!(
+                np.subtitle_language_index()
+                    .is_none_or(|i| i < subtitles.len())
+            );
+            assert!(np.subtitle_state().is_none() || !subtitles.is_empty());
+            if np.subtitles_auto() {
+                assert_eq!(np.subtitle_state(), Some(SubtitleState::Auto));
+                assert!(np.subtitle_language_index().is_some());
+            }
+            // The next chapter start is the first start after the current chapter.
+            let first_start = |from: usize| np.chapters[from..].iter().find_map(|c| c.start);
+            for p in [-5.0, 0.0, 59.5, 1e9] {
+                let next = first_start(np.chapter_index(p).map_or(0, |i| i + 1));
+                assert_eq!(next, np.next_chapter_start(p));
+            }
+            let _ = np.artwork_mime_type();
             assert!(
                 np.chapters
                     .iter()

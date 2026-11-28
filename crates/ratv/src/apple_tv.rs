@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use tracing::Instrument;
 
 use crate::companion::{
-    self, Account, App, ButtonState, HidCommand, MediaControl, MediaControlFlags,
+    self, Account, App, AttentionState, ButtonState, HidCommand, MediaControl, MediaControlFlags,
 };
 use crate::mrp::{
     self, Artwork, Button, Command, LanguageOption, NowPlaying, PlaybackState, RepeatMode,
@@ -171,10 +171,24 @@ enum Route<'a, A, B> {
 
 /// Seconds to skip instead of fast forward or rewind, if the app does not say.
 const SCRUB_SKIP: f64 = 10.0;
-/// Time after connect in which playback calls wait for the app's command list.
-const STATE_WAIT: Duration = Duration::from_secs(1);
-/// Apps that list fast forward and rewind, but go back to the start position when it ends.
-const SKIP_ONLY_APPS: &[&str] = &["com.disney.disneyplus"];
+
+/// Settings of a handle, from [`ClientOptions`].
+#[derive(Debug)]
+struct Policy {
+    /// See [`ClientOptions::state_wait`].
+    state_wait: Duration,
+    /// See [`ClientOptions::skip_only_apps`].
+    skip_only_apps: Box<[String]>,
+}
+
+impl Policy {
+    fn new(options: &ClientOptions) -> Arc<Self> {
+        Arc::new(Self {
+            state_wait: options.state_wait,
+            skip_only_apps: options.skip_only_apps.clone().into_boxed_slice(),
+        })
+    }
+}
 
 /// True if the app has no handler for the command.
 const fn is_unsupported(result: &Result<(), Error>) -> bool {
@@ -249,7 +263,10 @@ impl Scrubs {
 ///
 /// Playback calls check [`NowPlaying::commands`]. If the app does not list a
 /// command, they use another way to do the same, for example a key press.
-/// In the first second after connect, they first wait until the list arrives.
+/// Shuffle and repeat calls fail with [`Error::InvalidArgument`] instead.
+/// Without a command list, all calls send the command.
+/// Right after connect, they first wait until the list arrives, at most
+/// [`ClientOptions::state_wait`].
 ///
 /// ```no_run
 /// # async fn run(endpoints: ratv::Endpoints, credentials: ratv::Credentials) -> Result<(), ratv::Error> {
@@ -268,6 +285,7 @@ pub struct AppleTv {
     mrp: Option<mrp::Client>,
     connected_at: Instant,
     scrubs: Arc<Scrubs>,
+    policy: Arc<Policy>,
     /// Now playing: merged when Companion connected, else from MRP. After
     /// Companion closes, MRP data only.
     now_playing: watch::Receiver<NowPlaying>,
@@ -295,12 +313,45 @@ impl AppleTv {
                 connect_clients(endpoints, credentials, options, true, true).await;
             let companion = split("Companion", companion);
             let mrp = split("MRP", mrp);
-            let tv = Self::assemble(companion, mrp, Instant::now(), Arc::default())?;
+            let tv = Self::assemble(
+                companion,
+                mrp,
+                Instant::now(),
+                Arc::default(),
+                Policy::new(options),
+            )?;
             tv.log_connect();
             Ok(tv)
         }
         .instrument(log::session("apple tv", None))
         .await
+    }
+
+    /// Makes a handle from clients that were connected on their own, for
+    /// example with [`companion::Client::connect`] and [`mrp::Client::connect`].
+    /// Both must be connected to the same device. Uses
+    /// [`ClientOptions::state_wait`] and [`ClientOptions::skip_only_apps`]
+    /// from `options`; playback calls wait for the command list as after
+    /// [`connect`](Self::connect), counted from this call.
+    /// [`connect_error`](Self::connect_error) is `None` for both protocols.
+    ///
+    /// A client that has closed is kept, as in a handle where that protocol
+    /// closed. Fails with [`Error::NoEndpoints`] if both are `None`.
+    ///
+    /// Must be called inside a Tokio runtime: with Companion, it starts a
+    /// task that merges now playing.
+    pub fn from_clients(
+        companion: Option<companion::Client>,
+        mrp: Option<mrp::Client>,
+        options: &ClientOptions,
+    ) -> Result<Self, Error> {
+        Self::assemble(
+            (companion, None),
+            (mrp, None),
+            Instant::now(),
+            Arc::default(),
+            Policy::new(options),
+        )
     }
 
     /// Connects the protocols that are not open (see [`is_open`](Self::is_open)),
@@ -320,6 +371,8 @@ impl AppleTv {
     ///   are dropped or all its protocols have closed.
     ///
     /// A closed protocol that does not connect again is not in the new handle.
+    /// The new handle keeps [`ClientOptions::state_wait`] and
+    /// [`ClientOptions::skip_only_apps`] of `self`.
     ///
     /// Returns `None` if all protocols are open. Fails with the Companion
     /// error, else the MRP error, if no missing protocol connects, and with
@@ -407,6 +460,7 @@ impl AppleTv {
             (new_mrp.or_else(|| mrp.cloned()), mrp_error),
             connected_at,
             scrubs,
+            self.policy.clone(),
         )?;
         tv.log_connect();
         Ok(Some(tv))
@@ -419,6 +473,7 @@ impl AppleTv {
         (mrp, mrp_error): (Option<mrp::Client>, Option<Arc<Error>>),
         connected_at: Instant,
         scrubs: Arc<Scrubs>,
+        policy: Arc<Policy>,
     ) -> Result<Self, Error> {
         let (now_playing, merge) = match (&companion, &mrp) {
             (Some(c), m) => {
@@ -437,6 +492,7 @@ impl AppleTv {
             mrp,
             connected_at,
             scrubs,
+            policy,
             now_playing,
             merge,
             companion_error,
@@ -447,7 +503,7 @@ impl AppleTv {
     fn log_connect(&self) {
         let (companion, mrp) = (self.companion.is_some(), self.mrp.is_some());
         if let Some(err) = self.companion_error.as_ref().or(self.mrp_error.as_ref()) {
-            tracing::warn!(%err, companion, mrp, "one protocol failed to connect");
+            tracing::debug!(%err, companion, mrp, "one protocol failed to connect");
         } else {
             tracing::debug!(companion, mrp, "connected");
         }
@@ -549,7 +605,7 @@ impl AppleTv {
     /// [`NowPlaying::captions_enabled`] are set when both name the same item.
     /// Without MRP, only the
     /// Companion data: title, state, rate, position, duration, artwork and
-    /// subtitle state, and the app only for the Apple TV app. With both, the
+    /// subtitles on or off, and the app only for the Apple TV app. With both, the
     /// app is cleared after Home when MRP has no title and Companion says
     /// that nothing plays. A first value that is not empty counts as a
     /// change. When MRP closes, only the Companion data stays; when Companion
@@ -561,6 +617,47 @@ impl AppleTv {
     #[must_use]
     pub fn now_playing(&self) -> watch::Receiver<NowPlaying> {
         self.now_playing.clone()
+    }
+
+    /// True if a protocol that is open sent now playing data since it
+    /// connected. Over Companion, the answer to the now playing fetch during
+    /// connect and the first now playing event count, see
+    /// [`companion::Client::now_playing`](crate::companion::Client::now_playing).
+    /// Over MRP, only a change from the empty value counts, so a device that
+    /// plays nothing may never make it true over MRP alone. Then an empty [`now_playing`](Self::now_playing) is not
+    /// known to mean that nothing plays.
+    #[must_use]
+    pub fn now_playing_known(&self) -> bool {
+        // The flag is set just after the send, so the send counts too.
+        self.open_companion()
+            .is_some_and(|c| c.now_playing_known() || c.now_playing_sent())
+            || self.open_mrp().is_some_and(mrp::Client::now_playing_sent)
+    }
+
+    /// Waits until [`now_playing_known`](Self::now_playing_known) is true, at
+    /// most `limit`. Returns its value. Returns `false` at once if no protocol
+    /// is open, and before `limit` if all open protocols close.
+    pub async fn wait_now_playing_known(&self, limit: Duration) -> bool {
+        let mut companion = self.open_companion().map(companion::Client::now_playing);
+        let mut mrp = self.open_mrp().map(mrp::Client::now_playing);
+        if companion.is_none() && mrp.is_none() {
+            return false;
+        }
+        if self.now_playing_known() {
+            return true;
+        }
+        let wait = async {
+            let companion = first_send(companion.as_mut());
+            let mrp = first_send(mrp.as_mut());
+            tokio::pin!(companion, mrp);
+            // When one channel closes or is missing, wait for the other one.
+            tokio::select! {
+                r = &mut companion => if r.is_err() { let _ = mrp.await; },
+                r = &mut mrp => if r.is_err() { let _ = companion.await; },
+            }
+        };
+        let _ = tokio::time::timeout(limit, wait).await;
+        self.now_playing_known()
     }
 
     /// Volume and mute state. Needs MRP. After MRP closes, it keeps the last
@@ -652,13 +749,17 @@ impl AppleTv {
         Some(f(&m.now_playing().borrow()))
     }
 
-    /// Right after connect, waits until the app's command list arrives, at most
-    /// until [`STATE_WAIT`] after connect. Apps may ignore commands sent before it.
+    /// Right after connect, waits until the app's command list arrives, see
+    /// [`ClientOptions::state_wait`].
     async fn wait_for_state(&self) {
         let Some(m) = self.open_mrp() else {
             return;
         };
-        let Some(left) = STATE_WAIT.checked_sub(self.connected_at.elapsed()) else {
+        let Some(left) = self
+            .policy
+            .state_wait
+            .checked_sub(self.connected_at.elapsed())
+        else {
             return;
         };
         let mut np = m.now_playing();
@@ -868,8 +969,8 @@ impl AppleTv {
 
     /// Starts fast forward. Stop it with [`end_fast_forward`](Self::end_fast_forward).
     ///
-    /// Skips forward instead if the app supports skipping but not fast forward,
-    /// or if fast forward is known not to work in the app. The skip uses
+    /// Skips forward instead if the app supports skipping, and does not support
+    /// fast forward or is in [`ClientOptions::skip_only_apps`]. The skip uses
     /// [`NowPlaying::skip_forward_interval`], else 10 s. Do not call the
     /// begin and end of one direction at the same time.
     pub async fn begin_fast_forward(&self) -> Result<(), Error> {
@@ -925,7 +1026,7 @@ impl AppleTv {
             let known_bad = np
                 .app
                 .as_deref()
-                .is_some_and(|a| SKIP_ONLY_APPS.contains(&a));
+                .is_some_and(|a| self.policy.skip_only_apps.iter().any(|s| s == a));
             if Support::of(np, skip) != Support::Yes
                 || (Support::of(np, begin) != Support::No && !known_bad)
             {
@@ -1018,26 +1119,55 @@ impl AppleTv {
         self.playback(begin, end, Some(fallback)).await
     }
 
-    /// Sets the shuffle mode. Needs MRP.
+    /// Sets the shuffle mode. Needs MRP. Fails with
+    /// [`Error::InvalidArgument`] and sends nothing if the app sent a command
+    /// list without [`Command::ChangeShuffleMode`].
     pub async fn set_shuffle(&self, mode: ShuffleMode) -> Result<(), Error> {
-        self.need_mrp()?.set_shuffle(mode).await
+        let m = self.need_mrp()?;
+        self.check_listed(Command::ChangeShuffleMode, "shuffle")
+            .await?;
+        m.set_shuffle(mode).await
     }
 
-    /// Sets the repeat mode. Needs MRP.
+    /// Sets the repeat mode. Needs MRP. Fails with
+    /// [`Error::InvalidArgument`] and sends nothing if the app sent a command
+    /// list without [`Command::ChangeRepeatMode`].
     pub async fn set_repeat(&self, mode: RepeatMode) -> Result<(), Error> {
-        self.need_mrp()?.set_repeat(mode).await
+        let m = self.need_mrp()?;
+        self.check_listed(Command::ChangeRepeatMode, "repeat")
+            .await?;
+        m.set_repeat(mode).await
     }
 
-    /// Changes to the next shuffle mode. Needs MRP.
+    /// Fails if the app's command list does not have `command`. Right after
+    /// connect, first waits for the list like [`wait_for_state`](Self::wait_for_state).
+    /// Passes when the list is not known.
+    async fn check_listed(&self, command: Command, what: &'static str) -> Result<(), Error> {
+        self.wait_for_state().await;
+        if self.support(command) == Support::No {
+            return Err(Error::InvalidArgument(what));
+        }
+        Ok(())
+    }
+
+    /// Changes to the next shuffle mode. Needs MRP. Fails with
+    /// [`Error::InvalidArgument`] and sends nothing if the app sent a command
+    /// list without [`Command::AdvanceShuffleMode`].
     pub async fn cycle_shuffle(&self) -> Result<(), Error> {
+        let m = self.need_mrp()?;
         let c = Command::AdvanceShuffleMode;
-        self.playback(c, c, None).await
+        self.check_listed(c, "shuffle").await?;
+        m.command(c).await
     }
 
-    /// Changes to the next repeat mode. Needs MRP.
+    /// Changes to the next repeat mode. Needs MRP. Fails with
+    /// [`Error::InvalidArgument`] and sends nothing if the app sent a command
+    /// list without [`Command::AdvanceRepeatMode`].
     pub async fn cycle_repeat(&self) -> Result<(), Error> {
+        let m = self.need_mrp()?;
         let c = Command::AdvanceRepeatMode;
-        self.playback(c, c, None).await
+        self.check_listed(c, "repeat").await?;
+        m.command(c).await
     }
 
     /// Next chapter. Needs MRP. See [`NowPlaying::chapters`], which is filled shortly
@@ -1199,7 +1329,11 @@ impl AppleTv {
             return Ok(());
         };
         let mut volume = m.volume();
-        if let Some(left) = STATE_WAIT.checked_sub(self.connected_at.elapsed()) {
+        if let Some(left) = self
+            .policy
+            .state_wait
+            .checked_sub(self.connected_at.elapsed())
+        {
             let _ = tokio::time::timeout(left, volume.wait_for(|v| v.available.is_some())).await;
         }
         // MRP can close while this waits. Then `route` picks Companion, or MRP
@@ -1208,6 +1342,11 @@ impl AppleTv {
             return Err(Error::VolumeNotAvailable);
         }
         Ok(())
+    }
+
+    /// Power state, see [`AttentionState`]. Needs Companion.
+    pub async fn power_state(&self) -> Result<AttentionState, Error> {
+        self.need_companion()?.power_state().await
     }
 
     /// Wakes the device. Needs Companion. See [`companion::Client::turn_on`](crate::companion::Client::turn_on).
@@ -1357,22 +1496,54 @@ impl AppleTv {
     /// `connect_missing` fails, this handle still has the closed protocol, so
     /// wait before trying again.
     pub async fn closed(&self) -> Option<Arc<Error>> {
-        let companion = async {
-            match &self.companion {
-                Some(c) => c.closed().await,
-                None => std::future::pending().await,
-            }
-        };
-        let mrp = async {
-            match &self.mrp {
-                Some(m) => m.closed().await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            reason = companion => reason,
-            reason = mrp => reason,
+        closed_of(self.companion.as_ref(), self.mrp.as_ref())
+            .await
+            .1
+    }
+
+    /// Waits until one of the protocols that are open now closes, see
+    /// [`is_open`](Self::is_open). Returns the protocol and its reason, as
+    /// [`closed`](Self::closed) does. A protocol that closed before the call
+    /// is not waited on. Returns `None` at once if no protocol is open.
+    pub async fn closed_protocol(&self) -> Option<(Protocol, Option<Arc<Error>>)> {
+        let (companion, mrp) = (self.open_companion(), self.open_mrp());
+        if companion.is_none() && mrp.is_none() {
+            return None;
         }
+        Some(closed_of(companion, mrp).await)
+    }
+}
+
+/// Returns `Ok` when `rx` has a value that was sent since the client
+/// connected. A receiver from a client has the version of the first value.
+/// Returns `Err` without a receiver or when the channel closes first.
+async fn first_send<T: Send + Sync>(rx: Option<&mut watch::Receiver<T>>) -> Result<(), ()> {
+    match rx {
+        Some(rx) => rx.changed().await.map_err(drop),
+        None => Err(()),
+    }
+}
+
+/// Waits until one of the given clients closes. Never returns without a client.
+async fn closed_of(
+    companion: Option<&companion::Client>,
+    mrp: Option<&mrp::Client>,
+) -> (Protocol, Option<Arc<Error>>) {
+    let companion = async {
+        match companion {
+            Some(c) => c.closed().await,
+            None => std::future::pending().await,
+        }
+    };
+    let mrp = async {
+        match mrp {
+            Some(m) => m.closed().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        reason = companion => (Protocol::Companion, reason),
+        reason = mrp => (Protocol::Mrp, reason),
     }
 }
 

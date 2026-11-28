@@ -60,6 +60,17 @@ pub struct Chapter {
     pub duration: Option<f64>,
 }
 
+/// Subtitle setting, see [`NowPlaying::subtitle_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubtitleState {
+    /// No subtitles.
+    Off,
+    /// Automatic subtitles, see [`LanguageOption::is_auto`].
+    Auto,
+    /// The subtitle at this index in [`NowPlaying::subtitle_languages`].
+    Track(usize),
+}
+
 /// A player of an app, see
 /// [`NowPlayingState::player_without_item`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +312,83 @@ impl NowPlaying {
             .is_some_and(LanguageOption::is_auto)
     }
 
+    /// Index of the chapter that plays at `position` seconds. Uses the same
+    /// 1 s margin as [`next_chapter_start`](Self::next_chapter_start), so a
+    /// seek to a chapter start counts as in that chapter. Chapters without a
+    /// start are skipped. Expects chapters sorted by start: the result is the
+    /// last chapter before the first one that starts after the margin.
+    /// `None` before the first chapter with a start, or if `position` is NaN.
+    #[must_use]
+    pub fn chapter_index(&self, position: f64) -> Option<usize> {
+        self.chapters
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| Some((i, c.start?)))
+            .take_while(|&(_, s)| s <= position + 1.0)
+            .last()
+            .map(|(i, _)| i)
+    }
+
+    /// Index of [`audio_language`](Self::audio_language) in
+    /// [`audio_languages`](Self::audio_languages). The current option often
+    /// differs from its list entry. If it has an identifier, the first entry
+    /// with that identifier. Without an identifier, the first equal entry.
+    #[must_use]
+    pub fn audio_language_index(&self) -> Option<usize> {
+        language_index(&self.audio_languages, self.audio_language.as_ref()?)
+    }
+
+    /// Index of [`subtitle_language`](Self::subtitle_language) in
+    /// [`subtitle_languages`](Self::subtitle_languages). For automatic
+    /// subtitles, the first automatic entry. Else as in
+    /// [`audio_language_index`](Self::audio_language_index). Does not use
+    /// [`captions_enabled`](Self::captions_enabled), see
+    /// [`subtitle_state`](Self::subtitle_state).
+    #[must_use]
+    pub fn subtitle_language_index(&self) -> Option<usize> {
+        let current = self.subtitle_language.as_ref()?;
+        if current.is_auto() {
+            return self
+                .subtitle_languages
+                .iter()
+                .position(LanguageOption::is_auto);
+        }
+        language_index(&self.subtitle_languages, current)
+    }
+
+    /// Subtitle setting. In this order: `None` if
+    /// [`subtitle_languages`](Self::subtitle_languages) is empty; `Auto` if
+    /// [`subtitles_auto`](Self::subtitles_auto); `Off` if
+    /// [`captions_enabled`](Self::captions_enabled) is false; `Track` with
+    /// [`subtitle_language_index`](Self::subtitle_language_index) if it finds
+    /// the option. Else `None` if subtitles are on but the track is not
+    /// known: a current option that is not in the list, or `captions_enabled`
+    /// true without a current option. Else `Off`.
+    #[must_use]
+    pub fn subtitle_state(&self) -> Option<SubtitleState> {
+        if self.subtitle_languages.is_empty() {
+            return None;
+        }
+        if self.subtitles_auto() {
+            return Some(SubtitleState::Auto);
+        }
+        if self.captions_enabled == Some(false) {
+            return Some(SubtitleState::Off);
+        }
+        if let Some(i) = self.subtitle_language_index() {
+            return Some(SubtitleState::Track(i));
+        }
+        let on = self.subtitle_language.is_some() || self.captions_enabled == Some(true);
+        (!on).then_some(SubtitleState::Off)
+    }
+
+    /// MIME type of [`artwork_data`](Self::artwork_data) from its first bytes:
+    /// `image/jpeg`, `image/png` or `image/webp`. `None` for other data.
+    #[must_use]
+    pub fn artwork_mime_type(&self) -> Option<&'static str> {
+        crate::artwork::sniff(self.artwork_data.as_deref()?)
+    }
+
     /// Rates for [`Command::ChangePlaybackRate`] that play at a normal speed:
     /// above 0 and up to 2.0, with 1.0, sorted. [`supported_rates`](Self::supported_rates)
     /// can also have scan speeds. Rates within 0.01 count as one rate. Empty
@@ -372,6 +460,19 @@ impl NowPlaying {
     pub fn is_playback_speed(&self, rate: f32) -> bool {
         is_playback_speed(rate, &self.supported_rates)
     }
+}
+
+/// See [`NowPlaying::audio_language_index`].
+fn language_index(options: &[LanguageOption], current: &LanguageOption) -> Option<usize> {
+    // An equal entry has the same identifier, so a second search finds nothing.
+    current.identifier.as_ref().map_or_else(
+        || options.iter().position(|o| o == current),
+        |id| {
+            options
+                .iter()
+                .position(|o| o.identifier.as_ref() == Some(id))
+        },
+    )
 }
 
 /// See [`NowPlaying::is_playback_speed`].
@@ -1683,6 +1784,161 @@ mod tests {
         assert_eq!(np.previous_chapter_start(150.0), Some(100.0));
         assert_eq!(np.previous_chapter_start(101.0), Some(0.0));
         assert_eq!(np.previous_chapter_start(1.0), None);
+    }
+
+    #[test]
+    fn chapter_index() {
+        let chapter = |start| Chapter {
+            start,
+            ..Default::default()
+        };
+        let mut np = NowPlaying {
+            chapters: vec![
+                chapter(Some(10.0)),
+                chapter(None),
+                chapter(Some(100.0)),
+                chapter(Some(200.0)),
+            ],
+            ..Default::default()
+        };
+        // Before the first chapter.
+        assert_eq!(np.chapter_index(5.0), None);
+        // NaN position.
+        assert_eq!(np.chapter_index(f64::NAN), None);
+        assert_eq!(np.chapter_index(9.0), Some(0));
+        assert_eq!(np.chapter_index(50.0), Some(0));
+        // A seek to a chapter start can land just before it.
+        assert_eq!(np.chapter_index(99.5), Some(2));
+        assert_eq!(np.chapter_index(98.9), Some(0));
+        assert_eq!(np.chapter_index(250.0), Some(3));
+        assert_eq!(np.chapter_index(f64::INFINITY), Some(3));
+        // Agrees with the next and previous chapter starts.
+        for pos in [9.0, 50.0, 98.9, 99.0, 99.5, 101.0, 104.0, 199.5, 250.0] {
+            let i = np.chapter_index(pos).unwrap();
+            let next = np.chapters[i + 1..].iter().find_map(|c| c.start);
+            assert_eq!(np.next_chapter_start(pos), next, "{pos}");
+            let start = np.chapters[i].start.unwrap();
+            if pos > start + 3.0 {
+                assert_eq!(np.previous_chapter_start(pos), Some(start), "{pos}");
+            }
+        }
+        // Out of order: chapters after a higher start are not used.
+        np.chapters = vec![chapter(Some(0.0)), chapter(Some(50.0)), chapter(Some(20.0))];
+        assert_eq!(np.chapter_index(30.0), Some(0));
+        np.chapters.clear();
+        assert_eq!(np.chapter_index(30.0), None);
+    }
+
+    #[test]
+    fn language_index() {
+        let tagged = |kind, tag: &str, id: &str| LanguageOption {
+            identifier: Some(id.into()),
+            display_name: Some(tag.to_uppercase()),
+            ..language(kind, tag)
+        };
+        let mut np = NowPlaying {
+            audio_languages: vec![
+                tagged(LanguageType::Audible, "en", "1"),
+                tagged(LanguageType::Audible, "sv", "2"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(np.audio_language_index(), None);
+        // The current option has the same identifier, but other fields differ.
+        np.audio_language = Some(LanguageOption {
+            identifier: Some("2".into()),
+            ..Default::default()
+        });
+        assert_eq!(np.audio_language_index(), Some(1));
+        // No identifier: an equal entry.
+        np.audio_languages = vec![
+            language(LanguageType::Audible, "en"),
+            language(LanguageType::Audible, "sv"),
+        ];
+        np.audio_language = Some(language(LanguageType::Audible, "sv"));
+        assert_eq!(np.audio_language_index(), Some(1));
+        // No identifier: an entry with one is not equal.
+        np.audio_languages[1].identifier = Some("y".into());
+        assert_eq!(np.audio_language_index(), None);
+        // An entry without identifier does not match a current option with one.
+        np.audio_language = Some(LanguageOption {
+            identifier: Some("z".into()),
+            ..language(LanguageType::Audible, "en")
+        });
+        np.audio_languages[0].identifier = None;
+        assert_eq!(np.audio_language_index(), None);
+        // No match.
+        np.audio_language = Some(language(LanguageType::Audible, "de"));
+        assert_eq!(np.audio_language_index(), None);
+
+        let sv = tagged(LanguageType::Legible, "sv", "3");
+        let auto = language(LanguageType::Legible, AUTO_LANGUAGE);
+        np.subtitle_languages = vec![sv.clone(), auto.clone()];
+        np.subtitle_language = Some(auto.clone());
+        assert_eq!(np.subtitle_language_index(), Some(1));
+        // A listed automatic entry that differs from the current option.
+        np.subtitle_language = Some(LanguageOption {
+            identifier: Some("auto".into()),
+            display_name: Some("Auto".into()),
+            ..auto
+        });
+        assert_eq!(np.subtitle_language_index(), Some(1));
+        np.subtitle_language = Some(sv);
+        assert_eq!(np.subtitle_language_index(), Some(0));
+        np.subtitle_language = None;
+        assert_eq!(np.subtitle_language_index(), None);
+    }
+
+    #[test]
+    fn subtitle_state() {
+        let sv = LanguageOption {
+            identifier: Some("3".into()),
+            ..language(LanguageType::Legible, "sv")
+        };
+        let auto = language(LanguageType::Legible, AUTO_LANGUAGE);
+        let mut np = NowPlaying::default();
+        assert_eq!(np.subtitle_state(), None);
+        np.subtitle_languages = vec![sv];
+        assert_eq!(np.subtitle_state(), Some(SubtitleState::Off));
+        np.subtitle_language = Some(LanguageOption {
+            identifier: Some("3".into()),
+            ..Default::default()
+        });
+        assert_eq!(np.subtitle_state(), Some(SubtitleState::Track(0)));
+        np.captions_enabled = Some(true);
+        assert_eq!(np.subtitle_state(), Some(SubtitleState::Track(0)));
+        // Companion says that no subtitles show.
+        np.captions_enabled = Some(false);
+        assert_eq!(np.subtitle_state(), Some(SubtitleState::Off));
+        // Automatic subtitles do not always show.
+        np.subtitle_languages.push(auto.clone());
+        np.subtitle_language = Some(auto);
+        assert_eq!(np.subtitle_state(), Some(SubtitleState::Auto));
+        np.captions_enabled = None;
+        assert_eq!(np.subtitle_state(), Some(SubtitleState::Auto));
+        // On, but the track is not in the list.
+        np.subtitle_language = Some(language(LanguageType::Legible, "de"));
+        assert_eq!(np.subtitle_state(), None);
+        // Companion says that subtitles show, but no current option is known.
+        np.subtitle_language = None;
+        np.captions_enabled = Some(true);
+        assert_eq!(np.subtitle_state(), None);
+    }
+
+    #[test]
+    fn artwork_mime_type() {
+        let mut np = NowPlaying::default();
+        assert_eq!(np.artwork_mime_type(), None);
+        for (data, mime) in [
+            (&b"\xff\xd8\xff\xe0"[..], Some("image/jpeg")),
+            (b"\x89PNG\r\n", Some("image/png")),
+            (b"RIFF\0\0\0\0WEBPVP8", Some("image/webp")),
+            (b"GIF89a", None),
+            (b"", None),
+        ] {
+            np.artwork_data = Some(bytes::Bytes::from_static(data));
+            assert_eq!(np.artwork_mime_type(), mime);
+        }
     }
 
     #[test]

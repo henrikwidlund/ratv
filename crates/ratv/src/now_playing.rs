@@ -1,7 +1,7 @@
 //! Now playing from MRP, made faster with Companion.
 //!
 //! MRP has the most data. Companion reports state changes about 0.5 s
-//! earlier, and sends the artwork and the subtitle state.
+//! earlier, and sends the artwork and whether subtitles are on.
 
 use std::borrow::Cow;
 use std::time::{Duration, SystemTime};

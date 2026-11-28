@@ -63,6 +63,30 @@ mod mrp_device {
                 assert_eq!(comp_log.lock().unwrap().media, []);
             }
 
+            /// `closed_protocol` waits only on protocols that are open, while
+            /// `closed` returns at once for a protocol that closed before.
+            #[tokio::test]
+            async fn closed_protocol_skips_closed_protocol() {
+                use std::time::Duration;
+
+                use ratv::Protocol;
+
+                let (_mrp_log, _comp_log, tv) = connect(|_| {}).await;
+                tv.mrp().unwrap().close().await.unwrap();
+                assert!(tv.closed().await.is_none());
+                let waited =
+                    tokio::time::timeout(Duration::from_millis(100), tv.closed_protocol()).await;
+                assert!(waited.is_err());
+                let close = async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    tv.companion().unwrap().close().await.unwrap();
+                };
+                let (closed, ()) = tokio::join!(tv.closed_protocol(), close);
+                let (protocol, reason) = closed.unwrap();
+                assert_eq!(protocol, Protocol::Companion);
+                assert!(reason.is_none(), "{reason:?}");
+            }
+
             /// Without a command list, commands that MRP refuses with 404 go
             /// to Companion.
             #[tokio::test]

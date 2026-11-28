@@ -32,7 +32,7 @@ pub use ratv_mrp::proto::{AudioFormat, Command, LanguageOption};
 pub use ratv_mrp::proto::{repeat_mode::Enum as RepeatMode, shuffle_mode::Enum as ShuffleMode};
 pub use ratv_mrp::{
     Artwork, Chapter, Envelope, LanguageType, MediaSubType, MediaType, NowPlaying, OutputDevice,
-    PlaybackState, QueueItem, Volume, cocoa_time, four_cc,
+    PlaybackState, QueueItem, SubtitleState, Volume, cocoa_time, four_cc,
 };
 use ratv_mrp::{
     Fields, NowPlayingState, Payload, VolumeState, encode, encode_type, frames, messages, proto,
@@ -634,10 +634,25 @@ impl Client {
         })
     }
 
+    /// True if [`now_playing`](Self::now_playing) changed since connect, so it
+    /// holds data from the device.
+    #[cfg(feature = "companion")]
+    pub(crate) fn now_playing_sent(&self) -> bool {
+        self.inner.now_playing.has_changed().unwrap_or(false)
+    }
+
     /// Device info from the connection handshake.
     #[must_use]
     pub fn device_info(&self) -> &proto::DeviceInfoMessage {
         &self.inner.device
+    }
+
+    /// UID of the device itself in output device lists, for example in
+    /// [`Volume::outputs`]. See [`ratv_mrp::own_output_uid`]. For volume
+    /// messages the device uses the group UID instead when it is in a group.
+    #[must_use]
+    pub fn own_output_uid(&self) -> Option<&str> {
+        ratv_mrp::own_output_uid(&self.inner.device)
     }
 
     /// What the device plays. Updated by the background task. After the

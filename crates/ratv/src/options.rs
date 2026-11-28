@@ -47,9 +47,22 @@ pub struct ClientOptions {
     /// Number of requests in sequence that get no answer while the device
     /// sends nothing. Companion then closes the connection. A request that was not sent
     /// in time ([`Error::SendTimeout`]) does not count. Requests during connect
-    /// and the stop request of `close` do not count either. `0` never closes it.
+    /// and the stop request of `close` do not count either. A request that
+    /// started before another counted timeout does not count. `0` never closes it.
     /// After this close, `closed` returns [`Error::NoAnswer`].
     pub max_silent_timeouts: u32,
+    /// Used by [`AppleTv`](crate::AppleTv): right after connect, playback calls
+    /// wait until the app's command list arrives, at most until this time
+    /// after connect. Apps may ignore commands sent before it. Volume calls
+    /// wait for the volume state in the same way. `Duration::ZERO` never waits.
+    /// The default is 1 s.
+    pub state_wait: Duration,
+    /// Used by [`AppleTv`](crate::AppleTv): bundle ids of apps that list fast
+    /// forward and rewind but do not handle them well. For these apps,
+    /// `begin_fast_forward` and `begin_rewind` skip instead when the app
+    /// lists skip. The default has Disney+, which goes back to the start
+    /// position when fast forward or rewind ends.
+    pub skip_only_apps: Vec<String>,
 }
 
 impl ClientOptions {
@@ -91,6 +104,8 @@ impl Default for ClientOptions {
             connect_timeout: None,
             stall_timeout: None,
             max_silent_timeouts: 2,
+            state_wait: Duration::from_secs(1),
+            skip_only_apps: vec!["com.disney.disneyplus".into()],
         }
     }
 }
@@ -139,6 +154,8 @@ mod tests {
         assert_eq!(c.connect_timeout, None);
         assert_eq!(c.connect_step(), c.timeout);
         assert_eq!(c.max_silent_timeouts, 2);
+        assert_eq!(c.state_wait, Duration::from_secs(1));
+        assert_eq!(c.skip_only_apps, ["com.disney.disneyplus"]);
     }
 
     #[tokio::test]

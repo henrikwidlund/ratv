@@ -173,7 +173,22 @@ impl Device {
             .or_else(|| self.txt(ServiceKind::Companion, "rpMRtID"))
     }
 
-    /// UID of this device in MRP output device lists and messages, from AirPlay `psi`.
+    /// All known ids, in the order of [`identifier`](Self::identifier):
+    /// AirPlay `deviceid`, MRP `UniqueIdentifier`, Companion `rpMRtID`.
+    /// Missing ids are skipped. An id equal to an earlier one (exact byte
+    /// match) is skipped too.
+    pub fn identifiers(&self) -> impl Iterator<Item = &str> {
+        let ids = [
+            self.txt(ServiceKind::AirPlay, "deviceid"),
+            self.txt(ServiceKind::MediaRemote, "UniqueIdentifier"),
+            self.txt(ServiceKind::Companion, "rpMRtID"),
+        ];
+        ids.into_iter()
+            .enumerate()
+            .filter_map(move |(i, id)| id.filter(|id| !ids[..i].contains(&Some(id))))
+    }
+
+    /// UID of this device in MRP output device lists, from AirPlay `psi`.
     /// Use it with `add_outputs`, `remove_outputs` and `set_outputs`.
     #[must_use]
     pub fn output_uid(&self) -> Option<&str> {
@@ -186,6 +201,23 @@ impl Device {
         self.txt(ServiceKind::AirPlay, "model")
             .or_else(|| self.txt(ServiceKind::Companion, "rpMd"))
             .or_else(|| self.txt(ServiceKind::MediaRemote, "ModelName"))
+    }
+
+    /// True for an Apple TV that runs tvOS: [`model`](Self::model) starts
+    /// with `AppleTV<major>,` and the major number is 5 or higher and fits
+    /// in a `u32` (`AppleTV5,3` is the first tvOS model). The part after
+    /// the comma is not checked. False for `HomePod` devices
+    /// (`AudioAccessory...`), older Apple TVs and when no model is known.
+    /// MRP `ModelName` is a product name such as `Apple TV`, so a model from
+    /// it does not match.
+    #[must_use]
+    pub fn is_apple_tv(&self) -> bool {
+        self.model()
+            .and_then(|m| m.strip_prefix("AppleTV")?.split_once(','))
+            .is_some_and(|(major, _)| {
+                major.bytes().all(|b| b.is_ascii_digit())
+                    && major.parse::<u32>().is_ok_and(|n| n >= 5)
+            })
     }
 
     /// OS version from AirPlay.
@@ -537,6 +569,117 @@ mod tests {
             services: vec![],
         };
         assert_eq!(d.name(), "h");
+    }
+
+    fn device(services: &[(ServiceKind, &[&str])]) -> Device {
+        let services = services
+            .iter()
+            .map(|&(kind, items)| {
+                let mut data = Vec::new();
+                for item in items {
+                    data.push(u8::try_from(item.len()).unwrap());
+                    data.extend_from_slice(item.as_bytes());
+                }
+                Service {
+                    kind,
+                    name: "x".into(),
+                    port: 1,
+                    txt: Txt::parse(&data),
+                }
+            })
+            .collect();
+        Device {
+            host: "h.local".into(),
+            addresses: vec![],
+            services,
+        }
+    }
+
+    #[test]
+    fn identifiers_in_order_without_repeats() {
+        let d = device(&[
+            (ServiceKind::Companion, &["rpMRtID=U1"]),
+            (ServiceKind::MediaRemote, &["UniqueIdentifier=U1"]),
+            (ServiceKind::AirPlay, &["deviceid=AA:BB"]),
+        ]);
+        assert!(d.identifiers().eq(["AA:BB", "U1"]));
+        assert_eq!(d.identifiers().next(), d.identifier());
+
+        let d = device(&[
+            (ServiceKind::Companion, &["rpMRtID=C1"]),
+            (ServiceKind::MediaRemote, &["UniqueIdentifier=M1"]),
+            (ServiceKind::AirPlay, &["deviceid=AA:BB"]),
+        ]);
+        assert!(d.identifiers().eq(["AA:BB", "M1", "C1"]));
+        assert_eq!(d.identifiers().next(), d.identifier());
+
+        // Repeat of the first id; ids that differ only in case are kept.
+        let d = device(&[
+            (ServiceKind::Companion, &["rpMRtID=AA:BB"]),
+            (ServiceKind::MediaRemote, &["UniqueIdentifier=aa:bb"]),
+            (ServiceKind::AirPlay, &["deviceid=AA:BB"]),
+        ]);
+        assert!(d.identifiers().eq(["AA:BB", "aa:bb"]));
+
+        let d = device(&[(ServiceKind::Companion, &["rpMRtID=C1"])]);
+        assert!(d.identifiers().eq(["C1"]));
+        assert_eq!(d.identifier(), Some("C1"));
+
+        let d = device(&[(ServiceKind::Raop, &["am=AppleTV14,1"])]);
+        assert_eq!(d.identifiers().next(), None);
+        assert_eq!(d.identifier(), None);
+    }
+
+    #[test]
+    fn is_apple_tv_by_model() {
+        let airplay = |model: &str| {
+            let item = format!("model={model}");
+            device(&[(ServiceKind::AirPlay, &[item.as_str()])]).is_apple_tv()
+        };
+        for model in [
+            "AppleTV5,3",
+            "AppleTV6,2",
+            "AppleTV11,1",
+            "AppleTV14,1",
+            "AppleTV14,",
+        ] {
+            assert!(airplay(model), "{model}");
+        }
+        for model in [
+            "AudioAccessory5,1",
+            "AudioAccessory1,1",
+            "AppleTV3,2",
+            "AppleTV2,1",
+            "AppleTV4,1",
+            "AppleTV",
+            "AppleTV14",
+            "AppleTV,1",
+            "AppleTV+5,1",
+            "AppleTVx,1",
+            "AppleTV99999999999,1",
+            "appletv14,1",
+            "",
+        ] {
+            assert!(!airplay(model), "{model}");
+        }
+
+        // Without AirPlay, Companion `rpMd` has the same form.
+        let d = device(&[(ServiceKind::Companion, &["rpMd=AppleTV14,1"])]);
+        assert!(d.is_apple_tv());
+        let d = device(&[(ServiceKind::Companion, &["rpMd=AudioAccessory5,1"])]);
+        assert!(!d.is_apple_tv());
+        // AirPlay model wins over Companion.
+        let d = device(&[
+            (ServiceKind::Companion, &["rpMd=AppleTV14,1"]),
+            (ServiceKind::AirPlay, &["model=AudioAccessory5,1"]),
+        ]);
+        assert!(!d.is_apple_tv());
+        // MRP `ModelName` is a product name.
+        let d = device(&[(ServiceKind::MediaRemote, &["ModelName=Apple TV"])]);
+        assert_eq!(d.model(), Some("Apple TV"));
+        assert!(!d.is_apple_tv());
+        let d = device(&[(ServiceKind::Raop, &["am=AppleTV14,1"])]);
+        assert!(!d.is_apple_tv());
     }
 
     #[test]

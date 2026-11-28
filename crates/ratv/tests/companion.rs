@@ -718,6 +718,36 @@ async fn one_silent_timeout_closes() {
     );
 }
 
+/// Requests that time out at the same time count as one silent timeout.
+#[tokio::test]
+async fn overlapping_silent_timeouts_count_once() {
+    let (creds, controller) = pair().await;
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, Arc::default()));
+    let mut opts = options();
+    opts.timeout = Duration::from_millis(100);
+    opts.connect_timeout = Some(Duration::from_secs(2));
+    opts.max_silent_timeouts = 2;
+    let client = companion::Client::connect_stream(client_io, &creds, &opts)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(client.request(&Silent), client.request(&Silent));
+    for err in [a.unwrap_err(), b.unwrap_err()] {
+        assert!(matches!(err, Error::NoAnswer("silent")), "{err}");
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(client.is_connected());
+    let err = client.request(&Silent).await.unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("silent")), "{err}");
+    let reason = tokio::time::timeout(Duration::from_secs(1), client.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason.as_deref(), Some(Error::NoAnswer("requests"))),
+        "{reason:?}"
+    );
+}
+
 #[tokio::test]
 async fn zero_silent_timeouts_keep_connection() {
     let (creds, controller) = pair().await;
@@ -1145,6 +1175,28 @@ async fn first_now_playing_event_is_a_change() {
     assert_eq!(*rx.borrow_and_update(), companion::NowPlaying::default());
 }
 
+/// The screen event that answers the connect fetch is not sent to `events`,
+/// also when it comes after connect. The next one is.
+#[tokio::test]
+async fn late_screen_fetch_answer_not_sent() {
+    let (client, _log) = connect_with(Log {
+        late_screen: true,
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(client.guide_supported(), None);
+    let mut events = client.events();
+    client.accounts().await.unwrap();
+    assert_eq!(client.guide_supported(), Some(false));
+    let mut screens = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Event::ScreenChanged { guide_supported } = event {
+            screens.push(guide_supported);
+        }
+    }
+    assert_eq!(screens, [false]);
+}
+
 /// A `Siri` kept over a close gives `Closed`, not `SiriActive`.
 #[tokio::test]
 async fn siri_kept_over_close() {
@@ -1490,6 +1542,8 @@ async fn apple_tv_siri_uses_companion() {
     assert_eq!(tv.siri_enabled(), Some(true));
     assert_eq!(tv.guide_supported(), Some(true));
     assert_eq!(tv.media_controls(), Some(MediaControlFlags(0x103)));
+    assert_eq!(tv.power_state().await.unwrap(), AttentionState::Awake);
+    assert!(tv.now_playing_known());
     // The argument is checked before the protocol.
     for (err, field) in [
         (tv.seek(f64::NAN).await.unwrap_err(), "position"),
@@ -1506,6 +1560,104 @@ async fn apple_tv_siri_uses_companion() {
     assert_eq!(tv.siri_enabled(), None);
     assert_eq!(tv.guide_supported(), None);
     assert_eq!(tv.media_controls(), None);
+}
+
+/// Without now playing data, the wait ends when the only protocol closes.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn apple_tv_now_playing_wait_ends_on_close() {
+    use ratv::{AppleTv, Endpoints};
+
+    let (creds, controller) = pair().await;
+    let log = Arc::new(Mutex::new(Log {
+        no_now_playing: true,
+        ..Log::default()
+    }));
+    let endpoints = Endpoints {
+        companion: Some(listen(controller, log).await),
+        airplay: None,
+    };
+    let tv = AppleTv::connect(&endpoints, &creds, &options())
+        .await
+        .unwrap();
+    assert!(!tv.now_playing_known());
+    let close = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tv.close().await.unwrap();
+    };
+    let wait = tokio::time::timeout(
+        Duration::from_secs(2),
+        tv.wait_now_playing_known(Duration::from_secs(30)),
+    );
+    let (known, ()) = tokio::join!(wait, close);
+    assert!(!known.unwrap());
+}
+
+/// Without now playing data, the wait ends at the limit and the protocol stays open.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn apple_tv_now_playing_wait_ends_at_limit() {
+    use ratv::{AppleTv, Endpoints, Protocol};
+
+    let (creds, controller) = pair().await;
+    let log = Arc::new(Mutex::new(Log {
+        no_now_playing: true,
+        ..Log::default()
+    }));
+    let endpoints = Endpoints {
+        companion: Some(listen(controller, log).await),
+        airplay: None,
+    };
+    let tv = AppleTv::connect(&endpoints, &creds, &options())
+        .await
+        .unwrap();
+    assert!(!tv.wait_now_playing_known(Duration::from_millis(50)).await);
+    assert!(tv.is_open(Protocol::Companion));
+    tv.close().await.unwrap();
+}
+
+/// The wait ends when the first now playing event that can be read comes.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn apple_tv_now_playing_wait_ends_on_data() {
+    use ratv::{AppleTv, Endpoints};
+
+    let (creds, controller) = pair().await;
+    let log = Arc::new(Mutex::new(Log {
+        late_now_playing: true,
+        ..Log::default()
+    }));
+    let endpoints = Endpoints {
+        companion: Some(listen(controller, log).await),
+        airplay: None,
+    };
+    let tv = AppleTv::connect(&endpoints, &creds, &options())
+        .await
+        .unwrap();
+    assert!(!tv.now_playing_known());
+    let (known, accounts) = tokio::join!(
+        tv.wait_now_playing_known(Duration::from_secs(2)),
+        tv.accounts()
+    );
+    accounts.unwrap();
+    assert!(known);
+    tv.close().await.unwrap();
+}
+
+/// A handle from a Companion client that was connected on its own.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn apple_tv_from_companion_client() {
+    use ratv::{AppleTv, Protocol};
+
+    let (client, _log) = connect().await;
+    let tv = AppleTv::from_clients(Some(client), None, &options()).unwrap();
+    assert!(tv.is_open(Protocol::Companion));
+    assert!(!tv.is_open(Protocol::Mrp));
+    assert_eq!(tv.power_state().await.unwrap(), AttentionState::Awake);
+    let np = tv.now_playing();
+    assert_eq!(np.borrow().title.as_deref(), Some("Nocturne"));
+    tv.close().await.unwrap();
 }
 
 /// A closed Companion connects again, and the new handle has the merged

@@ -88,6 +88,8 @@ fuzz_target!(|data: &[u8]| {
         assert!(c.complete_devices().iter().all(|d| !d.addresses.is_empty()));
         for device in c.devices().iter().chain(&c.complete_devices()) {
             let _ = (device.name(), device.model(), device.identifier());
+            let _ = device.is_apple_tv();
+            assert_eq!(device.identifiers().next(), device.identifier());
             let _ = device.socket_addr(ServiceKind::Companion);
             let addrs = &device.addresses;
             for (i, a) in addrs.iter().enumerate() {

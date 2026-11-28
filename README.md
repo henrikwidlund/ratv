@@ -43,8 +43,9 @@ Each method uses the protocol that supports it:
 | Siri                                                                                                      | Companion, else MRP                           |
 
 Some calls are only on the protocol clients from `AppleTv::companion` and
-`AppleTv::mrp`, for example the power state and changes to the output
-devices.
+`AppleTv::mrp`, for example Companion events and changes to the output
+devices. `AppleTv::from_clients` makes a handle from clients that were
+connected on their own.
 
 What each protocol gives. This matters for a build with one protocol only
 (see [Features](#features)):
@@ -52,10 +53,10 @@ What each protocol gives. This matters for a build with one protocol only
 - Companion: keys, touch, power, apps, accounts, text input, volume,
   playback commands (play, pause, next, previous, skip, fast-forward,
   rewind), what is playing (title, state, rate, position, duration, artwork,
-  subtitle state), which media controls the app in front supports, Guide
+  subtitles on or off), which media controls the app in front supports, Guide
   button support, Siri voice input.
 - MRP: keys, what is playing (all fields except the artwork image and
-  subtitle state), artwork, playback commands, languages, chapters, play
+  subtitles on or off), artwork, playback commands, languages, chapters, play
   queue, volume, output devices, Siri voice input.
 
 What you can do:
@@ -74,7 +75,7 @@ What you can do:
   rewind, playback speed, shuffle, repeat, chapters, audio and subtitle
   languages, rating, like and dislike.
 - What is playing: title, artist, album, genre, age rating, season,
-  episode, state, rate, position, duration, artwork, subtitle state, and the
+  episode, state, rate, position, duration, artwork, subtitles on or off, and the
   commands that the app supports. The Apple TV app sends some of them in a
   separate archive, see [What is playing](#what-is-playing).
 - Play queue of the player (`NowPlaying::up_next`), and play an item from
@@ -194,15 +195,18 @@ async fn control() -> Result<(), Box<dyn std::error::Error>> {
   connecting again. `AppleTv` and the clients are fast to clone.
 - When a call fails with an error where `Error::is_closed` is true, the
   connection is closed; connect again.
-- `AppleTv::closed` returns when one of its connections closes. Then close
-  all and connect again, or call `connect_missing`. `connect_missing` also
-  adds a protocol that did not connect (`Error::NotConnected`).
+- `AppleTv::closed` returns when one of its connections closes.
+  `AppleTv::closed_protocol` waits only on open connections and says which
+  one closed. After either returns, close all and connect again, or call
+  `connect_missing`. `connect_missing` also adds a protocol that did not
+  connect (`Error::NotConnected`).
 
 ### What is playing
 
 `AppleTv::now_playing` uses the MRP data, with state and position from
-Companion, which change about 0.5 s sooner. The artwork image and subtitle
-state also come from Companion, when both protocols name the same item.
+Companion, which change about 0.5 s sooner. The artwork image and whether
+subtitles are on also come from Companion, when both protocols name the
+same item.
 
 The Apple TV app sends some fields in a separate archive, not in the normal
 metadata fields. `NowPlaying` reads them too: genre and age rating for
@@ -290,7 +294,7 @@ commands at the top.
 The library logs with [`tracing`](https://docs.rs/tracing).
 
 - `warn`: something went wrong, but the library continues, for example when
-  one protocol did not connect, because the connect can succeed without it.
+  frames were skipped while waiting for a pairing reply.
 - `debug`: connect, disconnect, handshake steps, failed or timed out
   requests, Siri steps.
 - `trace`: each message sent and received, with kind, id and size.
@@ -339,8 +343,8 @@ Apps decide how they handle commands. Check `NowPlaying::supports` before
 you show a control.
 
 - Fast-forward and rewind: Disney+ does not stop when asked, so `AppleTv`
-  skips forward and back instead. HBO Max and Netflix do not list them.
-  Skip works in all three.
+  skips forward and back instead (list in `ClientOptions::skip_only_apps`).
+  HBO Max and Netflix do not list them. Skip works in all three.
 - Playback speed: some apps list `ChangePlaybackRate` without any rates, or
   with scan rates only. Apple Podcasts then skips to the next episode, and
   the Apple TV app changes its scan speed. So `set_playback_rate` sends only

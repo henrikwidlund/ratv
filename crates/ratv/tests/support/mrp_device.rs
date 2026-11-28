@@ -494,6 +494,7 @@ fn music_client() -> proto::NowPlayingClient {
 fn supported_commands() -> proto::SupportedCommands {
     proto::SupportedCommands {
         supported_commands: [
+            Command::ChangeRepeatMode,
             Command::NextChapter,
             Command::Pause,
             Command::SeekToPlaybackPosition,

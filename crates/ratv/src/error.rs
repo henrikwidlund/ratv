@@ -166,6 +166,40 @@ impl Error {
         matches!(self, Self::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused)
     }
 
+    /// True if something did not finish in time: [`Error::Timeout`],
+    /// [`Error::NoAnswer`], [`Error::SendTimeout`], a network timeout
+    /// ([`std::io::ErrorKind::TimedOut`]), and a pairing step that timed out.
+    /// The device may be busy, asleep or gone. [`Error::QueueFull`] also means
+    /// that the device does not read, but is not included.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            Self::Timeout | Self::NoAnswer(_) | Self::SendTimeout(_) => true,
+            Self::Io(e) => e.kind() == std::io::ErrorKind::TimedOut,
+            #[cfg(feature = "companion")]
+            Self::PairingStep { source, .. } => source.is_timeout(),
+            _ => false,
+        }
+    }
+
+    /// True if the network or the route to the device is down
+    /// ([`std::io::ErrorKind::NetworkUnreachable`],
+    /// [`std::io::ErrorKind::HostUnreachable`] or
+    /// [`std::io::ErrorKind::NetworkDown`]). This is common right after the
+    /// host starts or changes its network setup. Connect again later.
+    #[must_use]
+    pub fn is_network_down(&self) -> bool {
+        use std::io::ErrorKind;
+
+        matches!(
+            self,
+            Self::Io(e) if matches!(
+                e.kind(),
+                ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::NetworkDown
+            )
+        )
+    }
+
     /// True if the device got a request and answered with an error, for
     /// example because the app has no handler for a command. Companion connect
     /// also returns it if the device rejects the system info or session start
@@ -422,6 +456,54 @@ mod tests {
         assert!(io(std::io::ErrorKind::ConnectionRefused).is_refused());
         assert!(!io(std::io::ErrorKind::TimedOut).is_refused());
         assert!(!Error::Timeout.is_refused());
+    }
+
+    #[test]
+    fn is_timeout() {
+        let io = |kind| Error::Io(std::io::Error::from(kind));
+        for e in [
+            Error::Timeout,
+            Error::NoAnswer("x"),
+            Error::SendTimeout("x"),
+            io(std::io::ErrorKind::TimedOut),
+        ] {
+            assert!(e.is_timeout(), "{e}");
+        }
+        for e in [
+            Error::QueueFull,
+            Error::Closed,
+            Error::Disconnected,
+            io(std::io::ErrorKind::ConnectionRefused),
+        ] {
+            assert!(!e.is_timeout(), "{e}");
+        }
+        #[cfg(feature = "companion")]
+        {
+            let step = |source| Error::PairingStep {
+                step: "pair-setup M2",
+                skipped: Vec::new(),
+                source: Box::new(source),
+            };
+            assert!(step(Error::Timeout).is_timeout());
+            assert!(!step(Error::Closed).is_timeout());
+        }
+    }
+
+    #[test]
+    fn is_network_down() {
+        use std::io::ErrorKind;
+
+        let io = |kind| Error::Io(std::io::Error::from(kind));
+        for kind in [
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkDown,
+        ] {
+            assert!(io(kind).is_network_down(), "{kind}");
+        }
+        assert!(!io(ErrorKind::ConnectionRefused).is_network_down());
+        assert!(!io(ErrorKind::TimedOut).is_network_down());
+        assert!(!Error::Timeout.is_network_down());
     }
 
     #[test]

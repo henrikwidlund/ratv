@@ -48,6 +48,10 @@ struct Log {
     /// `FetchCurrentNowPlayingInfoEvent`, and an empty one before the answer
     /// to `FetchUserAccountsEvent`.
     late_now_playing: bool,
+    /// Sends the `SupportedActions` event that answers
+    /// `FetchSupportedActionsEvent` only before the answer to
+    /// `FetchUserAccountsEvent`, followed by a second one for a screen change.
+    late_screen: bool,
     /// Does not answer `_sessionStop`.
     no_stop_reply: bool,
     /// Sends an asleep power state event before it handles the next message,
@@ -241,6 +245,20 @@ fn now_playing_event_with(archive: &[u8]) -> Vec<u8> {
         e.str("_t").int(MessageType::Event as i64);
         e.str("_c").dict(1, |e| {
             e.str("NowPlayingInfoKey").data(archive);
+        });
+    });
+    ev
+}
+
+/// `SupportedActions` event.
+fn screen_event(guide: bool) -> Vec<u8> {
+    let mut ev = Vec::new();
+    Encoder::new(&mut ev).dict(4, |e| {
+        e.str("_i").str("SupportedActions");
+        e.str("_x").int(3);
+        e.str("_t").int(MessageType::Event as i64);
+        e.str("_c").dict(1, |e| {
+            e.str("GuideSupportedKey").bool(guide);
         });
     });
     ev
@@ -462,17 +480,10 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                 });
             })),
             "FetchSupportedActionsEvent" => {
-                // Like a real device, the event comes before the response.
-                let mut ev = Vec::new();
-                Encoder::new(&mut ev).dict(4, |e| {
-                    e.str("_i").str("SupportedActions");
-                    e.str("_x").int(3);
-                    e.str("_t").int(MessageType::Event as i64);
-                    e.str("_c").dict(1, |e| {
-                        e.str("GuideSupportedKey").bool(true);
-                    });
-                });
-                send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
+                // The event comes before the response; `late_screen` tests the other order.
+                if !log.lock().unwrap().late_screen {
+                    send(&mut s, &mut conn, FrameType::E_OPACK, &screen_event(true)).await;
+                }
                 Some(response(xid, &id, empty))
             }
             "FetchCurrentNowPlayingInfoEvent" if log.lock().unwrap().no_now_playing => None,
@@ -487,6 +498,11 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                 Some(response(xid, &id, empty))
             }
             "FetchUserAccountsEvent" => {
+                if log.lock().unwrap().late_screen {
+                    for guide in [true, false] {
+                        send(&mut s, &mut conn, FrameType::E_OPACK, &screen_event(guide)).await;
+                    }
+                }
                 if log.lock().unwrap().late_now_playing {
                     send(
                         &mut s,
