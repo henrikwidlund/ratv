@@ -985,7 +985,7 @@ impl NowPlayingState {
             &player.commands
         };
         np.commands = enabled(commands);
-        let find = |cmd: Command| commands.iter().find(|c| c.command == Some(cmd as i32));
+        let find = |cmd: Command| command_info(commands, cmd);
         if let Some(item) = player.item() {
             copy_item(item, &mut np);
         }
@@ -1262,15 +1262,22 @@ fn enabled(commands: &[CommandInfo]) -> Vec<Command> {
         .collect()
 }
 
+/// The entry for `cmd`: the first enabled one, else the first one.
+fn command_info(commands: &[CommandInfo], cmd: Command) -> Option<&CommandInfo> {
+    let mut entries = commands.iter().filter(|c| c.command == Some(cmd as i32));
+    let first = entries.next()?;
+    if first.enabled != Some(false) {
+        return Some(first);
+    }
+    entries.find(|c| c.enabled != Some(false)).or(Some(first))
+}
+
 fn mode(
     commands: &[CommandInfo],
     cmd: Command,
     f: impl Fn(&CommandInfo) -> Option<i32>,
 ) -> Option<i32> {
-    commands
-        .iter()
-        .find(|c| c.command == Some(cmd as i32))
-        .and_then(f)
+    command_info(commands, cmd).and_then(f)
 }
 
 #[cfg(test)]
@@ -1623,6 +1630,54 @@ mod tests {
         assert_eq!(np.liked, Some(true));
         assert_eq!(np.disliked, None);
         assert_eq!(np.rating_range, Some((0.0, 5.0)));
+    }
+
+    #[test]
+    fn duplicate_commands() {
+        let mut s = NowPlayingState::new();
+        set_client(&mut s, "com.apple.TVMusic");
+        let mut msg = playing();
+        let infos = &mut msg.supported_commands.as_mut().unwrap().supported_commands;
+        let rates = |enabled, supported_rates| CommandInfo {
+            command: Some(Command::ChangePlaybackRate as i32),
+            enabled,
+            supported_rates,
+            ..Default::default()
+        };
+        let interval = |enabled, interval| CommandInfo {
+            command: Some(Command::SkipForward as i32),
+            enabled,
+            preferred_intervals: vec![interval],
+            ..Default::default()
+        };
+        let repeat = |enabled, mode: proto::repeat_mode::Enum| CommandInfo {
+            command: Some(Command::ChangeRepeatMode as i32),
+            enabled,
+            repeat_mode: Some(mode as i32),
+            ..Default::default()
+        };
+        infos.extend([
+            rates(Some(false), vec![8.0]),
+            rates(None, vec![1.0, 1.5]),
+            rates(Some(true), vec![2.0]),
+            interval(Some(false), 10.0),
+            interval(Some(true), 15.0),
+            repeat(Some(false), proto::repeat_mode::Enum::One),
+            repeat(None, proto::repeat_mode::Enum::All),
+        ]);
+        assert!(s.apply(&env(&msg)).unwrap());
+        let np = s.now_playing();
+        assert_eq!(np.supported_rates, [1.0, 1.5]);
+        assert_eq!(np.listed_rate(1.5), Some(1.5));
+        assert_eq!(np.skip_forward_interval, Some(15.0));
+        assert_eq!(np.repeat, Some(proto::repeat_mode::Enum::All));
+
+        // All entries disabled: the first one.
+        let infos = &mut msg.supported_commands.as_mut().unwrap().supported_commands;
+        infos.retain(|c| c.command != Some(Command::SkipForward as i32));
+        infos.extend([interval(Some(false), 10.0), interval(Some(false), 15.0)]);
+        assert!(s.apply(&env(&msg)).unwrap());
+        assert_eq!(s.now_playing().skip_forward_interval, Some(10.0));
     }
 
     #[test]
