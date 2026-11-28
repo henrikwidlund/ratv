@@ -436,6 +436,9 @@ struct Inner {
     task: JoinHandle<()>,
     /// Voice input device id, registered on first use of Siri.
     voice_device: tokio::sync::OnceCell<i32>,
+    /// When the session was set up.
+    #[cfg(feature = "companion")]
+    connected_at: Instant,
     span: Span,
 }
 
@@ -626,6 +629,8 @@ impl Client {
             output_uid,
             next_id: AtomicU32::new(6),
             voice_device: tokio::sync::OnceCell::new(),
+            #[cfg(feature = "companion")]
+            connected_at: Instant::now(),
             timeout: options.timeout,
             task,
             span,
@@ -640,6 +645,12 @@ impl Client {
     #[cfg(feature = "companion")]
     pub(crate) fn now_playing_sent(&self) -> bool {
         self.inner.now_playing.has_changed().unwrap_or(false)
+    }
+
+    /// When the session was set up, at the end of [`connect`](Self::connect).
+    #[cfg(feature = "companion")]
+    pub(crate) fn connected_at(&self) -> Instant {
+        self.inner.connected_at
     }
 
     /// Device info from the connection handshake.

@@ -53,9 +53,9 @@ pub struct ClientOptions {
     pub max_silent_timeouts: u32,
     /// Used by [`AppleTv`](crate::AppleTv): right after connect, playback calls
     /// wait until the app's command list arrives, at most until this time
-    /// after connect. Apps may ignore commands sent before it. Volume calls
-    /// wait for the volume state in the same way. `Duration::ZERO` never waits.
-    /// The default is 1 s.
+    /// after the MRP connection was set up. Apps may ignore commands sent
+    /// before it. Volume calls wait for the volume state in the same way.
+    /// `Duration::ZERO` never waits. The default is 1 s.
     pub state_wait: Duration,
     /// Used by [`AppleTv`](crate::AppleTv): bundle ids of apps that list fast
     /// forward and rewind but do not handle them well. For these apps,

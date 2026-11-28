@@ -1270,6 +1270,40 @@ async fn from_clients_uses_given_client() {
     assert!(matches!(err, Error::NoEndpoints), "{err}");
 }
 
+/// `AppleTv` playback calls wait for the command list at most
+/// `state_wait` after the MRP connect, also when the handle is made later
+/// with `from_clients`.
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn from_clients_waits_from_mrp_connect() {
+    use ratv::AppleTv;
+
+    let mut options = options();
+    options.state_wait = Duration::from_millis(500);
+    // Plays on a new device that sends no command list, so playback calls wait.
+    let play = async |sleep: Duration| {
+        let device = start_device().await;
+        device.log.lock().unwrap().late_commands = true;
+        let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+        let client = Client::connect(addr, &credentials(), &options)
+            .await
+            .unwrap();
+        tokio::time::sleep(sleep).await;
+        let tv = AppleTv::from_clients(None, Some(client), &options).unwrap();
+        let start = Instant::now();
+        tv.play().await.unwrap();
+        let waited = start.elapsed();
+        tv.close().await.unwrap();
+        assert_eq!(device.log.lock().unwrap().commands, [Command::Play as i32]);
+        waited
+    };
+
+    let waited = play(Duration::ZERO).await;
+    assert!(waited >= Duration::from_millis(400), "{waited:?}");
+    let waited = play(options.state_wait).await;
+    assert!(waited < Duration::from_millis(300), "{waited:?}");
+}
+
 /// Connects to a fake device that sends the command list only with the 404
 /// answer to `SkipForward` or `Stop`.
 #[cfg(feature = "companion")]

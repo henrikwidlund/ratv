@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -265,8 +265,8 @@ impl Scrubs {
 /// command, they use another way to do the same, for example a key press.
 /// Shuffle and repeat calls fail with [`Error::InvalidArgument`] instead.
 /// Without a command list, all calls send the command.
-/// Right after connect, they first wait until the list arrives, at most
-/// [`ClientOptions::state_wait`].
+/// Right after the MRP connect, they first wait until the list arrives, at
+/// most [`ClientOptions::state_wait`].
 ///
 /// ```no_run
 /// # async fn run(endpoints: ratv::Endpoints, credentials: ratv::Credentials) -> Result<(), ratv::Error> {
@@ -283,7 +283,6 @@ impl Scrubs {
 pub struct AppleTv {
     companion: Option<companion::Client>,
     mrp: Option<mrp::Client>,
-    connected_at: Instant,
     scrubs: Arc<Scrubs>,
     policy: Arc<Policy>,
     /// Now playing: merged when Companion connected, else from MRP. After
@@ -313,13 +312,7 @@ impl AppleTv {
                 connect_clients(endpoints, credentials, options, true, true).await;
             let companion = split("Companion", companion);
             let mrp = split("MRP", mrp);
-            let tv = Self::assemble(
-                companion,
-                mrp,
-                Instant::now(),
-                Arc::default(),
-                Policy::new(options),
-            )?;
+            let tv = Self::assemble(companion, mrp, Arc::default(), Policy::new(options))?;
             tv.log_connect();
             Ok(tv)
         }
@@ -331,8 +324,9 @@ impl AppleTv {
     /// example with [`companion::Client::connect`] and [`mrp::Client::connect`].
     /// Both must be connected to the same device. Uses
     /// [`ClientOptions::state_wait`] and [`ClientOptions::skip_only_apps`]
-    /// from `options`; playback calls wait for the command list as after
-    /// [`connect`](Self::connect), counted from this call.
+    /// from `options`; playback and volume calls wait as after
+    /// [`connect`](Self::connect), counted from the end of
+    /// [`mrp::Client::connect`].
     /// [`connect_error`](Self::connect_error) is `None` for both protocols.
     ///
     /// A client that has closed is kept, as in a handle where that protocol
@@ -348,7 +342,6 @@ impl AppleTv {
         Self::assemble(
             (companion, None),
             (mrp, None),
-            Instant::now(),
             Arc::default(),
             Policy::new(options),
         )
@@ -445,12 +438,11 @@ impl AppleTv {
         if new_companion.is_none() && new_mrp.is_none() {
             return Err(first_error(companion_error, mrp_error));
         }
-        // A new MRP connection has no scrub state yet, and playback calls
-        // wait for its command list.
-        let (connected_at, scrubs) = if new_mrp.is_some() {
-            (Instant::now(), Arc::default())
+        // A new MRP connection has no scrub state yet.
+        let scrubs = if new_mrp.is_some() {
+            Arc::default()
         } else {
-            (self.connected_at, self.scrubs.clone())
+            self.scrubs.clone()
         };
         let tv = Self::assemble(
             (
@@ -458,7 +450,6 @@ impl AppleTv {
                 companion_error,
             ),
             (new_mrp.or_else(|| mrp.cloned()), mrp_error),
-            connected_at,
             scrubs,
             self.policy.clone(),
         )?;
@@ -471,7 +462,6 @@ impl AppleTv {
     fn assemble(
         (companion, companion_error): (Option<companion::Client>, Option<Arc<Error>>),
         (mrp, mrp_error): (Option<mrp::Client>, Option<Arc<Error>>),
-        connected_at: Instant,
         scrubs: Arc<Scrubs>,
         policy: Arc<Policy>,
     ) -> Result<Self, Error> {
@@ -490,7 +480,6 @@ impl AppleTv {
         Ok(Self {
             companion,
             mrp,
-            connected_at,
             scrubs,
             policy,
             now_playing,
@@ -749,8 +738,8 @@ impl AppleTv {
         Some(f(&m.now_playing().borrow()))
     }
 
-    /// Right after connect, waits until the app's command list arrives, see
-    /// [`ClientOptions::state_wait`].
+    /// Right after the MRP connect, waits until the app's command list
+    /// arrives, see [`ClientOptions::state_wait`].
     async fn wait_for_state(&self) {
         let Some(m) = self.open_mrp() else {
             return;
@@ -758,7 +747,7 @@ impl AppleTv {
         let Some(left) = self
             .policy
             .state_wait
-            .checked_sub(self.connected_at.elapsed())
+            .checked_sub(m.connected_at().elapsed())
         else {
             return;
         };
@@ -1323,7 +1312,8 @@ impl AppleTv {
     }
 
     /// Fails if MRP reports that the device cannot change the volume. Right after
-    /// connect, waits for the volume state like [`wait_for_state`](Self::wait_for_state).
+    /// the MRP connect, waits for the volume state like
+    /// [`wait_for_state`](Self::wait_for_state).
     async fn check_volume(&self) -> Result<(), Error> {
         let Some(m) = self.open_mrp() else {
             return Ok(());
@@ -1332,7 +1322,7 @@ impl AppleTv {
         if let Some(left) = self
             .policy
             .state_wait
-            .checked_sub(self.connected_at.elapsed())
+            .checked_sub(m.connected_at().elapsed())
         {
             let _ = tokio::time::timeout(left, volume.wait_for(|v| v.available.is_some())).await;
         }
