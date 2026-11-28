@@ -465,8 +465,10 @@ pub fn next_chapter_start(chapters: &[Chapter], position: f64) -> Option<f64> {
 }
 
 /// Start of the current chapter, or of the previous one in the first 3 s of
-/// a chapter. Chapters without a start are skipped. Expects chapters sorted
-/// by start. `None` if there is no such chapter, or if `position` is NaN.
+/// a chapter.
+///
+/// Chapters without a start are skipped. Expects chapters sorted by start.
+/// `None` if there is no such chapter, or if `position` is NaN.
 #[must_use]
 pub fn previous_chapter_start(chapters: &[Chapter], position: f64) -> Option<f64> {
     chapters
