@@ -1282,6 +1282,38 @@ mod tests {
         out.into()
     }
 
+    /// Archive with a state, a rate, a title, a position and a 20 kB image.
+    fn archive(title: &str, state: i64, elapsed: f64) -> Vec<u8> {
+        let dict = |entries: Vec<(&'static str, P<'static>)>| -> P<'static> {
+            P::Dict(entries.into_iter().map(|(k, v)| (k.into(), v)).collect())
+        };
+        dict(vec![
+            ("$top", dict(vec![("root", P::Uid(1))])),
+            (
+                "$objects",
+                P::Array(vec![
+                    P::String("$null".into()),
+                    dict(vec![
+                        ("playbackState", P::Uid(2)),
+                        ("playbackRate", P::Uid(3)),
+                        ("metadata", P::Uid(4)),
+                        ("imageData", P::Uid(5)),
+                    ]),
+                    P::Int(state),
+                    P::Real(if state == 1 { 1.0 } else { 0.0 }),
+                    dict(vec![
+                        ("title", P::Uid(6)),
+                        ("timeOffset", P::Real(elapsed)),
+                        ("timestamp", P::Real(100.0)),
+                    ]),
+                    P::Data(vec![0xAB; 20_000].into()),
+                    P::String(title.to_owned().into()),
+                ]),
+            ),
+        ])
+        .encode()
+    }
+
     /// Archive whose root has no fields.
     fn empty_archive() -> Vec<u8> {
         P::Dict(vec![
@@ -1389,5 +1421,85 @@ mod tests {
         );
         assert_eq!(state(), NP_KNOWN);
         assert!(!rx.has_changed().unwrap());
+    }
+
+    /// Checks allocations of received messages. The counter is per thread.
+    #[test]
+    fn dispatch_allocations() {
+        use allocation_counter::measure;
+
+        /// OPACK message with type `ty`, plus the two entries that `fields`
+        /// writes.
+        fn message(ty: MessageType, fields: impl FnOnce(&mut Encoder<'_>)) -> Bytes {
+            let mut out = Vec::new();
+            Encoder::new(&mut out).dict(3, |e| {
+                e.str("_t").int(ty as i64);
+                fields(e);
+            });
+            out.into()
+        }
+
+        let shared = Shared::default();
+        let (events, _events_rx) = broadcast::channel(4);
+        let (tx, mut rx) = watch::channel(NowPlaying::default());
+        let measured = |payload: &Bytes| {
+            let payload = payload.clone();
+            measure(|| dispatch(FrameType::E_OPACK, payload, &shared, &events, &tx))
+        };
+
+        let playing = now_playing_event(&archive("Nocturne", 1, 10.0));
+        // The first call stores the title, the image and the state.
+        measured(&playing);
+        let np = rx.borrow_and_update();
+        assert_eq!(np.title.as_deref(), Some("Nocturne"));
+        assert_eq!(np.artwork.as_ref().map(Bytes::len), Some(20_000));
+        assert_eq!(
+            np.state,
+            Some(ratv_companion::now_playing::PlaybackState::Playing)
+        );
+        drop(np);
+        let info = measured(&playing);
+        // The OPACK message: 2. The archive: 5.
+        assert!(info.count_total <= 7, "same now playing allocated {info:?}");
+        assert!(!rx.has_changed().unwrap());
+        // The message was decoded.
+        assert!(info.count_total >= 1, "same now playing allocated {info:?}");
+        let paused = now_playing_event(&archive("Nocturne", 2, 11.0));
+        let info = measured(&paused);
+        // As above. The new value is set in place.
+        assert!(
+            info.count_total <= 7,
+            "now playing change allocated {info:?}"
+        );
+        assert_eq!(
+            rx.borrow().state,
+            Some(ratv_companion::now_playing::PlaybackState::Paused)
+        );
+
+        let media = message(MessageType::Event, |e| {
+            e.str("_i").str(event::MEDIA_CONTROL);
+            e.str("_c").dict(1, |e| {
+                e.str("_mcF").int(0x103);
+            });
+        });
+        let info = measured(&media);
+        // The OPACK message.
+        assert!(info.count_total <= 2, "_iMC allocated {info:?}");
+        assert_eq!(
+            shared.media_controls.load(Ordering::Relaxed),
+            MEDIA_KNOWN | 0x103
+        );
+
+        let (reply, mut reply_rx) = oneshot::channel();
+        shared.outbox().pending.push((7, reply));
+        let response = message(MessageType::Response, |e| {
+            e.str("_x").int(7);
+            e.str("_c").dict(0, |_| {});
+        });
+        let info = measured(&response);
+        // The OPACK message.
+        assert!(info.count_total <= 1, "response allocated {info:?}");
+        assert!(matches!(reply_rx.try_recv(), Ok(Ok(_))));
+        assert!(shared.outbox().pending.is_empty());
     }
 }

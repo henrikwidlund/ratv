@@ -989,6 +989,7 @@ dependencies = [
 name = "ratv"
 version = "0.1.0"
 dependencies = [
+ "allocation-counter",
  "bytes",
  "ed25519-dalek",
  "getrandom",

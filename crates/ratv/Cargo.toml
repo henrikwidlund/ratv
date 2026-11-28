@@ -58,6 +58,7 @@ ratv-hap = { workspace = true, features = ["accessory"] }
 ratv-companion.workspace = true
 tokio = { version = "1", features = ["full", "test-util"] }
 ed25519-dalek.workspace = true
+allocation-counter.workspace = true
 prost.workspace = true
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

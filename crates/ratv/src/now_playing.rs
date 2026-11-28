@@ -1240,4 +1240,80 @@ mod tests {
         assert_eq!(rx.borrow().app, other_app.app);
         drop(task);
     }
+
+    /// With MRP, the merge copies only when MRP changes. Without MRP, it
+    /// copies the Companion data. The counter is per thread.
+    #[test]
+    fn update_allocations() {
+        use allocation_counter::measure;
+
+        let mut base = mrp("Nocturne", PlaybackState::Playing, 1.0, 10.0);
+        base.app_name = Some("TV".into());
+        let (mrp_tx, mut mrp_rx) = watch::channel(base);
+        let (comp_tx, mut comp_rx) = watch::channel(comp(Some("Nocturne"), C::Playing, 1.0, 10.0));
+        let (tx, rx) = watch::channel(NowPlaying::default());
+        let mut m = Merger::default();
+        let mut known = Known {
+            known: true,
+            late: true,
+        };
+        let mut run = |m: &mut Merger,
+                       mrp_rx: Option<&mut watch::Receiver<NowPlaying>>,
+                       base_changed,
+                       comp_changed| {
+            update(
+                m,
+                &tx,
+                mrp_rx,
+                &mut comp_rx,
+                base_changed,
+                comp_changed,
+                &mut known,
+            );
+        };
+        // The first call copies the MRP data and stores the MRP app and the
+        // Companion title.
+        run(&mut m, Some(&mut mrp_rx), true, false);
+        assert_eq!(rx.borrow().state, Some(PlaybackState::Playing));
+        assert_eq!(rx.borrow().elapsed, Some(10.0));
+
+        let info = measure(|| {
+            for i in 0..16 {
+                let state = if i % 2 == 0 { C::Playing } else { C::Paused };
+                comp_tx.send_modify(|c| {
+                    c.state = Some(state);
+                    c.elapsed = Some(f64::from(i));
+                });
+                run(&mut m, Some(&mut mrp_rx), false, true);
+            }
+        });
+        assert_eq!(info.count_total, 0, "Companion change allocated {info:?}");
+        assert_eq!(rx.borrow().state, Some(PlaybackState::Paused));
+        assert_eq!(rx.borrow().elapsed, Some(15.0));
+
+        let info = measure(|| {
+            mrp_tx.send_modify(|np| np.elapsed = Some(20.0));
+            run(&mut m, Some(&mut mrp_rx), true, false);
+        });
+        // The copy of the MRP data: app, app name, title and artist.
+        assert!(info.count_total <= 4, "MRP change allocated {info:?}");
+        assert_eq!(rx.borrow().elapsed, Some(20.0));
+
+        // The merge does not set the artist, so only a copy brings the new one.
+        mrp_tx.send_modify(|np| np.artist = Some("Other".into()));
+        let info = measure(|| run(&mut m, Some(&mut mrp_rx), false, true));
+        // A Companion wake that also sees an MRP change: the same copy.
+        assert!(info.count_total <= 4, "Companion wake allocated {info:?}");
+        assert_eq!(rx.borrow().artist.as_deref(), Some("Other"));
+
+        m.mrp_closed();
+        let info = measure(|| {
+            comp_tx.send_modify(|c| c.elapsed = Some(30.0));
+            run(&mut m, None, true, true);
+        });
+        // Without MRP: the title in the copy of the Companion data.
+        assert!(info.count_total <= 1, "Companion only allocated {info:?}");
+        assert_eq!(rx.borrow().elapsed, Some(30.0));
+        assert_eq!(rx.borrow().app, None);
+    }
 }
