@@ -9,6 +9,7 @@
 //! `ratv-airplay`, `ratv-mrp`) are sans-IO. This crate runs them with tokio.
 //!
 //! ```no_run
+//! # #[cfg(feature = "companion")]
 //! # async fn run() -> Result<(), ratv::Error> {
 //! use ratv::companion::{self, ClientOptions, HidCommand};
 //!

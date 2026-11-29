@@ -58,7 +58,9 @@ Describe breaking changes in the PR and explain why they are needed.
     cargo fmt --manifest-path fuzz/Cargo.toml --check
     RUSTFLAGS="-D warnings" cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets
     for f in "" companion mrp discovery companion,mrp mrp,opus; do
+      RUSTFLAGS="-D warnings" cargo clippy --locked -p ratv --no-default-features --features "$f" --all-targets
       RUSTFLAGS="-D warnings" cargo check --locked -p ratv --no-default-features --features "$f"
+      cargo test --locked -p ratv --no-default-features --features "$f" --doc
     done
     ```
     - All checks must pass.

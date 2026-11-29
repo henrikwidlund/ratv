@@ -42,7 +42,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features
 
-      - name: Clippy per feature
+      - name: Checks per feature
         shell: bash
         run: |
           for f in "" companion mrp discovery companion,mrp mrp,opus; do
@@ -50,6 +50,7 @@ jobs:
             cargo clippy --locked -p ratv --no-default-features --features "$f" --all-targets
             # Without dev-dependencies, which turn on more tokio and ratv-hap features.
             cargo check --locked -p ratv --no-default-features --features "$f"
+            cargo test --locked -p ratv --no-default-features --features "$f" --doc
             echo "::endgroup::"
           done
 
