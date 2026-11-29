@@ -111,7 +111,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (None, "info") => info(&tv).await?,
         (None, "device_info") => println!(
             "{:#?}",
-            tv.mrp().ok_or("MRP is not connected")?.device_info()
+            tv.mrp()
+                .ok_or(ratv::Error::NotConnected(ratv::Protocol::Mrp))?
+                .device_info()
         ),
         (None, "languages") => print_languages(&tv).await?,
         (None, "subtitles_off") => subtitles_off(&tv).await?,
@@ -186,7 +188,9 @@ async fn ask_siri_pcm(
         .map(|&b| i16::from_le_bytes(b))
         .collect();
     let mut siri = if mrp {
-        let client = tv.mrp().ok_or("MRP is not connected")?;
+        let client = tv
+            .mrp()
+            .ok_or(ratv::Error::NotConnected(ratv::Protocol::Mrp))?;
         ratv::Siri::Mrp(client.start_siri().await?)
     } else {
         tv.start_siri().await?
@@ -354,7 +358,9 @@ async fn scrub(tv: &AppleTv, forward: bool, seconds: f64) -> Result<(), ratv::Er
 
 /// Fast forward or rewind for `seconds` with MRP commands.
 async fn scrub_mrp(tv: &AppleTv, forward: bool, seconds: f64) -> Result<(), ratv::Error> {
-    let m = tv.mrp().ok_or(ratv::Error::NotConnected("MRP"))?;
+    let m = tv
+        .mrp()
+        .ok_or(ratv::Error::NotConnected(ratv::Protocol::Mrp))?;
     let (begin, end) = if forward {
         (mrp::Command::BeginFastForward, mrp::Command::EndFastForward)
     } else {
@@ -369,7 +375,7 @@ async fn scrub_mrp(tv: &AppleTv, forward: bool, seconds: f64) -> Result<(), ratv
 async fn scrub_companion(tv: &AppleTv, forward: bool, seconds: f64) -> Result<(), ratv::Error> {
     let c = tv
         .companion()
-        .ok_or(ratv::Error::NotConnected("Companion"))?;
+        .ok_or(ratv::Error::NotConnected(ratv::Protocol::Companion))?;
     let (begin, end) = if forward {
         (MediaControl::FastForwardBegin, MediaControl::FastForwardEnd)
     } else {
@@ -571,7 +577,7 @@ async fn swipe(tv: &AppleTv, v: &str) -> Result<(), Box<dyn std::error::Error>> 
 async fn set_outputs(tv: &AppleTv, uids: &str) -> Result<(), Box<dyn std::error::Error>> {
     let uids: Vec<&str> = uids.split(',').collect();
     tv.mrp()
-        .ok_or(ratv::Error::NotConnected("MRP"))?
+        .ok_or(ratv::Error::NotConnected(ratv::Protocol::Mrp))?
         .set_outputs(&uids)
         .await?;
     // The new group arrives in a device info update.
@@ -581,7 +587,9 @@ async fn set_outputs(tv: &AppleTv, uids: &str) -> Result<(), Box<dyn std::error:
 
 /// Prints the volume once, or every change with `watch`.
 async fn print_volume(tv: &AppleTv, watch: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut rx = tv.volume().ok_or("MRP is not connected")?;
+    let mut rx = tv
+        .volume()
+        .ok_or(ratv::Error::NotConnected(ratv::Protocol::Mrp))?;
     // The initial values arrive shortly after connect. Availability comes last.
     let wait = rx.wait_for(|v| v.available.is_some());
     let _ = tokio::time::timeout(Duration::from_secs(2), wait).await;

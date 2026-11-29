@@ -2,6 +2,8 @@
 
 include!("support/mrp_device.rs");
 
+use ratv::Argument;
+
 /// Numbers that are not finite, and rates the item does not list, are not
 /// sent.
 async fn invalid_numbers_not_sent(client: &Client) {
@@ -13,11 +15,11 @@ async fn invalid_numbers_not_sent(client: &Client) {
             .supports(Command::ChangePlaybackRate)
     );
     let invalid = [
-        (client.seek(f64::NAN).await, "position"),
-        (client.skip(f64::INFINITY).await, "seconds"),
-        (client.skip(1e300).await, "seconds"),
-        (client.set_playback_rate(f32::NAN).await, "rate"),
-        (client.set_rating(f32::NEG_INFINITY).await, "rating"),
+        (client.seek(f64::NAN).await, Argument::Position),
+        (client.skip(f64::INFINITY).await, Argument::Seconds),
+        (client.skip(1e300).await, Argument::Seconds),
+        (client.set_playback_rate(f32::NAN).await, Argument::Rate),
+        (client.set_rating(f32::NEG_INFINITY).await, Argument::Rating),
     ];
     for (result, field) in invalid {
         let err = result.unwrap_err();
@@ -197,7 +199,7 @@ async fn siri_kept_over_close() {
     // The packet size is checked first.
     let err = kept.send(vec![0; 65_536]).await.unwrap_err();
     assert!(
-        matches!(err, Error::InvalidArgument("packet size")),
+        matches!(err, Error::InvalidArgument(Argument::PacketSize)),
         "{err}"
     );
     // Only the error can be seen here, not the kept packets.
@@ -240,7 +242,7 @@ async fn siri_packet_too_large() {
     let mut siri = client.start_siri().await.unwrap();
     let err = siri.send(vec![0; 65_536]).await.unwrap_err();
     assert!(
-        matches!(err, Error::InvalidArgument("packet size")),
+        matches!(err, Error::InvalidArgument(Argument::PacketSize)),
         "{err}"
     );
     siri.send(vec![0; 65_535]).await.unwrap();
@@ -479,7 +481,10 @@ async fn apple_tv_volume_argument_first() {
         .unwrap();
     drop(volume);
     let err = tv.set_volume(f32::NAN).await.unwrap_err();
-    assert!(matches!(err, Error::InvalidArgument("volume")), "{err}");
+    assert!(
+        matches!(err, Error::InvalidArgument(Argument::Volume)),
+        "{err}"
+    );
     let err = tv.set_volume(0.5).await.unwrap_err();
     assert!(matches!(err, Error::VolumeNotAvailable), "{err}");
     tv.close().await.unwrap();
@@ -1420,21 +1425,21 @@ async fn apple_tv_falls_back_to_mrp() {
     for seconds in [f64::NAN, 1e300] {
         assert!(matches!(
             tv.skip(seconds).await,
-            Err(Error::InvalidArgument("seconds"))
+            Err(Error::InvalidArgument(Argument::Seconds))
         ));
     }
     tv.set_volume(0.25).await.unwrap();
     assert!(matches!(
         tv.turn_on().await,
-        Err(Error::NotConnected("Companion"))
+        Err(Error::NotConnected(ratv::Protocol::Companion))
     ));
     assert!(matches!(
         tv.launch_app("x").await,
-        Err(Error::NotConnected("Companion"))
+        Err(Error::NotConnected(ratv::Protocol::Companion))
     ));
     assert!(matches!(
         tv.control_center().await,
-        Err(Error::NotConnected("Companion"))
+        Err(Error::NotConnected(ratv::Protocol::Companion))
     ));
     assert!(tv.is_connected());
     tv.clone().close().await.unwrap();

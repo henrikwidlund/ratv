@@ -7,7 +7,7 @@ use ratv_companion::message::{SiriAudio, SiriStart, SiriStop};
 use tokio::time::Instant;
 
 use super::Client;
-use crate::Error;
+use crate::{Argument, Error};
 
 /// Packets in one audio event: 100 ms, as the iPhone sends.
 const PACKETS_PER_EVENT: usize = 5;
@@ -297,7 +297,7 @@ impl Siri {
 
 /// Size of one packet, which must fit in a `u16`.
 fn packet_size(packet: &[u8]) -> Result<u16, Error> {
-    u16::try_from(packet.len()).map_err(|_| Error::InvalidArgument("packet size"))
+    u16::try_from(packet.len()).map_err(|_| Error::InvalidArgument(Argument::PacketSize))
 }
 
 /// Adds a packet to the ones that are not sent yet.

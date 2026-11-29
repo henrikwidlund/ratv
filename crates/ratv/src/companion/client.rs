@@ -23,7 +23,7 @@ use tracing::{Instrument, Span};
 use super::io::{Step, flush, pairing_step};
 use crate::ClientOptions;
 use crate::link::{Batches, CloseGuard, Link, LinkTx, Queued};
-use crate::{Error, log, rng, tcp, touch};
+use crate::{Argument, Error, log, rng, tcp, touch};
 
 const EVENT_CAPACITY: usize = 32;
 /// Value of `Shared::now_playing_known`: no now playing data from the device yet.
@@ -765,11 +765,11 @@ impl Client {
     pub async fn media(&self, command: MediaControl) -> Result<(), Error> {
         let command = match command {
             MediaControl::SkipBy(seconds) => {
-                MediaControl::SkipBy(crate::finite(seconds, "seconds")?)
+                MediaControl::SkipBy(crate::finite(seconds, Argument::Seconds)?)
             }
             MediaControl::SetVolume(volume) => {
                 if volume.is_nan() {
-                    return Err(Error::InvalidArgument("volume"));
+                    return Err(Error::InvalidArgument(Argument::Volume));
                 }
                 // `+ 0.0` turns -0.0 into 0.0.
                 MediaControl::SetVolume(volume.clamp(0.0, 1.0) + 0.0)

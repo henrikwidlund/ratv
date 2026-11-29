@@ -61,7 +61,7 @@ mod touch;
 
 #[cfg(all(feature = "companion", feature = "mrp"))]
 pub use apple_tv::{AppleTv, Endpoints, Key, PinPrompt, Protocol, pair};
-pub use error::Error;
+pub use error::{Argument, Error};
 #[cfg(any(feature = "companion", feature = "mrp"))]
 pub use options::{ClientOptions, PairOptions};
 #[cfg(all(feature = "companion", feature = "mrp"))]
@@ -71,7 +71,7 @@ pub use siri::Siri;
 #[cfg(any(feature = "companion", feature = "mrp"))]
 const fn volume_level(volume: f32) -> Result<f32, Error> {
     if volume.is_nan() {
-        return Err(Error::InvalidArgument("volume"));
+        return Err(Error::InvalidArgument(Argument::Volume));
     }
     // `+ 0.0` turns -0.0 into 0.0.
     Ok(volume.clamp(0.0, 1.0) + 0.0)
@@ -90,9 +90,9 @@ fn subscribe<T: Clone>(
 
 /// Checks that a number is finite.
 #[cfg(any(feature = "companion", feature = "mrp"))]
-const fn finite(value: f64, name: &'static str) -> Result<f64, Error> {
+const fn finite(value: f64, argument: Argument) -> Result<f64, Error> {
     if !value.is_finite() {
-        return Err(Error::InvalidArgument(name));
+        return Err(Error::InvalidArgument(argument));
     }
     Ok(value)
 }

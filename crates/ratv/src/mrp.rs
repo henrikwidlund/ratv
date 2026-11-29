@@ -53,8 +53,8 @@ use tokio::net::TcpStream;
 
 use crate::airplay::{self, Connections, Identity, READ_CHUNK};
 use crate::link::{Batches, CloseGuard, Link, LinkTx, Queued};
+use crate::{Argument, Credentials, Error, log, rng, tcp};
 pub use crate::{ClientOptions, PairOptions};
-use crate::{Credentials, Error, log, rng, tcp};
 
 /// Encoded messages that are not sent yet. Checked before each push, so the
 /// outbox can be larger than this by one message. Button and Siri releases skip it.
@@ -110,7 +110,7 @@ impl Siri {
     pub async fn send(&mut self, packet: impl Into<Bytes>) -> Result<(), Error> {
         let packet = packet.into();
         if packet.len() > usize::from(u16::MAX) {
-            return Err(Error::InvalidArgument("packet size"));
+            return Err(Error::InvalidArgument(Argument::PacketSize));
         }
         self.check_open()?;
         self.pending.push_back(packet);
@@ -941,7 +941,7 @@ impl Client {
     /// Seeks to `position` seconds. A position that is not finite gives
     /// [`Error::InvalidArgument`].
     pub async fn seek(&self, position: f64) -> Result<(), Error> {
-        let position = crate::finite(position, "position")?;
+        let position = crate::finite(position, Argument::Position)?;
         self.run_command(&messages::seek(position)).await
     }
 
@@ -951,7 +951,7 @@ impl Client {
         // The protocol field is a float.
         #[allow(clippy::cast_possible_truncation)]
         let seconds = seconds as f32;
-        crate::finite(f64::from(seconds), "seconds")?;
+        crate::finite(f64::from(seconds), Argument::Seconds)?;
         self.run_command(&messages::skip(seconds)).await
     }
 
@@ -1045,7 +1045,7 @@ impl Client {
     /// connect, wait until [`NowPlaying::commands`] is filled. On a closed
     /// connection, fails with [`Error::Closed`].
     pub async fn set_playback_rate(&self, rate: f32) -> Result<(), Error> {
-        crate::finite(f64::from(rate), "rate")?;
+        crate::finite(f64::from(rate), Argument::Rate)?;
         // The last value of a closed connection would give `NotListed`.
         if !self.is_connected() {
             return Err(Error::Closed);
@@ -1062,7 +1062,7 @@ impl Client {
     /// Rates the current item. The range is in [`NowPlaying::rating_range`].
     /// A rating that is not finite gives [`Error::InvalidArgument`].
     pub async fn set_rating(&self, rating: f32) -> Result<(), Error> {
-        crate::finite(f64::from(rating), "rating")?;
+        crate::finite(f64::from(rating), Argument::Rating)?;
         self.run_command(&messages::rate_track(rating)).await
     }
 

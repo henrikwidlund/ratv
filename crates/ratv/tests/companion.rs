@@ -2,6 +2,8 @@
 
 include!("support/companion_device.rs");
 
+use ratv::Argument;
+
 #[tokio::test]
 async fn pairing_creates_credentials() {
     let (creds, controller) = pair().await;
@@ -102,6 +104,8 @@ async fn pairing_with_wrong_pin_fails() {
 
 #[tokio::test]
 async fn session_commands() {
+    use companion::MediaControl::{Play, SetVolume, SkipBy};
+
     let (creds, controller) = pair().await;
     let log = Arc::new(Mutex::new(Log::default()));
     let (client_io, device_io) = tokio::io::duplex(8192);
@@ -126,26 +130,23 @@ async fn session_commands() {
     client.set_volume(1.5).await.unwrap();
     // Limited like `set_volume`, and -0.0 becomes 0.0.
     for (sent, expected) in [(-0.0, 0.0), (2.0, 1.0)] {
-        client
-            .media(companion::MediaControl::SetVolume(sent))
-            .await
-            .unwrap();
+        client.media(SetVolume(sent)).await.unwrap();
         settle(&client).await;
         let volume = log.lock().unwrap().volume.unwrap();
         assert_eq!(volume, expected);
         assert!(volume.is_sign_positive());
     }
-    client.media(companion::MediaControl::Play).await.unwrap();
-    let err = client
-        .media(companion::MediaControl::SkipBy(f64::NAN))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, Error::InvalidArgument("seconds")), "{err}");
-    let err = client
-        .media(companion::MediaControl::SetVolume(f64::NAN))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, Error::InvalidArgument("volume")), "{err}");
+    client.media(Play).await.unwrap();
+    for (command, argument) in [
+        (SkipBy(f64::NAN), Argument::Seconds),
+        (SetVolume(f64::NAN), Argument::Volume),
+    ] {
+        let err = client.media(command).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(a) if a == argument),
+            "{err}"
+        );
+    }
     assert_eq!(client.power_state().await.unwrap(), AttentionState::Awake);
     let accounts = client.accounts().await.unwrap();
     assert_eq!(accounts[1].name, "Ben");
@@ -1435,14 +1436,14 @@ async fn siri_ended_then_closed() {
     // The packet size is checked first.
     let err = siri.send(&vec![0; 65_536]).await.unwrap_err();
     assert!(
-        matches!(err, Error::InvalidArgument("packet size")),
+        matches!(err, Error::InvalidArgument(Argument::PacketSize)),
         "{err}"
     );
     client.close().await.unwrap();
     siri.send(&[3]).await.unwrap();
     let err = siri.send(&vec![0; 65_536]).await.unwrap_err();
     assert!(
-        matches!(err, Error::InvalidArgument("packet size")),
+        matches!(err, Error::InvalidArgument(Argument::PacketSize)),
         "{err}"
     );
     // No release is sent, so a closed connection is not an error.
@@ -1482,7 +1483,7 @@ async fn siri_packet_too_large() {
         .unwrap();
     let err = siri.send(&vec![0; 70_000]).await.unwrap_err();
     assert!(
-        matches!(err, Error::InvalidArgument("packet size")),
+        matches!(err, Error::InvalidArgument(Argument::PacketSize)),
         "{err}"
     );
 }
@@ -1546,9 +1547,15 @@ async fn apple_tv_siri_uses_companion() {
     assert!(tv.now_playing_known());
     // The argument is checked before the protocol.
     for (err, field) in [
-        (tv.seek(f64::NAN).await.unwrap_err(), "position"),
-        (tv.set_playback_rate(f32::NAN).await.unwrap_err(), "rate"),
-        (tv.set_rating(f32::INFINITY).await.unwrap_err(), "rating"),
+        (tv.seek(f64::NAN).await.unwrap_err(), Argument::Position),
+        (
+            tv.set_playback_rate(f32::NAN).await.unwrap_err(),
+            Argument::Rate,
+        ),
+        (
+            tv.set_rating(f32::INFINITY).await.unwrap_err(),
+            Argument::Rating,
+        ),
     ] {
         assert!(
             matches!(err, Error::InvalidArgument(f) if f == field),
@@ -1662,6 +1669,8 @@ async fn apple_tv_from_companion_client() {
     let tv = AppleTv::from_clients(Some(client), None, &options()).unwrap();
     assert!(tv.is_open(Protocol::Companion));
     assert!(!tv.is_open(Protocol::Mrp));
+    let err = tv.seek(1.0).await.unwrap_err();
+    assert!(matches!(err, Error::NotConnected(Protocol::Mrp)), "{err}");
     assert_eq!(tv.power_state().await.unwrap(), AttentionState::Awake);
     let np = tv.now_playing();
     assert_eq!(np.borrow().title.as_deref(), Some("Nocturne"));

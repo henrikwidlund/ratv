@@ -1,3 +1,42 @@
+/// The argument that [`Error::InvalidArgument`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Argument {
+    /// A volume level.
+    Volume,
+    /// A position in the current item.
+    Position,
+    /// A number of seconds to skip.
+    Seconds,
+    /// A playback rate.
+    Rate,
+    /// A rating.
+    Rating,
+    /// The size of a Siri audio packet.
+    PacketSize,
+}
+
+impl Argument {
+    /// The name in lowercase words, for example `packet size`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Volume => "volume",
+            Self::Position => "position",
+            Self::Seconds => "seconds",
+            Self::Rate => "rate",
+            Self::Rating => "rating",
+            Self::PacketSize => "packet size",
+        }
+    }
+}
+
+impl std::fmt::Display for Argument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Error from a device connection.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -30,14 +69,15 @@ pub enum Error {
         handler_status: i32,
     },
     /// The protocol needed for this call is not connected.
+    #[cfg(all(feature = "companion", feature = "mrp"))]
     #[error("{0} is not connected")]
-    NotConnected(&'static str),
+    NotConnected(crate::Protocol),
     /// No address to connect to was given.
     #[error("no endpoints")]
     NoEndpoints,
     /// A value is outside its range, for example a volume of NaN.
     #[error("invalid {0}")]
-    InvalidArgument(&'static str),
+    InvalidArgument(Argument),
     /// The app's command list does not have this command. For
     /// [`Command::ChangePlaybackRate`](ratv_mrp::proto::Command::ChangePlaybackRate),
     /// also when the app does not list the rate or sent no command list.
@@ -315,7 +355,6 @@ impl Error {
             Self::Closed
             | Self::SendTimeout(_)
             | Self::QueueFull
-            | Self::NotConnected(_)
             | Self::NoEndpoints
             | Self::InvalidArgument(_)
             | Self::VolumeNotAvailable
@@ -325,6 +364,8 @@ impl Error {
             | Self::SiriDisabled => true,
             #[cfg(feature = "mrp")]
             Self::NotListed(_) => true,
+            #[cfg(all(feature = "companion", feature = "mrp"))]
+            Self::NotConnected(_) => true,
             #[cfg(feature = "companion")]
             Self::Companion(ratv_companion::Error::FrameTooLarge(_)) => true,
             _ => false,
@@ -389,9 +430,8 @@ mod tests {
             Error::Closed,
             Error::SendTimeout("x"),
             Error::QueueFull,
-            Error::NotConnected("MRP"),
             Error::NoEndpoints,
-            Error::InvalidArgument("volume"),
+            Error::InvalidArgument(Argument::Volume),
             Error::VolumeNotAvailable,
             Error::NoChapter,
             Error::NoTextField,
@@ -412,6 +452,31 @@ mod tests {
         assert!(Error::Companion(ratv_companion::Error::FrameTooLarge(1)).is_not_sent());
         #[cfg(feature = "mrp")]
         assert!(Error::NotListed(ratv_mrp::proto::Command::ChangeShuffleMode).is_not_sent());
+        #[cfg(all(feature = "companion", feature = "mrp"))]
+        assert!(Error::NotConnected(crate::Protocol::Mrp).is_not_sent());
+    }
+
+    #[test]
+    fn display() {
+        let texts = [
+            (Argument::Volume, "invalid volume"),
+            (Argument::Position, "invalid position"),
+            (Argument::Seconds, "invalid seconds"),
+            (Argument::Rate, "invalid rate"),
+            (Argument::Rating, "invalid rating"),
+            (Argument::PacketSize, "invalid packet size"),
+        ];
+        for (argument, text) in texts {
+            assert_eq!(Error::InvalidArgument(argument).to_string(), text);
+        }
+        #[cfg(all(feature = "companion", feature = "mrp"))]
+        {
+            use crate::Protocol;
+            let err = Error::NotConnected(Protocol::Companion);
+            assert_eq!(err.to_string(), "Companion is not connected");
+            let err = Error::NotConnected(Protocol::Mrp);
+            assert_eq!(err.to_string(), "MRP is not connected");
+        }
     }
 
     #[test]

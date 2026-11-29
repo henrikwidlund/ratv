@@ -16,7 +16,7 @@ use crate::mrp::{
     self, Artwork, Button, Command, LanguageOption, NowPlaying, PlaybackState, RepeatMode,
     ShuffleMode,
 };
-use crate::{ClientOptions, Credentials, Error, PairOptions, Siri, log, now_playing};
+use crate::{Argument, ClientOptions, Credentials, Error, PairOptions, Siri, log, now_playing};
 
 /// Where the device's services listen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -46,6 +46,15 @@ pub enum Protocol {
     Companion,
     /// MRP, at [`Endpoints::airplay`].
     Mrp,
+}
+
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Companion => "Companion",
+            Self::Mrp => "MRP",
+        })
+    }
 }
 
 /// Starts pairing. The device shows a PIN when this returns.
@@ -313,8 +322,8 @@ impl AppleTv {
         async {
             let (companion, mrp) =
                 connect_clients(endpoints, credentials, options, true, true).await;
-            let companion = split("Companion", companion);
-            let mrp = split("MRP", mrp);
+            let companion = split(Protocol::Companion, companion);
+            let mrp = split(Protocol::Mrp, mrp);
             let tv = Self::assemble(companion, mrp, Arc::default(), Policy::new(options))?;
             tv.log_connect();
             Ok(tv)
@@ -436,8 +445,8 @@ impl AppleTv {
             mrp.is_none(),
         )
         .await;
-        let (new_companion, companion_error) = split("Companion", new_companion);
-        let (new_mrp, mrp_error) = split("MRP", new_mrp);
+        let (new_companion, companion_error) = split(Protocol::Companion, new_companion);
+        let (new_mrp, mrp_error) = split(Protocol::Mrp, new_mrp);
         if new_companion.is_none() && new_mrp.is_none() {
             return Err(first_error(companion_error, mrp_error));
         }
@@ -548,11 +557,11 @@ impl AppleTv {
     fn need_companion(&self) -> Result<&companion::Client, Error> {
         self.companion
             .as_ref()
-            .ok_or(Error::NotConnected("Companion"))
+            .ok_or(Error::NotConnected(Protocol::Companion))
     }
 
     fn need_mrp(&self) -> Result<&mrp::Client, Error> {
-        self.mrp.as_ref().ok_or(Error::NotConnected("MRP"))
+        self.mrp.as_ref().ok_or(Error::NotConnected(Protocol::Mrp))
     }
 
     /// Picks the client for a call that Companion does with `a` and MRP with `b`.
@@ -583,9 +592,9 @@ impl AppleTv {
     fn key_route(&self, key: Key) -> Result<Route<'_, HidCommand, Button>, Error> {
         self.route(false, key.hid(), key.button()).ok_or_else(|| {
             if key.button().is_none() {
-                Error::NotConnected("Companion")
+                Error::NotConnected(Protocol::Companion)
             } else {
-                Error::NotConnected("MRP")
+                Error::NotConnected(Protocol::Mrp)
             }
         })
     }
@@ -732,7 +741,7 @@ impl AppleTv {
         fallback: Option<A>,
     ) -> Result<Route<'_, A, ()>, Error> {
         self.route(support != Support::No, fallback, Some(()))
-            .ok_or(Error::NotConnected("MRP"))
+            .ok_or(Error::NotConnected(Protocol::Mrp))
     }
 
     /// Reads what the device plays, if MRP is open.
@@ -905,7 +914,7 @@ impl AppleTv {
     /// Seeks to `position` seconds. Needs MRP. A position that is not finite
     /// gives [`Error::InvalidArgument`].
     pub async fn seek(&self, position: f64) -> Result<(), Error> {
-        crate::finite(position, "position")?;
+        crate::finite(position, Argument::Position)?;
         self.need_mrp()?.seek(position).await
     }
 
@@ -916,7 +925,7 @@ impl AppleTv {
     pub async fn skip(&self, seconds: f64) -> Result<(), Error> {
         // MRP sends a 32-bit float. Checked here, so all ways behave the same.
         #[allow(clippy::cast_possible_truncation)]
-        crate::finite(f64::from(seconds as f32), "seconds")?;
+        crate::finite(f64::from(seconds as f32), Argument::Seconds)?;
         self.wait_for_state().await;
         let check = if seconds < 0.0 {
             Command::SkipBackward
@@ -1241,7 +1250,7 @@ impl AppleTv {
                 .await
                 .map(Siri::Companion),
             Some(Route::Mrp(m, ())) => m.start_siri().await.map(Siri::Mrp),
-            None => Err(Error::NotConnected("Companion")),
+            None => Err(Error::NotConnected(Protocol::Companion)),
         }
     }
 
@@ -1264,7 +1273,7 @@ impl AppleTv {
         self.check_volume().await?;
         match self
             .route(true, Some(()), Some(()))
-            .ok_or(Error::NotConnected("MRP"))?
+            .ok_or(Error::NotConnected(Protocol::Mrp))?
         {
             Route::Companion(c, ()) => c.set_volume(volume).await,
             Route::Mrp(m, ()) => m.set_volume(volume).await,
@@ -1283,7 +1292,7 @@ impl AppleTv {
     /// back to normal speed after a scan, use [`play`](Self::play). Without a
     /// command list from the app, no rate is accepted.
     pub async fn set_playback_rate(&self, rate: f32) -> Result<(), Error> {
-        crate::finite(f64::from(rate), "rate")?;
+        crate::finite(f64::from(rate), Argument::Rate)?;
         self.wait_for_state().await;
         self.need_mrp()?.set_playback_rate(rate).await
     }
@@ -1291,7 +1300,7 @@ impl AppleTv {
     /// Rates the current item. Needs MRP. See [`NowPlaying::rating_range`].
     /// A rating that is not finite gives [`Error::InvalidArgument`].
     pub async fn set_rating(&self, rating: f32) -> Result<(), Error> {
-        crate::finite(f64::from(rating), "rating")?;
+        crate::finite(f64::from(rating), Argument::Rating)?;
         self.need_mrp()?.set_rating(rating).await
     }
 
@@ -1564,11 +1573,14 @@ fn first_error(companion: Option<Arc<Error>>, mrp: Option<Arc<Error>>) -> Error 
 }
 
 /// Splits a connect result into the client and the error, and logs the error.
-fn split<T>(name: &str, result: Option<Result<T, Error>>) -> (Option<T>, Option<Arc<Error>>) {
+fn split<T>(
+    protocol: Protocol,
+    result: Option<Result<T, Error>>,
+) -> (Option<T>, Option<Arc<Error>>) {
     match result {
         Some(Ok(client)) => (Some(client), None),
         Some(Err(err)) => {
-            tracing::debug!(%err, protocol = name, "connection failed");
+            tracing::debug!(%err, %protocol, "connection failed");
             (None, Some(Arc::new(err)))
         }
         None => (None, None),

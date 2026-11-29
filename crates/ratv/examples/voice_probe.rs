@@ -170,7 +170,10 @@ async fn siri(tv: &AppleTv, options: &str, down: bool) -> Result<(), Box<dyn std
             usage: Some(0x04),
             button_down: Some(down),
         };
-        tv.mrp().ok_or("MRP is not connected")?.send(&event).await?;
+        tv.mrp()
+            .ok_or(ratv::Error::NotConnected(ratv::Protocol::Mrp))?
+            .send(&event)
+            .await?;
     } else {
         println!("-> Siri {action} (Companion)");
         tv.key(Key::Siri, down).await?;
@@ -226,7 +229,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr =
         host::mdns_addr(ip).ok_or_else(|| format!("not an IP or IPv6%interface-index: {ip}"))?;
     let tv = connect(credentials, addr).await?;
-    let mrp = tv.mrp().ok_or("MRP is not connected")?;
+    let mrp = tv
+        .mrp()
+        .ok_or(ratv::Error::NotConnected(ratv::Protocol::Mrp))?;
     let mut messages = mrp.messages();
     let printer = tokio::spawn(async move {
         while let Ok(env) = messages.recv().await {
