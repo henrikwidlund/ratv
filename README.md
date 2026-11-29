@@ -413,6 +413,9 @@ cargo fmt --manifest-path fuzz/Cargo.toml
 cargo clippy --manifest-path fuzz/Cargo.toml --all-targets
 ```
 
+[CONTRIBUTING.md](CONTRIBUTING.md) has the full list that CI runs, with the
+checks for each feature setup.
+
 Fuzz targets: [`fuzz`](fuzz), for example `cargo +nightly fuzz run opack`.
 `cargo run -p proto-gen` creates `crates/ratv-mrp/src/generated.rs` from
 the `.proto` files.

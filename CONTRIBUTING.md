@@ -48,7 +48,7 @@ Describe breaking changes in the PR and explain why they are needed.
 4. Make and commit your changes to the branch.
     - Follow [Commit Messages](#commit-messages).
 5. Add tests for your change, if applicable.
-6. Run the checks from [Development](README.md#development):
+6. Run the checks that CI runs:
     ```
     cargo fmt --all --check
     RUSTFLAGS="-D warnings" cargo clippy --locked --workspace --all-targets --all-features
