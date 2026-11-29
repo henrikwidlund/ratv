@@ -17,9 +17,6 @@ async fn invalid_numbers_not_sent(client: &Client) {
         (client.skip(f64::INFINITY).await, "seconds"),
         (client.skip(1e300).await, "seconds"),
         (client.set_playback_rate(f32::NAN).await, "rate"),
-        // The fake device lists only scan rates.
-        (client.set_playback_rate(1.5).await, "rate"),
-        (client.set_playback_rate(1.0).await, "rate"),
         (client.set_rating(f32::NEG_INFINITY).await, "rating"),
     ];
     for (result, field) in invalid {
@@ -28,6 +25,15 @@ async fn invalid_numbers_not_sent(client: &Client) {
             matches!(err, Error::InvalidArgument(f) if f == field),
             "{err}"
         );
+    }
+    // The fake device lists only scan rates.
+    for rate in [1.5, 1.0] {
+        let err = client.set_playback_rate(rate).await.unwrap_err();
+        assert!(
+            matches!(err, Error::NotListed(Command::ChangePlaybackRate)),
+            "{err}"
+        );
+        assert!(err.is_not_sent());
     }
 }
 
@@ -621,7 +627,10 @@ async fn apple_tv_uses_supported_commands() {
 
     // Playing at about 100 s. The first call waits for the command list.
     let err = tv.set_playback_rate(1.5).await.unwrap_err();
-    assert!(matches!(err, Error::InvalidArgument("rate")), "{err}");
+    assert!(
+        matches!(err, Error::NotListed(Command::ChangePlaybackRate)),
+        "{err}"
+    );
     tv.set_playback_rate(8.0).await.unwrap(); // Listed scan rate.
     tv.play().await.unwrap(); // Already playing: nothing is sent.
     tv.play_pause().await.unwrap(); // Pause.
@@ -1204,11 +1213,20 @@ async fn mrp_tv() -> (Device, ratv::AppleTv) {
 async fn shuffle_and_repeat_need_listed_command() {
     let (device, tv) = mrp_tv().await;
     let err = tv.set_shuffle(mrp::ShuffleMode::Songs).await.unwrap_err();
-    assert!(matches!(err, Error::InvalidArgument("shuffle")), "{err}");
+    assert!(
+        matches!(err, Error::NotListed(Command::ChangeShuffleMode)),
+        "{err}"
+    );
     let err = tv.cycle_shuffle().await.unwrap_err();
-    assert!(matches!(err, Error::InvalidArgument("shuffle")), "{err}");
+    assert!(
+        matches!(err, Error::NotListed(Command::AdvanceShuffleMode)),
+        "{err}"
+    );
     let err = tv.cycle_repeat().await.unwrap_err();
-    assert!(matches!(err, Error::InvalidArgument("repeat")), "{err}");
+    assert!(
+        matches!(err, Error::NotListed(Command::AdvanceRepeatMode)),
+        "{err}"
+    );
     tv.set_repeat(mrp::RepeatMode::All).await.unwrap();
     tv.close().await.unwrap();
     assert_eq!(
@@ -1302,6 +1320,31 @@ async fn from_clients_waits_from_mrp_connect() {
     assert!(waited >= Duration::from_millis(400), "{waited:?}");
     let waited = play(options.state_wait).await;
     assert!(waited < Duration::from_millis(300), "{waited:?}");
+}
+
+/// Without a command list, no rate is sent.
+#[tokio::test]
+async fn rate_not_listed_without_commands() {
+    let device = start_device().await;
+    device.log.lock().unwrap().late_commands = true;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    let mut np = client.now_playing();
+    let state = np.wait_for(|n| n.app.is_some());
+    tokio::time::timeout(Duration::from_secs(2), state)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.now_playing().borrow().commands, []);
+    let err = client.set_playback_rate(1.0).await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotListed(Command::ChangePlaybackRate)),
+        "{err}"
+    );
+    client.close().await.unwrap();
+    assert_eq!(device.log.lock().unwrap().commands, []);
 }
 
 /// Connects to a fake device that sends the command list only with the 404

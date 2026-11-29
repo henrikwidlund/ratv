@@ -263,8 +263,11 @@ impl Scrubs {
 ///
 /// Playback calls check [`NowPlaying::commands`]. If the app does not list a
 /// command, they use another way to do the same, for example a key press.
-/// Shuffle and repeat calls fail with [`Error::InvalidArgument`] instead.
-/// Without a command list, all calls send the command.
+/// Shuffle and repeat calls fail with [`Error::NotListed`] instead. Without a
+/// command list, these calls send the command.
+/// [`set_playback_rate`](Self::set_playback_rate) sends only rates the app
+/// lists, and fails with [`Error::NotListed`] otherwise, also without a
+/// command list.
 /// Right after the MRP connect, they first wait until the list arrives, at
 /// most [`ClientOptions::state_wait`].
 ///
@@ -1109,53 +1112,51 @@ impl AppleTv {
     }
 
     /// Sets the shuffle mode. Needs MRP. Fails with
-    /// [`Error::InvalidArgument`] and sends nothing if the app sent a command
+    /// [`Error::NotListed`] and sends nothing if the app sent a command
     /// list without [`Command::ChangeShuffleMode`].
     pub async fn set_shuffle(&self, mode: ShuffleMode) -> Result<(), Error> {
         let m = self.need_mrp()?;
-        self.check_listed(Command::ChangeShuffleMode, "shuffle")
-            .await?;
+        self.check_listed(Command::ChangeShuffleMode).await?;
         m.set_shuffle(mode).await
     }
 
     /// Sets the repeat mode. Needs MRP. Fails with
-    /// [`Error::InvalidArgument`] and sends nothing if the app sent a command
+    /// [`Error::NotListed`] and sends nothing if the app sent a command
     /// list without [`Command::ChangeRepeatMode`].
     pub async fn set_repeat(&self, mode: RepeatMode) -> Result<(), Error> {
         let m = self.need_mrp()?;
-        self.check_listed(Command::ChangeRepeatMode, "repeat")
-            .await?;
+        self.check_listed(Command::ChangeRepeatMode).await?;
         m.set_repeat(mode).await
     }
 
-    /// Fails if the app's command list does not have `command`. Right after
-    /// connect, first waits for the list like [`wait_for_state`](Self::wait_for_state).
-    /// Passes when the list is not known.
-    async fn check_listed(&self, command: Command, what: &'static str) -> Result<(), Error> {
+    /// Fails with [`Error::NotListed`] if the app's command list does not have
+    /// `command`. Right after the MRP connect, first waits for the list like
+    /// [`wait_for_state`](Self::wait_for_state). Passes when the list is not known.
+    async fn check_listed(&self, command: Command) -> Result<(), Error> {
         self.wait_for_state().await;
         if self.support(command) == Support::No {
-            return Err(Error::InvalidArgument(what));
+            return Err(Error::NotListed(command));
         }
         Ok(())
     }
 
     /// Changes to the next shuffle mode. Needs MRP. Fails with
-    /// [`Error::InvalidArgument`] and sends nothing if the app sent a command
+    /// [`Error::NotListed`] and sends nothing if the app sent a command
     /// list without [`Command::AdvanceShuffleMode`].
     pub async fn cycle_shuffle(&self) -> Result<(), Error> {
         let m = self.need_mrp()?;
         let c = Command::AdvanceShuffleMode;
-        self.check_listed(c, "shuffle").await?;
+        self.check_listed(c).await?;
         m.command(c).await
     }
 
     /// Changes to the next repeat mode. Needs MRP. Fails with
-    /// [`Error::InvalidArgument`] and sends nothing if the app sent a command
+    /// [`Error::NotListed`] and sends nothing if the app sent a command
     /// list without [`Command::AdvanceRepeatMode`].
     pub async fn cycle_repeat(&self) -> Result<(), Error> {
         let m = self.need_mrp()?;
         let c = Command::AdvanceRepeatMode;
-        self.check_listed(c, "repeat").await?;
+        self.check_listed(c).await?;
         m.command(c).await
     }
 
@@ -1274,9 +1275,10 @@ impl AppleTv {
     /// Rates the app lists are in [`NowPlaying::supported_rates`], normal speeds in
     /// [`NowPlaying::playback_speeds`]. Apps handle other rates in their own way:
     /// the Apple TV app changes its scan speed, and Apple Podcasts skips to the
-    /// next episode. So a rate that is not finite, or that
-    /// [`NowPlaying::accepts_rate`] does not accept, gives
-    /// [`Error::InvalidArgument`] and is not sent. A rate close to a listed
+    /// next episode. So a rate that is not finite gives
+    /// [`Error::InvalidArgument`], and a rate that [`NowPlaying::accepts_rate`]
+    /// does not accept gives [`Error::NotListed`] with
+    /// [`Command::ChangePlaybackRate`]. Neither is sent. A rate close to a listed
     /// rate sends the listed rate, see [`NowPlaying::listed_rate`]. To get
     /// back to normal speed after a scan, use [`play`](Self::play). Without a
     /// command list from the app, no rate is accepted.

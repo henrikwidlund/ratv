@@ -35,10 +35,16 @@ pub enum Error {
     /// No address to connect to was given.
     #[error("no endpoints")]
     NoEndpoints,
-    /// A value is outside its range, for example a volume of NaN, or the
-    /// current item does not list it, for example a playback rate.
+    /// A value is outside its range, for example a volume of NaN.
     #[error("invalid {0}")]
     InvalidArgument(&'static str),
+    /// The app's command list does not have this command. For
+    /// [`Command::ChangePlaybackRate`](ratv_mrp::proto::Command::ChangePlaybackRate),
+    /// also when the app does not list the rate or sent no command list.
+    /// Nothing was sent.
+    #[cfg(feature = "mrp")]
+    #[error("the app does not list {0:?}")]
+    NotListed(ratv_mrp::proto::Command),
     /// No text field has focus on the device.
     #[error("no text field has focus")]
     NoTextField,
@@ -275,7 +281,7 @@ impl Error {
     /// True if the request was not sent, so it is safe to send it again,
     /// for example after a reconnect. True for [`Error::Closed`],
     /// [`Error::SendTimeout`], [`Error::QueueFull`], [`Error::NotConnected`],
-    /// [`Error::NoEndpoints`], [`Error::InvalidArgument`],
+    /// [`Error::NoEndpoints`], [`Error::InvalidArgument`], [`Error::NotListed`],
     /// [`Error::VolumeNotAvailable`], [`Error::NoChapter`],
     /// [`Error::NoTextField`], [`Error::SiriActive`], [`Error::SiriDisabled`],
     /// and for a Companion message that is too large (see
@@ -317,6 +323,8 @@ impl Error {
             | Self::NoTextField
             | Self::SiriActive
             | Self::SiriDisabled => true,
+            #[cfg(feature = "mrp")]
+            Self::NotListed(_) => true,
             #[cfg(feature = "companion")]
             Self::Companion(ratv_companion::Error::FrameTooLarge(_)) => true,
             _ => false,
@@ -402,6 +410,8 @@ mod tests {
         }
         #[cfg(feature = "companion")]
         assert!(Error::Companion(ratv_companion::Error::FrameTooLarge(1)).is_not_sent());
+        #[cfg(feature = "mrp")]
+        assert!(Error::NotListed(ratv_mrp::proto::Command::ChangeShuffleMode).is_not_sent());
     }
 
     #[test]

@@ -349,9 +349,12 @@ you show a control.
   with scan rates only. Apple Podcasts then skips to the next episode, and
   the Apple TV app changes its scan speed. So `set_playback_rate` sends only
   rates that the app lists, and 1.0 with other listed speeds
-  (`NowPlaying::accepts_rate`). Show speeds from `NowPlaying::playback_speeds`,
-  and only when it is not empty and `NowPlaying::supports` is true for
-  `ChangePlaybackRate`.
+  (`NowPlaying::accepts_rate`). Other rates fail with `Error::NotListed`.
+  Show speeds from `NowPlaying::playback_speeds`, and only when it is not
+  empty and `NowPlaying::supports` is true for `ChangePlaybackRate`.
+- Shuffle and repeat: `AppleTv` fails with `Error::NotListed` when the app
+  sends a command list without the command. Without a command list, they
+  are sent.
 
 ## Not supported
 
