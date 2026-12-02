@@ -4,7 +4,7 @@ Apple Media Remote Protocol (MRP) messages and player state.
 
 - Reads and writes length-prefixed protobuf messages.
 - Builds the messages a remote control sends.
-- Tracks what is playing, and reads artwork.
+- Tracks now playing data, and reads artwork.
 - Feature `opus`: encodes PCM for Siri voice input.
 
 The crate does no I/O.

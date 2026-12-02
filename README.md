@@ -12,7 +12,7 @@ Contents:
   - [Pair](#pair)
   - [Connect](#connect)
   - [Connections](#connections)
-  - [What is playing](#what-is-playing)
+  - [Now playing](#now-playing)
   - [Siri](#siri)
 - [Features](#features)
 - [Crates](#crates)
@@ -22,9 +22,7 @@ Contents:
   [Notes about the Apple TV](#notes-about-the-apple-tv) and
   [Notes about apps](#notes-about-apps)
 - [Not supported](#not-supported)
-- [Details](#details): more options and log spans
-  - [Networks](#networks)
-  - [Log spans](#log-spans)
+- [Networks](#networks): subnets, IPv6, time limits and the device id
 - [Development](#development), [Credits](#credits) and [License](#license)
 
 ## What it does
@@ -35,9 +33,9 @@ Each method uses the protocol that supports it:
 | Feature                                                                                                   | Protocol                                      |
 |-----------------------------------------------------------------------------------------------------------|-----------------------------------------------|
 | buttons                                                                                                   | Companion, else MRP                           |
-| play, pause, next, previous, skip, fast-forward, rewind                                                   | MRP, else Companion                           |
+| play, pause, next, previous, skip, fast forward, rewind                                                   | MRP, else Companion                           |
 | seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, artwork, volume state, mute | MRP                                           |
-| what is playing                                                                                           | MRP, with Companion merged in, else Companion |
+| now playing                                                                                               | MRP, with Companion merged in, else Companion |
 | volume                                                                                                    | MRP, else Companion                           |
 | power, apps, accounts, text input, swipe, tap                                                             | Companion                                     |
 | Siri                                                                                                      | Companion, else MRP                           |
@@ -51,11 +49,11 @@ What each protocol gives. This matters for a build with one protocol only
 (see [Features](#features)):
 
 - Companion: keys, touch, power, apps, accounts, text input, volume,
-  playback commands (play, pause, next, previous, skip, fast-forward,
-  rewind), what is playing (title, state, rate, position, duration, artwork,
+  playback commands (play, pause, next, previous, skip, fast forward,
+  rewind), now playing (title, state, rate, position, duration, artwork,
   subtitles on or off), which media controls the app in front supports, Guide
   button support, Siri voice input.
-- MRP: keys, what is playing (all fields except the artwork image and
+- MRP: keys, now playing (all fields except the artwork image and
   subtitles on or off), artwork, playback commands, languages, chapters, play
   queue, volume, output devices, Siri voice input.
 
@@ -71,22 +69,19 @@ What you can do:
 - Apps: list installed apps, launch an app, open a URL.
 - User accounts: list them and switch.
 - Text input: read, set, append and clear the focused text field.
-- Playback: play, pause, stop, next, previous, seek, skip, fast-forward,
+- Playback: play, pause, stop, next, previous, seek, skip, fast forward,
   rewind, playback speed, shuffle, repeat, chapters, audio and subtitle
   languages, rating, like and dislike.
-- What is playing: title, artist, album, genre, age rating, season,
+- Now playing: title, artist, album, genre, age rating, season,
   episode, state, rate, position, duration, artwork, subtitles on or off, and the
   commands that the app supports. The Apple TV app sends some of them in a
-  separate archive, see [What is playing](#what-is-playing).
+  separate archive, see [Now playing](#now-playing).
 - Play queue of the player (`NowPlaying::up_next`), and play an item from
   it.
 - Volume and mute, AirPlay output devices.
 - Which media controls the app in front supports, and whether the Guide
   button does something on the current screen.
 - Siri voice input.
-
-The protocol crates do no I/O. They take bytes and return bytes. The `ratv`
-crate runs them with tokio.
 
 The version is 0.1. The API can change.
 
@@ -203,7 +198,7 @@ async fn control() -> Result<(), Box<dyn std::error::Error>> {
   `connect_missing`. `connect_missing` also adds a protocol that did not
   connect (`Error::NotConnected`).
 
-### What is playing
+### Now playing
 
 `AppleTv::now_playing` uses the MRP data, with state and position from
 Companion, which change about 0.5 s sooner. The artwork image and whether
@@ -276,7 +271,8 @@ cargo build -p ratv --no-default-features --features companion --profile embedde
 | `ratv-mrp`       | MRP messages and player state                  |
 | `ratv-discovery` | mDNS queries and TXT records                   |
 
-Diagrams of the crates and the connection flow:
+How the crates work together, the background tasks, the connection life
+cycle, the now playing merge and the log spans:
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Examples
@@ -311,14 +307,23 @@ Credentials, keys, PINs, text, account data and audio are not logged. Feature
 RUST_LOG=ratv=debug cargo run --example remote -- tv.credentials play
 ```
 
-Each connection and pairing has a `session` span, see [Log spans](#log-spans).
+Each connection and pairing has a `session` span with `protocol`, `id` and,
+when there is one, `addr`. `AppleTv::connect` and `connect_missing` add a
+parent `session` span with `protocol="apple tv"` and no `addr`. The spans
+have level `error`, so they are on at every log level except `off`. Their
+target is `ratv::log`.
+A filter for only one module, for example `ratv::mrp=debug`, turns the
+spans off, so use a filter for `ratv`. With the `log` feature of `tracing`
+and no `tracing` subscriber, each new span is a `log` record at level
+`error`. With span events on, for example `FmtSpan::NEW`, these events have
+level `ERROR`. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#log-spans).
 
 ## Tested
 
 - Apple TV 4K (AppleTV6,2) with tvOS 26.6.1: all commands of the `remote`
   example, except the ones in [Not tested](#not-tested).
-- Apple TV 4K (AppleTV18,1) with tvOS 27.2.1: what is playing, playback
-  speed, fast-forward and rewind, power, Guide, Siri over Companion, the play
+- Apple TV 4K (AppleTV18,1) with tvOS 27.2.1: now playing, playback
+  speed, fast forward and rewind, power, Guide, Siri over Companion, the play
   queue, separate key down and up, and IPv6 for both protocols.
 
 ## Not tested
@@ -344,7 +349,7 @@ Each connection and pairing has a `session` span, see [Log spans](#log-spans).
 Apps decide how they handle commands. Check `NowPlaying::supports` before
 you show a control.
 
-- Fast-forward and rewind: Disney+ does not stop when asked, so `AppleTv`
+- Fast forward and rewind: Disney+ does not stop when asked, so `AppleTv`
   skips forward and back instead (list in `ClientOptions::skip_only_apps`).
   HBO Max and Netflix do not list them. Skip works in all three.
 - Playback speed: some apps list `ChangePlaybackRate` without any rates, or
@@ -368,9 +373,7 @@ The iPhone remote can also do these over Companion. ratv does not do them:
 - Read the Top Shelf items of the app in focus.
 - Play a given movie, show or song.
 
-## Details
-
-### Networks
+## Networks
 
 - Discovery and pairing work when the client and the TV are on different
   subnets or VLANs, if an mDNS reflector forwards the multicast traffic.
@@ -399,24 +402,6 @@ The iPhone remote can also do these over Companion. ratv does not do them:
 - `ClientOptions::device_id` sets the device id that the TV sees, as a
   `MacAddress`, for example `"AA:BB:CC:DD:EE:FF".parse()?`. By default it is
   made from the credentials.
-
-### Log spans
-
-Each connection and pairing has a `session` span with `protocol`, `id` and
-`addr`. A connection or pairing on a given stream has no `addr`.
-`AppleTv::connect` and `connect_missing` have a `session` span with
-`protocol="apple tv"` and `id`. The spans of their connections are inside it.
-After `connect_missing`, protocols that stayed open keep the span of the
-earlier connect.
-
-The `session` spans have level `error`, so they are on at every log level
-except `off`. A `warn` line still shows the fields of its `session` span
-when the filter is `info` or `warn`. The span target is `ratv::log`: a filter
-for only one module, for example `ratv::mrp=debug`, turns the spans off, so
-use a filter for `ratv`. With span events on, for example `FmtSpan::NEW`, these events
-have level `ERROR`. If the `log` feature of `tracing` is on and no `tracing`
-subscriber is set, each new `session` span is a `log` record at level
-`error`.
 
 ## Development
 
