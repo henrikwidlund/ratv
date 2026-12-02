@@ -14,7 +14,9 @@ use ratv_companion::message::{Message, MessageType};
 use ratv_companion::{Connection, FrameType, pairing};
 use ratv_hap::accessory::{PairSetupServer, PairVerifyServer, PairedController};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+
+include!("close.rs");
 
 // Same as the fake MRP device, so one set of credentials works for both.
 const DEVICE_ID: &[u8] = b"58:55:CA:00:00:02";
@@ -674,13 +676,18 @@ async fn listen(controller: PairedController, log: Arc<Mutex<Log>>) -> std::net:
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        while let Ok((mut tcp, _)) = listener.accept().await {
-            let (mut client_io, device_io) = tokio::io::duplex(8192);
-            tokio::spawn(device_session(device_io, controller.clone(), log.clone()));
-            tokio::spawn(async move {
-                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut client_io).await;
-            });
+        while let Ok((tcp, _)) = listener.accept().await {
+            tokio::spawn(serve(tcp, controller.clone(), log.clone()));
         }
     });
     addr
+}
+
+/// Runs a device session on a TCP connection. Closes it with
+/// [`close_gracefully`] when the copy ends.
+async fn serve(mut tcp: TcpStream, controller: PairedController, log: Arc<Mutex<Log>>) {
+    let (mut client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log));
+    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut client_io).await;
+    close_gracefully(tcp).await;
 }

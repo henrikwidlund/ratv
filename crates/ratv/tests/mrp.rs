@@ -291,7 +291,7 @@ async fn closed_by_device() {
         .await
         .unwrap();
     assert!(
-        matches!(reason.as_deref(), Some(Error::Disconnected | Error::Io(_))),
+        matches!(reason.as_deref(), Some(Error::Disconnected)),
         "{reason:?}"
     );
     assert!(!client.is_connected());

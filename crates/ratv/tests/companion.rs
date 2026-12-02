@@ -845,10 +845,8 @@ async fn stalled_connect_starts_again() {
     tokio::spawn(async move {
         // The first connection gets no answer.
         let (_silent, _) = listener.accept().await.unwrap();
-        let (mut tcp, _) = listener.accept().await.unwrap();
-        let (mut client_io, device_io) = tokio::io::duplex(8192);
-        tokio::spawn(device_session(device_io, controller, Arc::default()));
-        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut client_io).await;
+        let (tcp, _) = listener.accept().await.unwrap();
+        serve(tcp, controller, Arc::default()).await;
     });
     let mut options = options();
     options.stall_timeout = Some(Duration::from_millis(200));
@@ -1141,13 +1139,9 @@ async fn connect_without_optional_answer() {
     let count = accepted.clone();
     tokio::spawn(async move {
         loop {
-            let (mut tcp, _) = listener.accept().await.unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
             count.fetch_add(1, Ordering::Relaxed);
-            let (mut client_io, device_io) = tokio::io::duplex(8192);
-            tokio::spawn(device_session(device_io, controller.clone(), log.clone()));
-            tokio::spawn(async move {
-                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut client_io).await;
-            });
+            tokio::spawn(serve(tcp, controller.clone(), log.clone()));
         }
     });
     let mut opts = options();
@@ -1516,10 +1510,8 @@ async fn apple_tv_siri_uses_companion() {
     let log = Arc::new(Mutex::new(Log::default()));
     let device_log = log.clone();
     tokio::spawn(async move {
-        let (mut tcp, _) = listener.accept().await.unwrap();
-        let (mut client_io, device_io) = tokio::io::duplex(8192);
-        tokio::spawn(device_session(device_io, controller, device_log));
-        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut client_io).await;
+        let (tcp, _) = listener.accept().await.unwrap();
+        serve(tcp, controller, device_log).await;
     });
     let endpoints = Endpoints {
         companion: Some(addr),

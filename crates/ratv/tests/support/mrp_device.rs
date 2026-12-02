@@ -19,6 +19,8 @@ use ratv_mrp::{Envelope, Payload, frames, proto};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+include!("close.rs");
+
 const DEVICE_ID: &[u8] = b"58:55:CA:00:00:02";
 const DEVICE_LTSK: [u8; 32] = [0x42; 32];
 const CLIENT_SEED: [u8; 32] = [0x11; 32];
@@ -54,7 +56,7 @@ struct Log {
     push: Option<Vec<u8>>,
     /// From the next command on, the data stream is not read while this is set.
     stop_reading: bool,
-    /// Closes the connection while it does not read.
+    /// Closes the connection with a reset while it does not read.
     hang_up: bool,
     /// `SkipBackward` fails with a send error.
     fail_skip: bool,
@@ -288,10 +290,14 @@ async fn data_stream(
             s.write_all(&ds.take_transmit()).await.unwrap();
         }
         if close {
+            close_gracefully(s).await;
             return;
         }
         while command && log.lock().unwrap().stop_reading {
             if log.lock().unwrap().hang_up {
+                // A reset on purpose: it ends the client's waiting write at
+                // once. A drain would let that write go on.
+                s.set_zero_linger().unwrap();
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -668,5 +674,6 @@ async fn pair_device(listener: TcpListener) -> (Option<PairedController>, Vec<St
             other => panic!("unexpected {other:?}"),
         }
     }
+    close_gracefully(s).await;
     (server.controller().cloned(), names)
 }
