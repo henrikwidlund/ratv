@@ -42,8 +42,12 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 /// starts to sleep (measured: 4 s fails, 5 s works). Some margin is added.
 const WAKE_AFTER_SLEEP: Duration = Duration::from_secs(6);
 /// Encoded messages that are not sent yet. Checked before each push, so the
-/// outbox can be larger than this by one message. Releases and the `_siriEndpoint`
-/// reply skip it.
+/// outbox can be larger than this by one message. These skip it: the button
+/// releases of `press` (also the screensaver key up) and `hold`, the finger
+/// lifts of `swipe` and `tap`, the releases from the drop guards of these and
+/// of `double_tap`, the Siri stop and the `_siriEndpoint` reply. Releases sent
+/// with the public `button` and `touch`, also the ones `double_tap` sends, do
+/// not.
 const MAX_OUTBOX: usize = 1 << 20;
 
 /// Connected Companion session.

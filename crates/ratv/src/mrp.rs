@@ -29,11 +29,15 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 pub use ratv_mrp::hid::Button;
 pub use ratv_mrp::proto::{AudioFormat, Command, LanguageOption};
-pub use ratv_mrp::proto::{repeat_mode::Enum as RepeatMode, shuffle_mode::Enum as ShuffleMode};
+pub use ratv_mrp::proto::{
+    audio_tier::Enum as AudioTier, repeat_mode::Enum as RepeatMode,
+    shuffle_mode::Enum as ShuffleMode,
+};
 pub use ratv_mrp::{
     Artwork, Chapter, Envelope, LanguageType, MediaSubType, MediaType, NowPlaying, OutputDevice,
     PlaybackState, QueueItem, SubtitleState, Volume, chapter_index, cocoa_time, four_cc,
-    language_index, next_chapter_start, previous_chapter_start,
+    language_index, listed, next_chapter_start, position, previous_chapter_start, same_rate,
+    skip_interval, subtitle_state,
 };
 use ratv_mrp::{
     Fields, NowPlayingState, Payload, VolumeState, encode, encode_type, frames, messages, proto,
@@ -57,7 +61,9 @@ use crate::{Argument, Credentials, Error, log, mac, rng, tcp};
 pub use crate::{ClientOptions, MacAddress, PairOptions};
 
 /// Encoded messages that are not sent yet. Checked before each push, so the
-/// outbox can be larger than this by one message. Button and Siri releases skip it.
+/// outbox can be larger than this by one message. The button releases of
+/// `press`, `double_tap` and `hold`, also from their drop guard, and the Siri
+/// release skip it. An up event from the public `button` does not.
 const MAX_OUTBOX: usize = 1 << 20;
 /// The docs of `Client::messages` name this value.
 const MESSAGE_CAPACITY: usize = 64;

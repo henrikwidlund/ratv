@@ -17,7 +17,7 @@ First release, version 0.1.0.
   multicast is blocked, `scan_until` to end early.
 - Pairing with the PIN that the TV shows. One set of credentials works for
   Companion and MRP.
-- Remote control: buttons, playback, seek, skip, fast-forward and rewind,
+- Remote control: buttons, playback, seek, skip, fast forward and rewind,
   playback speed, shuffle and repeat, chapters, rating, like and dislike,
   app switcher, control center, power, volume, text input, touch.
 - Audio and subtitle languages: turn on and off, turn off subtitles.
@@ -31,6 +31,21 @@ First release, version 0.1.0.
   TV app (genre, age rating, season, episode, episode title). MRP data
   merged with state and position from Companion, which change sooner.
   Companion data only when MRP is not connected.
+- Now playing helpers for callers that keep their own fields:
+  `mrp::position` (position at a time; a timestamp after that time counts
+  as that time; `None` if `now` is not finite), `mrp::subtitle_state`,
+  `mrp::listed` (whether the app's command list has a command, `None`
+  without a list) and `mrp::same_rate` (true if two rates differ by less
+  than 0.01).
+  The `NowPlaying` methods `position`, `subtitle_state` and `listed` call
+  them.
+- `mrp::skip_interval` and `NowPlaying::skip_interval`: the app's skip
+  interval only if it is in the range of positive normal 32-bit floats:
+  from `f32::MIN_POSITIVE` to `f32::MAX`. Else 10 s.
+- `companion::NowPlaying::position` uses the same rule as `mrp::position`:
+  a timestamp after `now` counts as `now`, `None` if `now` is not finite,
+  and the position stops at a duration greater than 0.
+- `mrp::AudioTier` for `AudioFormat::tier`.
 - Siri voice input as Opus packets, or as PCM with feature `opus`.
 - Features `companion`, `mrp` and `discovery` (on by default), `opus` and
   `sensitive-logs`.

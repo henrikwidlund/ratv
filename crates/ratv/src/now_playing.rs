@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::companion;
-use crate::mrp::{NowPlaying, PlaybackState, cocoa_time};
+use crate::mrp::{NowPlaying, PlaybackState, cocoa_time, position};
 
 /// Which protocol changed a group of fields last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -213,13 +213,10 @@ impl Merger {
         if old_position != (self.companion_position, self.mrp_position) {
             self.held = None;
         } else if f.rate != self.last.2
-            && let (Some(elapsed), Some(ts), Some(rate)) = self.last
+            && let (elapsed @ Some(_), ts @ Some(_), rate @ Some(_)) = self.last
         {
-            let at = elapsed + (now - ts) * f64::from(rate);
             // Bad but finite input can overflow. Then no position is held.
-            // Limited like `position`.
-            let max = base.duration.filter(|d| *d > 0.0).unwrap_or(f64::INFINITY);
-            self.held = at.is_finite().then(|| (at.clamp(0.0, max), now));
+            self.held = position(elapsed, ts, rate, base.duration, now).map(|at| (at, now));
         }
         if let Some((elapsed, ts)) = self.held {
             f.elapsed = Some(elapsed);
@@ -711,6 +708,26 @@ mod tests {
         // A new position ends the hold.
         np.elapsed = Some(12.5);
         assert_eq!(merge(&mut m, Some(&playing), &np).elapsed, Some(12.5));
+    }
+
+    #[test]
+    fn held_position_with_timestamp_after_now() {
+        let mut m = Merger::default();
+        let playing = mrp("Nocturne", PlaybackState::Playing, 1.0, 10.0);
+        let mut np = comp(Some("Nocturne"), C::Playing, 1.0, 11.0);
+        merge(&mut m, Some(&playing), &np);
+        // A newer Companion position. The device clock is ahead of the merge
+        // time 102.
+        np.elapsed_timestamp = Some(103.0);
+        assert_eq!(
+            merge(&mut m, Some(&playing), &np).elapsed_timestamp,
+            Some(103.0)
+        );
+        np.rate = Some(2.0);
+        let faster = merge(&mut m, Some(&playing), &np);
+        assert_eq!(faster.rate, Some(2.0));
+        assert_eq!(faster.elapsed, Some(11.0));
+        assert_eq!(faster.elapsed_timestamp, Some(102.0));
     }
 
     #[test]

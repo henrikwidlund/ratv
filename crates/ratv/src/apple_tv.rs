@@ -180,9 +180,6 @@ enum Route<'a, A, B> {
     Mrp(&'a mrp::Client, B),
 }
 
-/// Seconds to skip instead of fast forward or rewind, if the app does not say.
-const SCRUB_SKIP: f64 = 10.0;
-
 /// Settings of a handle, from [`ClientOptions`].
 #[derive(Debug)]
 struct Policy {
@@ -222,13 +219,12 @@ enum Support {
 }
 
 impl Support {
+    /// See [`NowPlaying::listed`].
     fn of(np: &NowPlaying, command: Command) -> Self {
-        if np.commands.is_empty() {
-            Self::Unknown
-        } else if np.supports(command) {
-            Self::Yes
-        } else {
-            Self::No
+        match np.listed(command) {
+            Some(true) => Self::Yes,
+            Some(false) => Self::No,
+            None => Self::Unknown,
         }
     }
 }
@@ -981,8 +977,8 @@ impl AppleTv {
     ///
     /// Skips forward instead if the app supports skipping, and does not support
     /// fast forward or is in [`ClientOptions::skip_only_apps`]. The skip uses
-    /// [`NowPlaying::skip_forward_interval`], else 10 s. Do not call the
-    /// begin and end of one direction at the same time.
+    /// [`NowPlaying::skip_interval`]. Do not call the begin and end of one
+    /// direction at the same time.
     pub async fn begin_fast_forward(&self) -> Result<(), Error> {
         self.begin_scrub(
             Command::BeginFastForward,
@@ -1042,15 +1038,7 @@ impl AppleTv {
             {
                 return None;
             }
-            let interval = if forward {
-                np.skip_forward_interval
-            } else {
-                np.skip_backward_interval
-            };
-            // `skip` takes only values that fit in an f32.
-            let seconds = interval
-                .filter(|s| *s > 0.0 && *s <= f64::from(f32::MAX))
-                .unwrap_or(SCRUB_SKIP);
+            let seconds = np.skip_interval(forward);
             Some(if forward { seconds } else { -seconds })
         })
         .flatten()

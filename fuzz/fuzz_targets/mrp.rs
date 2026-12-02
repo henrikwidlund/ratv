@@ -42,7 +42,16 @@ fuzz_target!(|data: &[u8]| {
                         .is_none_or(|p| p.is_finite() && (0.0..=max).contains(&p))
                 );
             }
+            // A time before the timestamp does not move the position back.
+            if let Some(ts) = np.elapsed_timestamp {
+                assert_eq!(np.position(ts - 1.0), np.position(ts));
+            }
             assert!(np.rate.is_none_or(f32::is_finite));
+            // The skip interval fits in the 32-bit float of the skip command.
+            for forward in [true, false] {
+                let s = np.skip_interval(forward);
+                assert!((f64::from(f32::MIN_POSITIVE)..=f64::from(f32::MAX)).contains(&s));
+            }
             // Current automatic subtitles are always in the list.
             let subtitles = &np.subtitle_languages;
             assert!(!np.subtitles_auto() || subtitles.iter().any(|o| o.is_auto()));

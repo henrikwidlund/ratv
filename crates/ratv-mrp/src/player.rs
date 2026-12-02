@@ -23,6 +23,8 @@ pub type PlaybackState = proto::playback_state::Enum;
 
 /// Language tag of automatic subtitles.
 const AUTO_LANGUAGE: &str = "__AUTO__";
+/// Seconds of [`skip_interval`] if the app gives no usable interval.
+const DEFAULT_SKIP_INTERVAL: f64 = 10.0;
 /// Highest rate in [`NowPlaying::playback_speeds`]. Higher rates are scan speeds,
 /// and so is 2.0 if the app lists no normal speed other than 1.0.
 const MAX_PLAYBACK_SPEED: f32 = 2.0;
@@ -234,26 +236,16 @@ pub struct NowPlaying {
 }
 
 impl NowPlaying {
-    /// Position in seconds at `now` (MRP time, see [`cocoa_time`]).
-    /// Values that are not finite are treated as missing, and so is a result
-    /// that is not finite. Never below 0 or above a duration greater than 0.
+    /// Position in seconds at `now` (MRP time, see [`cocoa_time`]), see
+    /// [`position`].
     #[must_use]
-    pub fn position(&self, now: f64) -> Option<f64> {
-        let elapsed = self.elapsed.filter(|e| e.is_finite())?;
-        let ts = self.elapsed_timestamp.filter(|t| t.is_finite());
-        let rate = self.rate.filter(|r| r.is_finite());
-        let pos = match (ts, rate) {
-            (Some(ts), Some(rate)) => elapsed + (now - ts) * f64::from(rate),
-            _ => elapsed,
-        };
-        if !pos.is_finite() {
-            return None;
-        }
-        let pos = pos.max(0.0);
-        Some(
-            self.duration
-                .filter(|d| *d > 0.0)
-                .map_or(pos, |d| pos.min(d)),
+    pub const fn position(&self, now: f64) -> Option<f64> {
+        position(
+            self.elapsed,
+            self.elapsed_timestamp,
+            self.rate,
+            self.duration,
+            now,
         )
     }
 
@@ -327,30 +319,17 @@ impl NowPlaying {
         language_index(&self.subtitle_languages, self.subtitle_language.as_ref()?)
     }
 
-    /// Subtitle setting. In this order: `None` if
-    /// [`subtitle_languages`](Self::subtitle_languages) is empty; `Auto` if
-    /// [`subtitles_auto`](Self::subtitles_auto); `Off` if
-    /// [`captions_enabled`](Self::captions_enabled) is false; `Track` with
-    /// [`subtitle_language_index`](Self::subtitle_language_index) if it finds
-    /// the option. Else `None` if subtitles are on but the track is not
-    /// known: a current option that is not in the list, or `captions_enabled`
-    /// true without a current option. Else `Off`.
+    /// Subtitle setting from
+    /// [`subtitle_languages`](Self::subtitle_languages),
+    /// [`subtitle_language`](Self::subtitle_language) and
+    /// [`captions_enabled`](Self::captions_enabled), see [`subtitle_state`].
     #[must_use]
     pub fn subtitle_state(&self) -> Option<SubtitleState> {
-        if self.subtitle_languages.is_empty() {
-            return None;
-        }
-        if self.subtitles_auto() {
-            return Some(SubtitleState::Auto);
-        }
-        if self.captions_enabled == Some(false) {
-            return Some(SubtitleState::Off);
-        }
-        if let Some(i) = self.subtitle_language_index() {
-            return Some(SubtitleState::Track(i));
-        }
-        let on = self.subtitle_language.is_some() || self.captions_enabled == Some(true);
-        (!on).then_some(SubtitleState::Off)
+        subtitle_state(
+            &self.subtitle_languages,
+            self.subtitle_language.as_ref(),
+            self.captions_enabled,
+        )
     }
 
     /// MIME type of [`artwork_data`](Self::artwork_data) from its first bytes:
@@ -414,10 +393,31 @@ impl NowPlaying {
             })
     }
 
-    /// True if `command` is enabled.
+    /// True if `command` is enabled. False if the app sent no list, see
+    /// [`listed`](Self::listed).
     #[must_use]
     pub fn supports(&self, command: Command) -> bool {
         self.commands.contains(&command)
+    }
+
+    /// Whether [`commands`](Self::commands) lists `command`, see [`listed`].
+    #[must_use]
+    pub fn listed(&self, command: Command) -> Option<bool> {
+        listed(&self.commands, command)
+    }
+
+    /// Seconds to skip forward, or back if `forward` is false: the
+    /// [`skip_interval`] of
+    /// [`skip_forward_interval`](Self::skip_forward_interval) or
+    /// [`skip_backward_interval`](Self::skip_backward_interval). Always above
+    /// 0, so negate it to skip back.
+    #[must_use]
+    pub const fn skip_interval(&self, forward: bool) -> f64 {
+        skip_interval(if forward {
+            self.skip_forward_interval
+        } else {
+            self.skip_backward_interval
+        })
     }
 
     /// True if `rate` plays at a normal speed: 1.0, or a rate in
@@ -431,6 +431,106 @@ impl NowPlaying {
     pub fn is_playback_speed(&self, rate: f32) -> bool {
         is_playback_speed(rate, &self.supported_rates)
     }
+}
+
+/// Whether `commands`, the app's command list (see [`NowPlaying::commands`]),
+/// has `command`. `None` if the list is empty: then the app sent no list, or
+/// nothing plays, and the command can still work.
+#[must_use]
+pub fn listed(commands: &[Command], command: Command) -> Option<bool> {
+    (!commands.is_empty()).then(|| commands.contains(&command))
+}
+
+/// Seconds to skip for the app's skip `interval` (see
+/// [`NowPlaying::skip_forward_interval`] and
+/// [`NowPlaying::skip_backward_interval`]). Always above 0, so negate it to
+/// skip back.
+///
+/// The device sends the interval as a 64-bit float, but the MRP skip command
+/// sends a 32-bit float. So `interval` is used only if it is in the range of
+/// positive normal 32-bit floats: from `f32::MIN_POSITIVE` to `f32::MAX`.
+/// Else, or without an interval, the result is 10 s.
+#[must_use]
+pub const fn skip_interval(interval: Option<f64>) -> f64 {
+    match interval {
+        Some(s) if s >= f32::MIN_POSITIVE as f64 && s <= f32::MAX as f64 => s,
+        _ => DEFAULT_SKIP_INTERVAL,
+    }
+}
+
+/// Position in seconds at `now` (MRP time, see [`cocoa_time`]).
+///
+/// `elapsed` is the position at `elapsed_timestamp` (MRP time). See
+/// [`NowPlaying::elapsed`], [`NowPlaying::elapsed_timestamp`],
+/// [`NowPlaying::rate`] and [`NowPlaying::duration`]. These values are
+/// treated as missing if they are not finite. Without a timestamp or a rate,
+/// the result is `elapsed`. A timestamp after `now` counts as `now`, so a
+/// clock difference between the device and this host does not move the
+/// position back. `None` without `elapsed`, if `now` is not finite, or if the
+/// result is not finite. Never below 0 or above a duration greater than 0.
+#[must_use]
+pub const fn position(
+    elapsed: Option<f64>,
+    elapsed_timestamp: Option<f64>,
+    rate: Option<f32>,
+    duration: Option<f64>,
+    now: f64,
+) -> Option<f64> {
+    let Some(elapsed) = finite(elapsed) else {
+        return None;
+    };
+    if !now.is_finite() {
+        return None;
+    }
+    let pos = match (finite(elapsed_timestamp), rate) {
+        (Some(ts), Some(rate)) if rate.is_finite() => {
+            let since = now - ts;
+            let since = if since < 0.0 { 0.0 } else { since };
+            elapsed + since * rate as f64
+        }
+        _ => elapsed,
+    };
+    if !pos.is_finite() {
+        return None;
+    }
+    let pos = pos.max(0.0);
+    match duration {
+        Some(d) if d > 0.0 => Some(pos.min(d)),
+        _ => Some(pos),
+    }
+}
+
+/// Subtitle setting from the subtitle `options` (see
+/// [`NowPlaying::subtitle_languages`]), the `current` option (see
+/// [`NowPlaying::subtitle_language`]) and whether subtitles show (see
+/// [`NowPlaying::captions_enabled`]).
+///
+/// In this order: `None` if `options` is empty; `Auto` if `current` is
+/// automatic (see [`LanguageOption::is_auto`]); `Off` if `captions_enabled`
+/// is false; `Track` with the [`language_index`] of `current` if it finds
+/// the option. Else `None` if subtitles are on but the track is not known:
+/// a current option that is not in the list, or `captions_enabled` true
+/// without a current option. Else `Off`.
+#[must_use]
+pub fn subtitle_state(
+    options: &[LanguageOption],
+    current: Option<&LanguageOption>,
+    captions_enabled: Option<bool>,
+) -> Option<SubtitleState> {
+    if options.is_empty() {
+        return None;
+    }
+    if current.is_some_and(LanguageOption::is_auto) {
+        return Some(SubtitleState::Auto);
+    }
+    if captions_enabled == Some(false) {
+        return Some(SubtitleState::Off);
+    }
+    if let Some(i) = current.and_then(|c| language_index(options, c)) {
+        return Some(SubtitleState::Track(i));
+    }
+    let on = current.is_some() || captions_enabled == Some(true);
+    (!on).then_some(SubtitleState::Off)
 }
 
 /// Index of the chapter that plays at `position` seconds.
@@ -552,8 +652,11 @@ fn times(
 
 /// `None` if `v` is not finite. NaN is never equal to itself, so it would
 /// count as a change on each update.
-fn finite(v: Option<f64>) -> Option<f64> {
-    v.filter(|v| v.is_finite())
+const fn finite(v: Option<f64>) -> Option<f64> {
+    match v {
+        Some(v) if v.is_finite() => Some(v),
+        _ => None,
+    }
 }
 
 /// Drops values that are not finite from the fields that [`times`] and
@@ -575,8 +678,10 @@ fn drop_non_finite(np: &mut NowPlaying) {
     }
 }
 
-/// True if the rates differ by less than 0.01.
-fn same_rate(a: f32, b: f32) -> bool {
+/// True if the rates differ by less than 0.01. False if one is NaN or
+/// infinite.
+#[must_use]
+pub const fn same_rate(a: f32, b: f32) -> bool {
     (a - b).abs() < 0.01
 }
 
@@ -1603,6 +1708,84 @@ mod tests {
     }
 
     #[test]
+    fn position_free_fn() {
+        let pos = |ts, rate, now| position(Some(10.0), ts, rate, Some(20.0), now);
+        assert_eq!(pos(Some(100.0), Some(1.0), 105.0), Some(15.0));
+        // A timestamp after `now` does not move the position back.
+        assert_eq!(pos(Some(100.0), Some(1.0), 95.0), Some(10.0));
+        assert_eq!(pos(Some(100.0), Some(-1.0), 95.0), Some(10.0));
+        // Values that are not finite are missing.
+        assert_eq!(pos(Some(100.0), Some(f32::NAN), 105.0), Some(10.0));
+        assert_eq!(pos(Some(f64::INFINITY), Some(1.0), 105.0), Some(10.0));
+        assert_eq!(pos(None, Some(1.0), 105.0), Some(10.0));
+        assert_eq!(pos(Some(100.0), None, 105.0), Some(10.0));
+        // A `now` that is not finite gives `None`, also without a timestamp.
+        for now in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            assert_eq!(pos(Some(100.0), Some(1.0), now), None, "{now}");
+            assert_eq!(pos(None, None, now), None, "{now}");
+        }
+        assert_eq!(position(Some(f64::NAN), None, None, None, 0.0), None);
+        assert_eq!(position(None, Some(1.0), Some(1.0), None, 0.0), None);
+        // A duration of 0 or below, or one that is not finite, is no limit.
+        assert_eq!(position(Some(30.0), None, None, Some(0.0), 0.0), Some(30.0));
+        assert_eq!(
+            position(Some(30.0), None, None, Some(f64::NAN), 0.0),
+            Some(30.0)
+        );
+        assert_eq!(pos(Some(100.0), Some(1.0), 200.0), Some(20.0));
+        assert_eq!(pos(Some(100.0), Some(-1.0), 200.0), Some(0.0));
+    }
+
+    #[test]
+    fn same_rate() {
+        assert!(super::same_rate(1.0, 1.009));
+        assert!(!super::same_rate(1.0, 1.02));
+        assert!(!super::same_rate(f32::NAN, f32::NAN));
+        assert!(!super::same_rate(f32::INFINITY, f32::INFINITY));
+    }
+
+    #[test]
+    fn listed() {
+        let mut np = NowPlaying::default();
+        assert_eq!(np.listed(Command::Play), None);
+        np.commands = vec![Command::Pause];
+        assert_eq!(np.listed(Command::Pause), Some(true));
+        assert_eq!(np.listed(Command::Play), Some(false));
+        assert_eq!(super::listed(&[], Command::Play), None);
+    }
+
+    #[test]
+    fn skip_interval() {
+        let mut np = NowPlaying::default();
+        assert_eq!(np.skip_interval(true), DEFAULT_SKIP_INTERVAL);
+        np.skip_forward_interval = Some(30.0);
+        np.skip_backward_interval = Some(15.0);
+        assert_eq!(np.skip_interval(true), 30.0);
+        assert_eq!(np.skip_interval(false), 15.0);
+        for bad in [
+            0.0,
+            -0.0,
+            -5.0,
+            1e-40,
+            1e-50,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from(f32::MAX) * 2.0,
+        ] {
+            np.skip_backward_interval = Some(bad);
+            assert_eq!(np.skip_interval(false), DEFAULT_SKIP_INTERVAL, "{bad}");
+            assert_eq!(super::skip_interval(Some(bad)), DEFAULT_SKIP_INTERVAL);
+        }
+        for good in [f64::from(f32::MIN_POSITIVE), f64::from(f32::MAX)] {
+            np.skip_backward_interval = Some(good);
+            assert_eq!(np.skip_interval(false), good);
+            assert_eq!(super::skip_interval(Some(good)), good);
+        }
+        assert_eq!(super::skip_interval(None), DEFAULT_SKIP_INTERVAL);
+    }
+
+    #[test]
     fn rates_and_ratings() {
         let mut s = NowPlayingState::new();
         set_client(&mut s, "com.apple.TVMusic");
@@ -2034,6 +2217,22 @@ mod tests {
         np.subtitle_language = None;
         np.captions_enabled = Some(true);
         assert_eq!(np.subtitle_state(), None);
+        // The free function gives the same results.
+        let options = &np.subtitle_languages;
+        assert_eq!(super::subtitle_state(options, None, Some(true)), None);
+        assert_eq!(
+            super::subtitle_state(options, None, None),
+            Some(SubtitleState::Off)
+        );
+        assert_eq!(
+            super::subtitle_state(options, options.last(), Some(false)),
+            Some(SubtitleState::Auto)
+        );
+        assert_eq!(
+            super::subtitle_state(options, options.first(), None),
+            Some(SubtitleState::Track(0))
+        );
+        assert_eq!(super::subtitle_state(&[], options.first(), None), None);
     }
 
     #[test]

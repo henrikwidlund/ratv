@@ -7,7 +7,7 @@
 //! - [`Envelope`] reads the header fields and keeps the payload encoded.
 //! - [`encode`] writes a length-prefixed message.
 //! - [`messages`] builds the messages a remote control sends.
-//! - [`NowPlayingState`] tracks what is playing.
+//! - [`NowPlayingState`] tracks now playing data.
 //! - [`artwork`] reads the image of the current item.
 //! - `VoiceEncoder` (feature `opus`) encodes PCM for voice input.
 //! - [`Fields`] shows encoded fields as text, for logs.
@@ -46,7 +46,8 @@ pub use error::Error;
 pub use player::{
     Chapter, DEFAULT_PLAYER, LanguageType, MediaSubType, MediaType, NowPlaying, NowPlayingState,
     PlaybackState, PlayerRef, QueueItem, SubtitleState, chapter_index, cocoa_time, four_cc,
-    language_index, next_chapter_start, previous_chapter_start,
+    language_index, listed, next_chapter_start, position, previous_chapter_start, same_rate,
+    skip_interval, subtitle_state,
 };
 #[cfg(feature = "opus")]
 pub use voice::VoiceEncoder;

@@ -6,10 +6,14 @@ use std::hint::black_box;
 use allocation_counter::measure;
 use bytes::BytesMut;
 use ratv_mrp::proto::{
-    Command, CommandInfo, ContentItem, ContentItemMetadata, NowPlayingClient, NowPlayingInfo,
-    PlaybackQueue, PlayerPath, SetNowPlayingClientMessage, SetStateMessage, SupportedCommands,
+    Command, CommandInfo, ContentItem, ContentItemMetadata, LanguageOption, NowPlayingClient,
+    NowPlayingInfo, PlaybackQueue, PlayerPath, SetNowPlayingClientMessage, SetStateMessage,
+    SupportedCommands,
 };
-use ratv_mrp::{Envelope, NowPlayingState, Payload, PlaybackState, encode, frames};
+use ratv_mrp::{
+    Envelope, NowPlaying, NowPlayingState, Payload, PlaybackState, SubtitleState, encode, frames,
+    position,
+};
 
 fn set_state() -> SetStateMessage {
     SetStateMessage {
@@ -154,4 +158,42 @@ fn now_playing_state_update() {
     let np = np.unwrap();
     assert_eq!(np.title.as_deref(), Some("Song"));
     assert_eq!(np.supported_rates, [-8.0, 8.0]);
+}
+
+#[test]
+fn now_playing_helpers() {
+    let mut np = NowPlaying::default();
+    np.elapsed = Some(10.0);
+    np.elapsed_timestamp = Some(100.0);
+    np.rate = Some(1.0);
+    np.duration = Some(200.0);
+    np.commands = vec![Command::Pause];
+    np.subtitle_languages = vec![LanguageOption {
+        identifier: Some("1".into()),
+        ..Default::default()
+    }];
+    np.subtitle_language = np.subtitle_languages.first().cloned();
+    let mut pos = None;
+    let info = measure(|| {
+        pos = position(
+            black_box(np.elapsed),
+            np.elapsed_timestamp,
+            np.rate,
+            np.duration,
+            black_box(105.0),
+        );
+    });
+    assert_eq!(info.count_total, 0, "position allocated {info:?}");
+    assert_eq!(pos, Some(15.0));
+    let info = measure(|| pos = np.position(black_box(106.0)));
+    assert_eq!(info.count_total, 0, "position allocated {info:?}");
+    assert_eq!(pos, Some(16.0));
+    let mut listed = None;
+    let info = measure(|| listed = np.listed(black_box(Command::Pause)));
+    assert_eq!(info.count_total, 0, "listed allocated {info:?}");
+    assert_eq!(listed, Some(true));
+    let mut subtitles = None;
+    let info = measure(|| subtitles = np.subtitle_state());
+    assert_eq!(info.count_total, 0, "subtitle state allocated {info:?}");
+    assert_eq!(subtitles, Some(SubtitleState::Track(0)));
 }

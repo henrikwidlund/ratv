@@ -178,20 +178,38 @@ impl NowPlaying {
         Ok(changed)
     }
 
-    /// Position in seconds at `now` (MRP time). Values that are not finite
-    /// are treated as missing, and so is a result that is not finite. Never
-    /// below 0. Keeps growing while paused until the rate is 0, see
-    /// [`rate`](Self::rate).
+    /// Position in seconds at `now` (MRP time). Fields that are not finite
+    /// are treated as missing. Without a timestamp or a rate, the result is
+    /// [`elapsed`](Self::elapsed). A timestamp after `now` counts as `now`,
+    /// so a clock difference between the device and this host does not move
+    /// the position back. `None` without `elapsed`, if `now` is not finite,
+    /// or if the result is not finite. Never below 0 or above a
+    /// [`duration`](Self::duration) greater than 0. Keeps growing while
+    /// paused until the rate is 0, see [`rate`](Self::rate).
     #[must_use]
-    pub fn position(&self, now: f64) -> Option<f64> {
-        let elapsed = self.elapsed.filter(|e| e.is_finite())?;
-        let ts = self.elapsed_timestamp.filter(|t| t.is_finite());
-        let rate = self.rate.filter(|r| r.is_finite());
-        let pos = match (ts, rate) {
-            (Some(ts), Some(rate)) => elapsed + (now - ts) * f64::from(rate),
+    pub const fn position(&self, now: f64) -> Option<f64> {
+        let Some(elapsed) = finite(self.elapsed) else {
+            return None;
+        };
+        if !now.is_finite() {
+            return None;
+        }
+        let pos = match (finite(self.elapsed_timestamp), self.rate) {
+            (Some(ts), Some(rate)) if rate.is_finite() => {
+                let since = now - ts;
+                let since = if since < 0.0 { 0.0 } else { since };
+                elapsed + since * rate as f64
+            }
             _ => elapsed,
         };
-        pos.is_finite().then(|| pos.max(0.0))
+        if !pos.is_finite() {
+            return None;
+        }
+        let pos = pos.max(0.0);
+        match self.duration {
+            Some(d) if d > 0.0 => Some(pos.min(d)),
+            _ => Some(pos),
+        }
     }
 }
 
@@ -223,8 +241,11 @@ fn bytes<'v>(objects: &'v [P<'_>], v: &'v P<'_>) -> Option<&'v [u8]> {
 
 /// `None` if `v` is not finite. NaN is never equal to itself, so it would count
 /// as a change each time.
-fn finite(v: Option<f64>) -> Option<f64> {
-    v.filter(|v| v.is_finite())
+const fn finite(v: Option<f64>) -> Option<f64> {
+    match v {
+        Some(v) if v.is_finite() => Some(v),
+        _ => None,
+    }
 }
 
 const fn number(v: &P<'_>) -> Option<f64> {
@@ -380,6 +401,26 @@ mod tests {
             ..np.clone()
         };
         assert_eq!(fixed.position(200.0), Some(0.0));
+        // A timestamp after `now` does not move the position back, and the
+        // position stops at a duration greater than 0.
+        let skew = NowPlaying {
+            elapsed: Some(10.0),
+            elapsed_timestamp: Some(100.0),
+            rate: Some(1.0),
+            duration: Some(20.0),
+            ..NowPlaying::default()
+        };
+        assert_eq!(skew.position(95.0), Some(10.0));
+        assert_eq!(skew.position(105.0), Some(15.0));
+        assert_eq!(skew.position(200.0), Some(20.0));
+        for now in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            assert_eq!(skew.position(now), None, "{now}");
+        }
+        let live = NowPlaying {
+            duration: Some(0.0),
+            ..skew
+        };
+        assert_eq!(live.position(200.0), Some(110.0));
         assert!(apply(&mut np, &info_event(Some(3), None, None, None)));
         assert_eq!(np.state, Some(PlaybackState::Stopped));
         assert!(np.artwork.is_some());
