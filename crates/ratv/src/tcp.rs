@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::Error;
@@ -28,6 +28,17 @@ pub(crate) async fn write_all<W: AsyncWrite + Unpin>(w: &mut W, buf: &[u8]) -> R
     })
     .await??;
     Ok(())
+}
+
+/// Shuts down the write side, then reads and drops data until the device
+/// closes or a read fails. A socket that is closed with unread data sends a
+/// reset, and the device can lose data that it has not read yet. The caller
+/// limits the time.
+pub(crate) async fn close_gracefully<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) {
+    let mut buf = [0_u8; 1024];
+    // An error is ignored: the reads below also stop on an error.
+    let _ = stream.shutdown().await;
+    while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
 }
 
 /// Connects with a timeout, turns off Nagle's algorithm and turns on keepalive.

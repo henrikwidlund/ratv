@@ -188,6 +188,9 @@ async fn session_commands() {
     }
 
     client.close().await.unwrap();
+    // `close` returns after the device closed, so the device has read all
+    // that was sent.
+    assert!(log.lock().unwrap().client_closed);
     device.await.unwrap();
     let log = log.lock().unwrap();
     assert_eq!(&log.hid[..4], &[(6, 1), (6, 2), (11, 1), (11, 2)]);

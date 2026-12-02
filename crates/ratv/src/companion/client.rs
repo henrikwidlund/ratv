@@ -15,7 +15,7 @@ use ratv_companion::now_playing::{FetchNowPlaying, NowPlaying};
 use ratv_companion::text_input::{self, TextInputCommand, TextSession};
 use ratv_companion::{Connection, FrameType};
 use ratv_hap::{Credentials, pair_verify};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{Notify, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{Instrument, Span};
@@ -33,9 +33,9 @@ const NP_KNOWN: u8 = 1;
 /// Value of `Shared::now_playing_known`: a now playing event came that could
 /// not be read. A later fetch answer then does not make the value known.
 const NP_UNREADABLE: u8 = 2;
-/// Time for the stream shutdown when the connection ends. A stream from
-/// [`Client::connect_stream`] could otherwise keep the task alive while a
-/// client exists.
+/// Time for the clean close of the stream when the connection ends
+/// ([`tcp::close_gracefully`]). A stream from [`Client::connect_stream`]
+/// could otherwise keep the task alive while a client exists.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// tvOS 27 ignores a Wake that comes less than about 5 s after the device
@@ -1023,9 +1023,13 @@ impl Client {
     /// closes anyway. Its timeout does not count toward
     /// [`ClientOptions::max_silent_timeouts`].
     ///
+    /// After the stop request, the rest of the outbox is sent. Then the write
+    /// side is shut down, and the data that comes is read until the device
+    /// closes (at most 1 s), so the device reads all that was sent.
+    ///
     /// When the device does not read, this can take about the timeout plus
-    /// one or two 10 s write limits. Calls on other clones while this runs
-    /// can return `Ok` but not be sent.
+    /// one or two 10 s write limits plus 1 s. Calls on other clones while
+    /// this runs can return `Ok` but not be sent.
     pub async fn close(&self) -> Result<(), Error> {
         if !self.inner.link.is_open() {
             return Ok(());
@@ -1184,6 +1188,12 @@ async fn run<S>(
         }
     }
     .await;
+    let clean = result.is_ok();
+    if clean {
+        // Before the link closes, so `close` returns after the device read
+        // all, and a client drop right after `close` cannot abort the close.
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, tcp::close_gracefully(&mut stream)).await;
+    }
     guard.reason = match result {
         Ok(()) => {
             tracing::debug!("connection closed");
@@ -1195,9 +1205,11 @@ async fn run<S>(
         }
     };
     drop(guard);
-    // Receivers see the close also when the shutdown waits.
+    // Receivers see the close also while the close below waits.
     drop((now_playing, events));
-    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, stream.shutdown()).await;
+    if !clean {
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, tcp::close_gracefully(&mut stream)).await;
+    }
 }
 
 fn dispatch(

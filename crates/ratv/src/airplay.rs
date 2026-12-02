@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 use crate::{Error, rng, tcp};
 
 pub(crate) const READ_CHUNK: usize = 4096;
-/// Time to send TEARDOWN. The response is not awaited.
+/// Time for [`teardown`]: send TEARDOWN, then close the connections cleanly.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// `addr` with another port. Keeps the IPv6 zone, unlike `SocketAddr::new`.
@@ -135,7 +135,7 @@ pub(crate) async fn connect(
         Ok(s) => s,
         Err(err) => {
             tracing::debug!(%err, "setup failed");
-            teardown(&mut control, &mut channel, &mut session).await;
+            teardown(&mut control, &mut channel, &mut session, None).await;
             return Err(err);
         }
     };
@@ -155,15 +155,30 @@ fn ok(resp: Message) -> Result<Message, Error> {
     Ok(resp)
 }
 
-/// Sends TEARDOWN so the device ends the session. Errors are ignored.
+/// Sends TEARDOWN so the device ends the session, then closes `control`, and
+/// `data` if given, with [`tcp::close_gracefully`], so the device reads all
+/// sent data. The response is read and dropped. All of it takes at most
+/// [`TEARDOWN_TIMEOUT`]. Errors are ignored.
 pub(crate) async fn teardown(
     control: &mut TcpStream,
     channel: &mut Channel,
     session: &mut Session,
+    data: Option<&mut TcpStream>,
 ) {
     tracing::debug!("TEARDOWN");
     session.teardown(channel);
-    let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, flush(control, channel)).await;
+    let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, async {
+        // The reads below also stop on an error.
+        let _ = flush(control, channel).await;
+        // After the flush, so the data stream closes after TEARDOWN is sent.
+        match data {
+            Some(data) => {
+                tokio::join!(tcp::close_gracefully(control), tcp::close_gracefully(data));
+            }
+            None => tcp::close_gracefully(control).await,
+        }
+    })
+    .await;
 }
 
 /// Writes all queued bytes of a channel.

@@ -582,7 +582,13 @@ impl Client {
         let device = match device {
             Ok(d) => d,
             Err(err) => {
-                airplay::teardown(&mut conns.control, &mut conns.channel, &mut conns.session).await;
+                airplay::teardown(
+                    &mut conns.control,
+                    &mut conns.channel,
+                    &mut conns.session,
+                    None,
+                )
+                .await;
                 return Err(err);
             }
         };
@@ -1151,8 +1157,8 @@ impl Client {
     /// `Ok` at once when the connection is already closed.
     ///
     /// When the device does not read, this can take about one or two 10 s
-    /// write limits plus 1 s for TEARDOWN. Calls on other clones while this
-    /// runs can return `Ok` but not be sent.
+    /// write limits plus 1 s for TEARDOWN and the close. Calls on other
+    /// clones while this runs can return `Ok` but not be sent.
     pub async fn close(&self) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
         {
@@ -1443,8 +1449,7 @@ async fn run_inner(
     } = conns;
     let mut details = BytesMut::new();
     let mut received = Vec::new();
-    let start = Instant::now() + FEEDBACK_INTERVAL;
-    let mut feedback = feedback_timer(start);
+    let mut feedback = feedback_timer(Instant::now() + FEEDBACK_INTERVAL);
     // Time of the first feedback request sent after the last control data.
     let mut unanswered: Option<Instant> = None;
 
@@ -1533,7 +1538,8 @@ async fn run_inner(
                     if stream.has_transmit() {
                         tcp::write_all(&mut data, &stream.take_transmit()).await?;
                     }
-                    airplay::teardown(&mut control, &mut channel, &mut session).await;
+                    airplay::teardown(&mut control, &mut channel, &mut session, Some(&mut data))
+                        .await;
                     let _ = done.send(());
                     return Ok(());
                 }

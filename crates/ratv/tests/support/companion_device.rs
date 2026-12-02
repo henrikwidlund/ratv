@@ -38,6 +38,9 @@ struct Log {
     /// `_vol` in the volume reply; 0.25 when `None`.
     reply_volume: Option<f64>,
     session_stopped: bool,
+    /// The client closed its side of the session. Set before the device
+    /// closes its side.
+    client_closed: bool,
     /// `_hidT` events as (x, y, phase).
     touches: Vec<(i64, i64, i64)>,
     /// Siri messages in order: `start`, `stop`, or the packet sizes of an audio event.
@@ -659,6 +662,7 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
             send(&mut s, &mut conn, FrameType::E_OPACK, &reply).await;
         }
     }
+    log.lock().unwrap().client_closed = true;
 }
 
 async fn pair() -> (Credentials, PairedController) {

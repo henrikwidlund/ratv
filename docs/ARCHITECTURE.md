@@ -110,10 +110,15 @@ stateDiagram-v2
   close, and `closed` returns the reason. This also happens when the task
   panics or is aborted.
 - `close` on Companion sends a session stop request and waits for the
-  answer (at most `timeout`), then sends the rest of the outbox. When the
-  Companion task ends, it shuts the socket down (at most 1 s).
-- `close` on MRP sends the rest of the outbox, then TEARDOWN. TEARDOWN
-  waits at most 1 s.
+  answer (at most `timeout`), then sends the rest of the outbox. Then it
+  shuts down the write side and reads until the device closes (at most
+  1 s), before `close` returns. When the Companion task ends for another
+  reason, it does the same after `closed` returns the reason.
+- `close` on MRP sends the rest of the outbox, then TEARDOWN. Then it
+  shuts down the write side of the control and data connections and reads
+  until the device closes them. A socket closed with unread data sends a
+  reset, and the device can lose data that it has not read yet. TEARDOWN
+  and the close take at most 1 s.
 - A `Siri` holds a client clone, so the connection stays open while it
   exists.
 

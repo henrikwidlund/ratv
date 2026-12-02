@@ -49,6 +49,8 @@ struct Log {
     event_acks: usize,
     feedback: usize,
     teardown: bool,
+    /// The control connection ended with the end of the stream, not an error.
+    control_eof: bool,
     /// Siri does not start recording.
     no_recording: bool,
     /// The device cannot change the volume.
@@ -86,12 +88,18 @@ fn credentials() -> Credentials {
 }
 
 async fn read_msg(s: &mut TcpStream, ch: &mut Channel) -> Option<Message> {
+    try_read_msg(s, ch).await.ok().flatten()
+}
+
+/// Like [`read_msg`], but `Ok(None)` at the end of the stream and `Err` on a
+/// read error.
+async fn try_read_msg(s: &mut TcpStream, ch: &mut Channel) -> std::io::Result<Option<Message>> {
     loop {
         if let Some(m) = ch.poll_message().unwrap() {
-            return Some(m);
+            return Ok(Some(m));
         }
-        if s.read_buf(ch.receive_buffer(4096)).await.ok()? == 0 {
-            return None;
+        if s.read_buf(ch.receive_buffer(4096)).await? == 0 {
+            return Ok(None);
         }
     }
 }
@@ -174,7 +182,11 @@ async fn run_device(listener: TcpListener, log: Arc<Watched<Log>>, fault: Fault)
     );
     let mut secret: Option<SharedSecret> = None;
 
-    while let Some(req) = read_msg(&mut s, &mut ch).await {
+    let eof = loop {
+        let req = match try_read_msg(&mut s, &mut ch).await {
+            Ok(Some(req)) => req,
+            end => break end.is_ok(),
+        };
         match (req.method().unwrap(), req.uri().unwrap()) {
             ("POST", "/pair-verify") => {
                 let out = verify.handle(&req.body()).unwrap();
@@ -246,7 +258,9 @@ async fn run_device(listener: TcpListener, log: Arc<Watched<Log>>, fault: Fault)
             }
             other => panic!("unexpected {other:?}"),
         }
-    }
+    };
+    // Set before the drop of `s`, so the client sees it once it reads the end.
+    log.lock().unwrap().control_eof = eof;
 }
 
 /// Sends one request right after it connects, before RECORD is answered.

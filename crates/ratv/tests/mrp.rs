@@ -159,9 +159,12 @@ async fn session() {
     let log = &device.log;
     log.wait(|l| l.feedback >= 1 && l.event_acks >= 1).await;
     client.close().await.unwrap();
-    log.wait(|l| l.teardown && l.buttons.len() >= 4).await;
 
+    // `close` returns after the device closed the control and data
+    // connections, so the device has read all that was sent.
     let log = device.log.lock().unwrap();
+    assert!(log.teardown);
+    assert!(log.control_eof);
     assert_eq!(&log.buttons[..2], &[(1, 0x89, true), (1, 0x89, false)]);
     assert_eq!(
         &log.buttons[2..],
