@@ -140,8 +140,5 @@ fn session_span_at(line: &str, find: impl Fn(&str) -> Option<usize>) -> Option<&
 /// The `id` field of a `session{...}` span.
 fn session_id(span: &str) -> &str {
     let start = span.find(" id=").expect("id field") + 4;
-    span[start..]
-        .split([' ', '}'])
-        .next()
-        .expect("id value")
+    span[start..].split([' ', '}']).next().expect("id value")
 }

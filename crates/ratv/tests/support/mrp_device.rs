@@ -20,11 +20,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 include!("close.rs");
+include!("watched.rs");
 
 const DEVICE_ID: &[u8] = b"58:55:CA:00:00:02";
 const DEVICE_LTSK: [u8; 32] = [0x42; 32];
 const CLIENT_SEED: [u8; 32] = [0x11; 32];
 const CLIENT_ID: &[u8] = b"client-1";
+/// Starts with 0, so a logged whole number cannot match it by chance.
+const PIN: &str = "0428";
 
 // Each flag is a separate fake device setting.
 #[allow(clippy::struct_excessive_bools)]
@@ -141,7 +144,7 @@ enum Fault {
 
 struct Device {
     port: u16,
-    log: Arc<Mutex<Log>>,
+    log: Arc<Watched<Log>>,
 }
 
 async fn start_device() -> Device {
@@ -151,12 +154,12 @@ async fn start_device() -> Device {
 async fn start_faulty_device(fault: Fault) -> Device {
     let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = control.local_addr().unwrap().port();
-    let log = Arc::new(Mutex::new(Log::default()));
+    let log = Arc::<Watched<Log>>::default();
     tokio::spawn(run_device(control, log.clone(), fault));
     Device { port, log }
 }
 
-async fn run_device(listener: TcpListener, log: Arc<Mutex<Log>>, fault: Fault) {
+async fn run_device(listener: TcpListener, log: Arc<Watched<Log>>, fault: Fault) {
     let (mut s, _) = listener.accept().await.unwrap();
     let mut ch = Channel::new();
     let controller_ltpk = SigningKey::from_bytes(&CLIENT_SEED)
@@ -247,7 +250,7 @@ async fn run_device(listener: TcpListener, log: Arc<Mutex<Log>>, fault: Fault) {
 }
 
 /// Sends one request right after it connects, before RECORD is answered.
-async fn event_channel(listener: TcpListener, secret: SharedSecret, log: Arc<Mutex<Log>>) {
+async fn event_channel(listener: TcpListener, secret: SharedSecret, log: Arc<Watched<Log>>) {
     let (mut s, _) = listener.accept().await.unwrap();
     let mut ch = Channel::new();
     ch.enable_encryption(keys::events(&secret, Side::Device));
@@ -265,7 +268,7 @@ async fn data_stream(
     listener: TcpListener,
     secret: SharedSecret,
     seed: u64,
-    log: Arc<Mutex<Log>>,
+    log: Arc<Watched<Log>>,
     drop: bool,
 ) {
     let (mut s, _) = listener.accept().await.unwrap();
@@ -300,19 +303,23 @@ async fn data_stream(
             close_gracefully(s).await;
             return;
         }
-        while command && log.lock().unwrap().stop_reading {
-            if log.lock().unwrap().hang_up {
+        if command {
+            log.until(|l| !l.stop_reading || l.hang_up).await;
+            let hang_up = {
+                let l = log.lock().unwrap();
+                l.stop_reading && l.hang_up
+            };
+            if hang_up {
                 // A reset on purpose: it ends the client's waiting write at
                 // once. A drain would let that write go on.
                 s.set_zero_linger().unwrap();
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 }
 
-fn handle(env: &Envelope, log: &Arc<Mutex<Log>>) -> Option<Vec<u8>> {
+fn handle(env: &Envelope, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
     let id = env.identifier();
     if env.is::<proto::DeviceInfoMessage>() {
         let info = proto::DeviceInfoMessage {
@@ -396,7 +403,7 @@ fn handle(env: &Envelope, log: &Arc<Mutex<Log>>) -> Option<Vec<u8>> {
 }
 
 /// Answer to a `SendCommandMessage`.
-fn command_reply(env: &Envelope, id: Option<&str>, log: &Arc<Mutex<Log>>) -> Option<Vec<u8>> {
+fn command_reply(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
     let c: proto::SendCommandMessage = env.payload().unwrap();
     let cmd = c.command?;
     let mut l = log.lock().unwrap();
@@ -576,7 +583,7 @@ fn recording(down: bool) -> Vec<u8> {
 }
 
 /// Voice device registration and voice input.
-fn handle_voice(env: &Envelope, id: Option<&str>, log: &Arc<Mutex<Log>>) -> Option<Vec<u8>> {
+fn handle_voice(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
     if env.is::<proto::RegisterVoiceInputDeviceMessage>() {
         log.lock().unwrap().voice_devices += 1;
         let reply = proto::RegisterVoiceInputDeviceResponseMessage {
@@ -596,7 +603,7 @@ fn handle_voice(env: &Envelope, id: Option<&str>, log: &Arc<Mutex<Log>>) -> Opti
 }
 
 /// Volume messages: set, get and mute.
-fn handle_volume(env: &Envelope, id: Option<&str>, log: &Arc<Mutex<Log>>) -> Option<Vec<u8>> {
+fn handle_volume(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
     if env.is::<proto::SetVolumeMessage>() {
         let v: proto::SetVolumeMessage = env.payload().unwrap();
         if v.output_device_uid.as_deref() == Some("UID-1") {
@@ -665,7 +672,7 @@ fn options() -> ClientOptions {
 async fn pair_device(listener: TcpListener) -> (Option<PairedController>, Vec<String>) {
     let (mut s, _) = listener.accept().await.unwrap();
     let mut ch = Channel::new();
-    let mut server = PairSetupServer::new(DEVICE_ID, &DEVICE_LTSK, "1234", [9; 16], &[0x77; 32]);
+    let mut server = PairSetupServer::new(DEVICE_ID, &DEVICE_LTSK, PIN, [9; 16], &[0x77; 32]);
     let mut names = Vec::new();
     while server.controller().is_none() {
         let Some(req) = read_msg(&mut s, &mut ch).await else {

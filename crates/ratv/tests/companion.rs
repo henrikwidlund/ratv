@@ -107,7 +107,7 @@ async fn session_commands() {
     use companion::MediaControl::{Play, SetVolume, SkipBy};
 
     let (creds, controller) = pair().await;
-    let log = Arc::new(Mutex::new(Log::default()));
+    let log = Arc::<Watched<Log>>::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     let device = tokio::spawn(device_session(device_io, controller, log.clone()));
 
@@ -181,9 +181,9 @@ async fn session_commands() {
     }
 
     // Event sent by the device after `_interest` (may already be consumed before subscribe).
-    if let Ok(Ok(Event::MediaControl(flags))) =
-        tokio::time::timeout(Duration::from_millis(50), events.recv()).await
-    {
+    // It came before the answers above, so it is in the receiver if it came
+    // after the subscribe.
+    if let Ok(Event::MediaControl(flags)) = events.try_recv() {
         assert!(flags.contains(MediaControlFlags::VOLUME));
     }
 
@@ -345,11 +345,11 @@ impl tokio::io::AsyncWrite for Gate {
 }
 
 /// Writes wait, waker of the waiting write, writes fail.
-type Blocked = Arc<Mutex<(bool, Option<std::task::Waker>, bool)>>;
+type Blocked = Arc<Watched<(bool, Option<std::task::Waker>, bool)>>;
 
 /// Connects through a [`Gate`] with a timeout of 100 ms. Silent timeouts
 /// never close the connection.
-async fn connect_gated() -> (companion::Client, Arc<Mutex<Log>>, Blocked) {
+async fn connect_gated() -> (companion::Client, Arc<Watched<Log>>, Blocked) {
     // With the default of 2, two silent timeouts would close the connection.
     connect_gated_with(0).await
 }
@@ -357,9 +357,9 @@ async fn connect_gated() -> (companion::Client, Arc<Mutex<Log>>, Blocked) {
 /// Connects through a [`Gate`] with a timeout of 100 ms.
 async fn connect_gated_with(
     max_silent_timeouts: u32,
-) -> (companion::Client, Arc<Mutex<Log>>, Blocked) {
+) -> (companion::Client, Arc<Watched<Log>>, Blocked) {
     let (creds, controller) = pair().await;
-    let log = Arc::new(Mutex::new(Log::default()));
+    let log = Arc::<Watched<Log>>::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let blocked = Blocked::default();
@@ -382,9 +382,7 @@ async fn connect_gated_with(
 async fn block_writes(client: &companion::Client, blocked: &Blocked) {
     blocked.lock().unwrap().0 = true;
     client.send_event(&Silent).await.unwrap();
-    while blocked.lock().unwrap().1.is_none() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    blocked.wait(|b| b.1.is_some()).await;
 }
 
 /// Makes the waiting write and all later writes fail.
@@ -446,27 +444,35 @@ async fn request_not_written_is_not_sent() {
 async fn request_queued_at_close_is_not_sent() {
     let (client, _log, blocked) = connect_gated().await;
     block_writes(&client, &blocked).await;
+    // `biased` polls the request first, and its first poll queues it.
     let request = client.request(&Silent);
     let fail = async {
-        tokio::time::sleep(Duration::from_millis(20)).await;
         fail_writes(&blocked);
     };
-    let (result, ()) = tokio::join!(request, fail);
+    let (result, ()) = tokio::join!(biased; request, fail);
     let err = result.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
     assert!(err.is_not_sent());
     assert!(!client.is_connected());
 }
 
+/// Pauses the clock, for a test on an in-memory stream only. The paused
+/// clock moves only when all tasks wait, so the steps run in the order of
+/// their timers, as in real time, but without the delays. A `Watched` wait
+/// for an event that needs no timer cannot time out first: the clock does
+/// not move until the event has happened.
+fn pause_clock() {
+    tokio::time::pause();
+}
+
 /// A button release that was not sent in time is sent by the drop guard.
 #[tokio::test]
 async fn hold_release_not_written_is_sent_later() {
     let (client, log, blocked) = connect_gated().await;
+    pause_clock();
     let hold = client.hold(HidCommand::Select, Duration::from_millis(200));
     let block = async {
-        while log.lock().unwrap().hid.is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        log.wait(|l| !l.hid.is_empty()).await;
         block_writes(&client, &blocked).await;
     };
     let (result, ()) = tokio::join!(hold, block);
@@ -502,11 +508,10 @@ async fn siri_release_not_written_is_sent_later() {
 async fn removed_requests_do_not_close() {
     let (client, log, blocked) =
         connect_gated_with(ClientOptions::default().max_silent_timeouts).await;
+    pause_clock();
     let hold = client.hold(HidCommand::Select, Duration::from_millis(300));
     let other = async {
-        while log.lock().unwrap().hid.is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        log.wait(|l| !l.hid.is_empty()).await;
         block_writes(&client, &blocked).await;
         let err = client.request(&Silent).await.unwrap_err();
         assert!(matches!(err, Error::SendTimeout("silent")), "{err}");
@@ -558,15 +563,15 @@ impl ratv_companion::message::Outgoing for Filler {
 #[tokio::test]
 async fn release_queued_when_outbox_full() {
     let (client, log, blocked) = connect_gated().await;
+    pause_clock();
     let hold = client.hold(HidCommand::Select, Duration::from_millis(50));
     tokio::pin!(hold);
-    // Sends the press. The hold is not polled again here.
-    while log.lock().unwrap().hid.is_empty() {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), &mut hold)
-                .await
-                .is_err()
-        );
+    // Sends the press. The hold is not polled again here after the device
+    // has read the press.
+    tokio::select! {
+        biased;
+        () = log.wait(|l| !l.hid.is_empty()) => {}
+        result = &mut hold => panic!("hold ended before the press was read: {result:?}"),
     }
     block_writes(&client, &blocked).await;
     let mut queued = 0;
@@ -593,11 +598,7 @@ async fn release_queued_when_outbox_full() {
     assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
     unblock_writes(&blocked);
     // Not `settle`: its request does not fit while the outbox is full.
-    let start = Instant::now();
-    while log.lock().unwrap().hid.len() < 2 {
-        assert!(start.elapsed() < Duration::from_secs(5), "no release");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    log.wait(|l| l.hid.len() >= 2).await;
     // The press that did not fit would come before the release.
     assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
     assert_eq!(log.lock().unwrap().touches, []);
@@ -608,12 +609,13 @@ async fn release_queued_when_outbox_full() {
 async fn close_with_stop_not_written() {
     let (client, log, blocked) = connect_gated().await;
     block_writes(&client, &blocked).await;
+    pause_clock();
     let close = tokio::spawn({
         let client = client.clone();
         async move { client.close().await }
     });
-    // Unblocks after the stop request was removed, so the task then sees
-    // `close` and an empty outbox.
+    // Unblocks after the stop request was removed (100 ms limit), so the
+    // task then sees `close` and an empty outbox.
     tokio::time::sleep(Duration::from_millis(500)).await;
     unblock_writes(&blocked);
     tokio::time::timeout(Duration::from_secs(2), close)
@@ -633,6 +635,7 @@ async fn close_while_stalled() {
     // Taken by the task, so it counts as a silent timeout.
     let err = client.request(&Silent).await.unwrap_err();
     assert!(matches!(err, Error::NoAnswer("silent")), "{err}");
+    pause_clock();
     let close = tokio::spawn({
         let client = client.clone();
         async move { client.close().await }
@@ -687,8 +690,14 @@ async fn events_close_with_connection() {
 async fn close_dropped_still_closes() {
     let (client, log, _blocked) = connect_gated_with(1).await;
     log.lock().unwrap().no_stop_reply = true;
-    let dropped = tokio::time::timeout(Duration::from_millis(20), client.close()).await;
-    assert!(dropped.is_err());
+    // Drops the close after the device has read the stop request. `biased`
+    // checks the wait first, so a close that ends at the same time does not
+    // fail the test.
+    tokio::select! {
+        biased;
+        () = log.wait(|l| l.session_stopped) => {}
+        result = client.close() => panic!("close ended: {result:?}"),
+    }
     tokio::time::timeout(Duration::from_secs(1), client.closed())
         .await
         .unwrap();
@@ -732,10 +741,14 @@ async fn overlapping_silent_timeouts_count_once() {
     let client = companion::Client::connect_stream(client_io, &creds, &opts)
         .await
         .unwrap();
+    pause_clock();
     let (a, b) = tokio::join!(client.request(&Silent), client.request(&Silent));
     for err in [a.unwrap_err(), b.unwrap_err()] {
         assert!(matches!(err, Error::NoAnswer("silent")), "{err}");
     }
+    // A wait for a close that must not come. The paused clock moves only
+    // when all tasks wait, so the task has handled the timeouts when this
+    // sleep ends.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(client.is_connected());
     let err = client.request(&Silent).await.unwrap_err();
@@ -761,10 +774,14 @@ async fn zero_silent_timeouts_keep_connection() {
     let client = companion::Client::connect_stream(client_io, &creds, &opts)
         .await
         .unwrap();
+    pause_clock();
     for _ in 0..3 {
         let err = client.request(&Silent).await.unwrap_err();
         assert!(matches!(err, Error::NoAnswer("silent")), "{err}");
     }
+    // A wait for a close that must not come. The paused clock moves only
+    // when all tasks wait, so the task has handled the timeouts when this
+    // sleep ends.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(client.is_connected());
     client.press(HidCommand::Up).await.unwrap();
@@ -811,30 +828,45 @@ async fn verify_with_other_device_fails() {
     assert!(!err.is_auth(), "{err}");
 }
 
+/// Accepts connections on `listener` and keeps them open without an answer
+/// while `client` runs. Returns the result of `client` and the number of
+/// connections.
+async fn count_connects<T>(listener: TcpListener, client: impl Future<Output = T>) -> (T, usize) {
+    let mut open = Vec::new();
+    tokio::pin!(client);
+    let result = loop {
+        tokio::select! {
+            biased;
+            accepted = listener.accept() => open.push(accepted.unwrap().0),
+            result = &mut client => break result,
+        }
+    };
+    // A wait for a connect that must not come. Each attempt of the client
+    // connects before the client gives up on it, and no attempt starts after
+    // the client returns, so a short wait finds a late one.
+    while let Ok(Ok((s, _))) =
+        tokio::time::timeout(Duration::from_millis(50), listener.accept()).await
+    {
+        open.push(s);
+    }
+    (result, open.len())
+}
+
 #[tokio::test]
 async fn connect_timeout_limits_pair_verify() {
     let (creds, _) = pair().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let accepted = tokio::spawn(async move {
-        let mut open = Vec::new();
-        while let Ok(Ok((s, _))) =
-            tokio::time::timeout(Duration::from_secs(1), listener.accept()).await
-        {
-            open.push(s);
-        }
-        open.len()
-    });
     let mut options = options();
     options.timeout = Duration::from_secs(30);
     options.connect_timeout = Some(Duration::from_millis(100));
     let start = Instant::now();
-    let err = companion::Client::connect(addr, &creds, &options)
-        .await
-        .unwrap_err();
+    let (result, connects) =
+        count_connects(listener, companion::Client::connect(addr, &creds, &options)).await;
+    let err = result.unwrap_err();
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(err.to_string(), "pair-verify M2: timed out");
-    assert_eq!(accepted.await.unwrap(), 1);
+    assert_eq!(connects, 1);
 }
 
 #[tokio::test]
@@ -864,41 +896,55 @@ async fn stalled_connect_starts_again_only_once() {
     let (creds, _) = pair().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let accepted = tokio::spawn(async move {
-        let mut open = Vec::new();
-        while let Ok(Ok((s, _))) =
-            tokio::time::timeout(Duration::from_secs(1), listener.accept()).await
-        {
-            open.push(s);
-        }
-        open.len()
-    });
     let mut options = options();
     options.timeout = Duration::from_millis(300);
     options.stall_timeout = Some(Duration::from_millis(100));
-    let err = companion::Client::connect(addr, &creds, &options)
-        .await
-        .unwrap_err();
+    let (result, connects) =
+        count_connects(listener, companion::Client::connect(addr, &creds, &options)).await;
+    let err = result.unwrap_err();
     assert_eq!(err.to_string(), "pair-verify M2: timed out");
-    assert_eq!(accepted.await.unwrap(), 2);
+    assert_eq!(connects, 2);
 }
 
 #[tokio::test]
 async fn hold_released_when_canceled() {
     let (creds, controller) = pair().await;
-    let log = Arc::new(Mutex::new(Log::default()));
+    let log = Arc::<Watched<Log>>::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let client = companion::Client::connect_stream(client_io, &creds, &options())
         .await
         .unwrap();
     let hold = client.hold(HidCommand::Select, Duration::from_secs(10));
+    // Drops the hold after the device has read the press, while the press
+    // still waits for its answer.
+    tokio::select! {
+        biased;
+        () = log.wait(|l| !l.hid.is_empty()) => {}
+        result = hold => panic!("hold ended: {result:?}"),
+    }
+    assert_released(&log).await;
+}
+
+/// A hold dropped in its sleep sends the release.
+#[tokio::test]
+async fn hold_released_when_canceled_in_sleep() {
+    let (client, log) = connect().await;
+    pause_clock();
+    let hold = client.hold(HidCommand::Select, Duration::from_secs(10));
+    // The paused clock moves only when all tasks wait, so the answer to the
+    // press is handled first, and the hold is dropped in its sleep.
     assert!(
         tokio::time::timeout(Duration::from_millis(100), hold)
             .await
             .is_err()
     );
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_released(&log).await;
+}
+
+/// Waits for a press and its release from a dropped hold.
+async fn assert_released(log: &Watched<Log>) {
+    log.wait(|l| l.hid.len() >= 2).await;
     let hid = log.lock().unwrap().hid.clone();
     // Down, then up from the dropped future.
     assert_eq!(hid.len(), 2, "{hid:?}");
@@ -908,7 +954,7 @@ async fn hold_released_when_canceled() {
 #[tokio::test]
 async fn double_tap_sends_two_clicks() {
     let (creds, controller) = pair().await;
-    let log = Arc::new(Mutex::new(Log::default()));
+    let log = Arc::<Watched<Log>>::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let client = companion::Client::connect_stream(client_io, &creds, &options())
@@ -922,7 +968,7 @@ async fn double_tap_sends_two_clicks() {
 #[tokio::test]
 async fn too_large_message_fails_and_connection_stays() {
     let (creds, controller) = pair().await;
-    let log = Arc::new(Mutex::new(Log::default()));
+    let log = Arc::<Watched<Log>>::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let client = companion::Client::connect_stream(client_io, &creds, &options())
@@ -950,19 +996,21 @@ async fn too_large_message_fails_and_connection_stays() {
 #[tokio::test]
 async fn swipe_lifted_when_canceled() {
     let (creds, controller) = pair().await;
-    let log = Arc::new(Mutex::new(Log::default()));
+    let log = Arc::<Watched<Log>>::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let client = companion::Client::connect_stream(client_io, &creds, &options())
         .await
         .unwrap();
     let swipe = client.swipe((0.5, 0.5), (0.5, 0.1), Duration::from_secs(10));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), swipe)
-            .await
-            .is_err()
-    );
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Drops the swipe after the device has read the press and one move.
+    tokio::select! {
+        biased;
+        () = log.wait(|l| l.touches.len() >= 2) => {}
+        result = swipe => panic!("swipe ended: {result:?}"),
+    }
+    log.wait(|l| l.touches.last().is_some_and(|t| t.2 == 4))
+        .await;
     let touches = log.lock().unwrap().touches.clone();
     let phases: Vec<_> = touches.iter().map(|t| t.2).collect();
     // Press (1), moves (3), then release (4) from the dropped future.
@@ -982,12 +1030,12 @@ async fn swipe_lifted_when_move_not_queued() {
     let (client, log, blocked) = connect_gated().await;
     let swipe = client.swipe((0.5, 0.5), (0.5, 0.1), Duration::from_secs(10));
     tokio::pin!(swipe);
-    while log.lock().unwrap().touches.is_empty() {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), &mut swipe)
-                .await
-                .is_err()
-        );
+    // Sends the press. The swipe is not polled again here after the device
+    // has read the press.
+    tokio::select! {
+        biased;
+        () = log.wait(|l| !l.touches.is_empty()) => {}
+        result = &mut swipe => panic!("swipe ended before the press was read: {result:?}"),
     }
     block_writes(&client, &blocked).await;
     let mut queued = 0;
@@ -1001,11 +1049,8 @@ async fn swipe_lifted_when_move_not_queued() {
         .unwrap_err();
     assert!(matches!(err, Error::QueueFull), "{err}");
     unblock_writes(&blocked);
-    let start = Instant::now();
-    while log.lock().unwrap().touches.last().map(|t| t.2) != Some(4) {
-        assert!(start.elapsed() < Duration::from_secs(5), "no release");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    log.wait(|l| l.touches.last().is_some_and(|t| t.2 == 4))
+        .await;
     let touches = log.lock().unwrap().touches.clone();
     let [.., last, up] = touches[..] else {
         panic!("{touches:?}");
@@ -1013,13 +1058,13 @@ async fn swipe_lifted_when_move_not_queued() {
     assert_eq!((up.0, up.1), (last.0, last.1), "{touches:?}");
 }
 
-async fn connect() -> (companion::Client, Arc<Mutex<Log>>) {
+async fn connect() -> (companion::Client, Arc<Watched<Log>>) {
     connect_with(Log::default()).await
 }
 
-async fn connect_with(log: Log) -> (companion::Client, Arc<Mutex<Log>>) {
+async fn connect_with(log: Log) -> (companion::Client, Arc<Watched<Log>>) {
     let (creds, controller) = pair().await;
-    let log = Arc::new(Mutex::new(log));
+    let log = Arc::new(Watched::from(log));
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let client = companion::Client::connect_stream(client_io, &creds, &options())
@@ -1131,7 +1176,7 @@ async fn connect_without_optional_answer() {
     let (creds, controller) = pair().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let log = Arc::new(Mutex::new(Log {
+    let log = Arc::new(Watched::from(Log {
         no_now_playing: true,
         ..Log::default()
     }));
@@ -1507,7 +1552,7 @@ async fn apple_tv_siri_uses_companion() {
     let (creds, controller) = pair().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let log = Arc::new(Mutex::new(Log::default()));
+    let log = Arc::<Watched<Log>>::default();
     let device_log = log.clone();
     tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
@@ -1568,7 +1613,7 @@ async fn apple_tv_now_playing_wait_ends_on_close() {
     use ratv::{AppleTv, Endpoints};
 
     let (creds, controller) = pair().await;
-    let log = Arc::new(Mutex::new(Log {
+    let log = Arc::new(Watched::from(Log {
         no_now_playing: true,
         ..Log::default()
     }));
@@ -1581,14 +1626,14 @@ async fn apple_tv_now_playing_wait_ends_on_close() {
         .unwrap();
     assert!(!tv.now_playing_known());
     let close = async {
-        tokio::time::sleep(Duration::from_millis(20)).await;
         tv.close().await.unwrap();
     };
     let wait = tokio::time::timeout(
         Duration::from_secs(2),
         tv.wait_now_playing_known(Duration::from_secs(30)),
     );
-    let (known, ()) = tokio::join!(wait, close);
+    // `biased` polls `wait` first, so it waits before the close starts.
+    let (known, ()) = tokio::join!(biased; wait, close);
     assert!(!known.unwrap());
 }
 
@@ -1599,7 +1644,7 @@ async fn apple_tv_now_playing_wait_ends_at_limit() {
     use ratv::{AppleTv, Endpoints, Protocol};
 
     let (creds, controller) = pair().await;
-    let log = Arc::new(Mutex::new(Log {
+    let log = Arc::new(Watched::from(Log {
         no_now_playing: true,
         ..Log::default()
     }));
@@ -1624,7 +1669,7 @@ async fn apple_tv_now_playing_wait_ends_on_data() {
     // An empty first event makes the value known too.
     for title in [None, Some("Nocturne")] {
         let (creds, controller) = pair().await;
-        let log = Arc::new(Mutex::new(Log {
+        let log = Arc::new(Watched::from(Log {
             late_now_playing: true,
             late_title: title.is_some(),
             ..Log::default()
@@ -1677,7 +1722,7 @@ async fn apple_tv_connects_missing_companion() {
     use ratv::{AppleTv, Endpoints, Protocol};
 
     let (creds, controller) = pair().await;
-    let log = Arc::new(Mutex::new(Log::default()));
+    let log = Arc::<Watched<Log>>::default();
     let endpoints = Endpoints {
         companion: Some(listen(controller, log).await),
         airplay: None,
@@ -1776,6 +1821,8 @@ async fn zero_time_limits_are_refused() {
     );
     assert_nothing_sent(device_io).await;
 
+    // A wait for a connect that must not come. A connect made by the calls
+    // above is done before they return, so a short wait finds it.
     let accepted = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
     assert!(accepted.is_err(), "connected");
 }
@@ -1786,7 +1833,7 @@ async fn zero_time_limits_are_refused() {
 async fn device_id_is_sent() {
     let (creds, controller) = pair().await;
     let connect = async |options: &ClientOptions| {
-        let log = Arc::new(Mutex::new(Log::default()));
+        let log = Arc::<Watched<Log>>::default();
         let (client_io, device_io) = tokio::io::duplex(8192);
         tokio::spawn(device_session(device_io, controller.clone(), log.clone()));
         let client = companion::Client::connect_stream(client_io, &creds, options)

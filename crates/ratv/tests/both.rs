@@ -11,7 +11,7 @@ mod mrp_device {
         include!("support/companion_device.rs");
 
         mod tests {
-            use std::sync::{Arc, Mutex};
+            use std::sync::Arc;
 
             use ed25519_dalek::SigningKey;
             use ratv::mrp::Command;
@@ -21,10 +21,13 @@ mod mrp_device {
             use super::super as mrp;
             use super::{self as companion, listen};
 
+            type MrpLog = mrp::Watched<mrp::Log>;
+            type CompanionLog = companion::Watched<companion::Log>;
+
             /// MRP and Companion devices that accept the same credentials.
             async fn connect(
                 configure: impl FnOnce(&mut mrp::Log),
-            ) -> (Arc<Mutex<mrp::Log>>, Arc<Mutex<companion::Log>>, AppleTv) {
+            ) -> (Arc<MrpLog>, Arc<CompanionLog>, AppleTv) {
                 let device = mrp::start_device().await;
                 configure(&mut device.log.lock().unwrap());
                 let controller = PairedController {
@@ -34,7 +37,7 @@ mod mrp_device {
                         .to_bytes(),
                     metadata: None,
                 };
-                let comp_log = Arc::new(Mutex::new(companion::Log::default()));
+                let comp_log = Arc::<CompanionLog>::default();
                 let comp_addr = listen(controller, comp_log.clone()).await;
                 let endpoints = Endpoints {
                     companion: Some(comp_addr),
@@ -102,6 +105,9 @@ mod mrp_device {
                     Err(Error::InvalidArgument(Argument::Timeout)) => {}
                     other => panic!("{other:?}"),
                 }
+                // A wait for a connect that must not come. A connect made by
+                // the calls above is done before they return, so a short
+                // wait finds it.
                 let accepted =
                     tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
                 assert!(accepted.is_err(), "connected");
@@ -140,14 +146,17 @@ mod mrp_device {
                 let (_mrp_log, _comp_log, tv) = connect(|_| {}).await;
                 tv.mrp().unwrap().close().await.unwrap();
                 assert!(tv.closed().await.is_none());
+                // A wait for an end that must not come. The closed MRP would
+                // end it at once, so a short wait finds it.
                 let waited =
                     tokio::time::timeout(Duration::from_millis(100), tv.closed_protocol()).await;
                 assert!(waited.is_err());
                 let close = async {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
                     tv.companion().unwrap().close().await.unwrap();
                 };
-                let (closed, ()) = tokio::join!(tv.closed_protocol(), close);
+                // `biased` polls `closed_protocol` first, so it waits before
+                // the close starts.
+                let (closed, ()) = tokio::join!(biased; tv.closed_protocol(), close);
                 let (protocol, reason) = closed.unwrap();
                 assert_eq!(protocol, Protocol::Companion);
                 assert!(reason.is_none(), "{reason:?}");

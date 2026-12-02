@@ -17,13 +17,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 
 include!("close.rs");
+include!("watched.rs");
 
 // Same as the fake MRP device, so one set of credentials works for both.
 const DEVICE_ID: &[u8] = b"58:55:CA:00:00:02";
 const DEVICE_LTSK: [u8; 32] = [0x42; 32];
-const PIN: &str = "1234";
+/// Starts with 0, so a logged whole number cannot match it by chance.
+const PIN: &str = "0428";
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 // Test flags and results, not a state machine.
 #[allow(clippy::struct_excessive_bools)]
 struct Log {
@@ -351,7 +353,7 @@ fn empty(e: &mut Encoder<'_>) {
 
 /// Fake device side of a session: pair-verify, then answers requests.
 #[allow(clippy::too_many_lines)]
-async fn device_session(mut s: DuplexStream, controller: PairedController, log: Arc<Mutex<Log>>) {
+async fn device_session(mut s: DuplexStream, controller: PairedController, log: Arc<Watched<Log>>) {
     let mut conn = Connection::new();
     let mut server = PairVerifyServer::new(
         DEVICE_ID,
@@ -633,7 +635,10 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
             // Test only: the device sends `MediaControlStatus` and `_iMC` with
             // flags 0, as tvOS 27 does when a player closes.
             "closePlayer" => {
-                for (event, key) in [("MediaControlStatus", "MediaControlFlags"), ("_iMC", "_mcF")] {
+                for (event, key) in [
+                    ("MediaControlStatus", "MediaControlFlags"),
+                    ("_iMC", "_mcF"),
+                ] {
                     let mut ev = Vec::new();
                     Encoder::new(&mut ev).dict(4, |e| {
                         e.str("_i").str(event);
@@ -676,7 +681,7 @@ fn options() -> ClientOptions {
 
 /// Accepts TCP connections and runs a device session on each.
 #[cfg(feature = "mrp")]
-async fn listen(controller: PairedController, log: Arc<Mutex<Log>>) -> std::net::SocketAddr {
+async fn listen(controller: PairedController, log: Arc<Watched<Log>>) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -689,7 +694,7 @@ async fn listen(controller: PairedController, log: Arc<Mutex<Log>>) -> std::net:
 
 /// Runs a device session on a TCP connection. Closes it with
 /// [`close_gracefully`] when the copy ends.
-async fn serve(mut tcp: TcpStream, controller: PairedController, log: Arc<Mutex<Log>>) {
+async fn serve(mut tcp: TcpStream, controller: PairedController, log: Arc<Watched<Log>>) {
     let (mut client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log));
     let _ = tokio::io::copy_bidirectional(&mut tcp, &mut client_io).await;

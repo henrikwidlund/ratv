@@ -1,5 +1,5 @@
 //! Checks that logs are in the `session` span of their connection, pairing or
-//! `AppleTv` connect.
+//! `AppleTv` connect, and that they do not hold the PIN or the credentials.
 //!
 //! One test in its own binary: no other test thread can register a log
 //! callsite while the capture starts, which could turn it off.
@@ -19,7 +19,7 @@ mod mrp_device {
             use ed25519_dalek::SigningKey;
             use ratv::companion::{self, HidCommand, SiriOptions};
             use ratv::mrp::{self, Button};
-            use ratv::{AppleTv, Endpoints};
+            use ratv::{AppleTv, Credentials, Endpoints, ExposeSecret};
             use ratv_hap::accessory::PairedController;
             use tokio::net::TcpListener;
 
@@ -27,6 +27,48 @@ mod mrp_device {
             use super::super as mrp_fake;
 
             include!("support/logs.rs");
+
+            /// Panics if the logs hold the PIN of the fake devices, or the
+            /// text or the secret key of one of `credentials`. Also with the
+            /// feature `sensitive-logs`: it logs received messages, which
+            /// never hold these.
+            fn assert_no_secrets(logs: &LogBuffer, credentials: &[&Credentials]) {
+                let text = logs.text();
+                // Whole words only, so `pin=0428` and `"0428"` are found,
+                // but not a number such as `10428` or `0.0428`.
+                for pin in [companion_fake::PIN, mrp_fake::PIN] {
+                    assert!(
+                        !text
+                            .split(|c: char| !(c.is_alphanumeric() || c == '.'))
+                            .any(|word| word.trim_end_matches('.') == pin),
+                        "PIN in logs:\n{text}"
+                    );
+                    let bytes = format!("{:?}", pin.as_bytes());
+                    assert!(!text.contains(&bytes), "PIN in logs:\n{text}");
+                }
+                for credentials in credentials {
+                    let secret = credentials.to_secret_string();
+                    let secret = secret.expose_secret();
+                    let key = secret.split(':').nth(1).expect("secret key");
+                    let bytes: Vec<u8> = (0..key.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&key[i..i + 2], 16).unwrap())
+                        .collect();
+                    // The key as text, in hex and as a list of bytes.
+                    for form in [
+                        secret.to_owned(),
+                        key.to_owned(),
+                        key.to_uppercase(),
+                        format!("{bytes:?}"),
+                        format!("{bytes:x?}"),
+                        format!("{bytes:X?}"),
+                        format!("{bytes:02x?}"),
+                        format!("{bytes:02X?}"),
+                    ] {
+                        assert!(!text.contains(&form), "secret in logs:\n{text}");
+                    }
+                }
+            }
 
             #[tokio::test]
             async fn logs_are_in_session_span() {
@@ -43,13 +85,14 @@ mod mrp_device {
                 let (client, device) = tokio::io::duplex(8192);
                 let device =
                     tokio::spawn(companion_fake::device_pair_setup_with_noise(device, true));
-                companion::pair_stream(client, &companion::PairOptions::default())
+                let creds = companion::pair_stream(client, &companion::PairOptions::default())
                     .await
                     .unwrap()
                     .finish(companion_fake::PIN)
                     .await
                     .unwrap();
                 device.await.unwrap();
+                assert_no_secrets(&logs, &[&creds]);
 
                 let span = logs.span_of("skipped frame while waiting for pairing reply");
                 let id = session_id(&span);
@@ -78,6 +121,7 @@ mod mrp_device {
                 siri.finish().await.unwrap();
                 drop(client.start_siri(&siri_options).await.unwrap());
                 client.close().await.unwrap();
+                assert_no_secrets(&logs, &[&creds]);
 
                 let pairing = logs.span_of("waiting for PIN");
                 let pairing_id = session_id(&pairing);
@@ -117,25 +161,26 @@ mod mrp_device {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let pair_addr = listener.local_addr().unwrap();
                 tokio::spawn(mrp_fake::pair_device(listener));
-                mrp::pair(pair_addr, &mrp::PairOptions::default())
+                let paired = mrp::pair(pair_addr, &mrp::PairOptions::default())
                     .await
                     .unwrap()
-                    .finish("1234")
+                    .finish(mrp_fake::PIN)
                     .await
                     .unwrap();
 
                 let device = mrp_fake::start_device().await;
                 let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
-                let client =
-                    mrp::Client::connect(addr, &mrp_fake::credentials(), &mrp_fake::options())
-                        .await
-                        .unwrap();
+                let creds = mrp_fake::credentials();
+                let client = mrp::Client::connect(addr, &creds, &mrp_fake::options())
+                    .await
+                    .unwrap();
                 client.press(Button::Select).await.unwrap();
                 let mut siri = client.start_siri().await.unwrap();
                 siri.send(&b"one"[..]).await.unwrap();
                 siri.finish().await.unwrap();
                 drop(client.start_siri().await.unwrap());
                 client.close().await.unwrap();
+                assert_no_secrets(&logs, &[&paired, &creds]);
 
                 let pairing = logs.span_of("waiting for PIN");
                 let pairing_id = session_id(&pairing);
@@ -208,6 +253,7 @@ mod mrp_device {
                     .unwrap()
                     .unwrap();
                 tv.close().await.unwrap();
+                assert_no_secrets(&logs, &[&credentials]);
 
                 let first_span = logs.span_of("one protocol failed to connect");
                 let first_id = session_id(&first_span);
