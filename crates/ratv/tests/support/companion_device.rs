@@ -405,33 +405,9 @@ fn empty(e: &mut Encoder<'_>) {
 #[allow(clippy::too_many_lines)]
 async fn device_session(mut s: DuplexStream, controller: PairedController, log: Arc<Watched<Log>>) {
     let mut conn = Connection::new();
-    let mut server = PairVerifyServer::new(
-        DEVICE_ID,
-        &DEVICE_LTSK,
-        &controller.id,
-        controller.ltpk,
-        [0x55; 32],
-    );
-    while server.shared_secret().is_none() {
-        let Some(frame) = read_frame(&mut s, &mut conn).await else {
-            return;
-        };
-        let tlv = pairing::decode(&frame.payload).unwrap();
-        let reply = server.handle(&tlv).unwrap();
-        send(
-            &mut s,
-            &mut conn,
-            FrameType::PAIR_VERIFY_NEXT,
-            &pair_reply(&reply),
-        )
-        .await;
-        // Tag 7 is the HAP error item: verification failed.
-        let tlv = ratv_codec::tlv8::Tlv8::decode(&reply).unwrap();
-        if tlv.get(0x07).is_some() {
-            return;
-        }
+    if !device_pair_verify(&mut s, &mut conn, controller).await {
+        return;
     }
-    conn.enable_device_encryption(server.shared_secret().unwrap());
 
     // A real device ends the session when another app is launched.
     let mut session_gone = false;
@@ -467,21 +443,7 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                 });
                 Some(ev)
             }
-            "_systemInfo" => {
-                let text = |k: &str| msg.field(k).and_then(Value::as_str).unwrap().to_owned();
-                log.lock().unwrap().system_ids = Some((text("_i"), text("_pubID")));
-                let status = if log.lock().unwrap().siri_off { 2 } else { 1 };
-                let capability = siri_capability(status);
-                Some(response(xid, &id, |e| {
-                    e.dict(1, |e| {
-                        e.str("_siriInfo").dict(1, |e| {
-                            e.str("deviceCapabilitiesV2").array(1, |e| {
-                                e.data(&capability);
-                            });
-                        });
-                    });
-                }))
-            }
+            "_systemInfo" => Some(system_info(&log, &msg, xid, &id)),
             "_tiStop" | "_touchStart" => Some(response(xid, &id, empty)),
             "_hidT" => {
                 let touch = (
@@ -512,57 +474,8 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                 log.session_stopped = true;
                 (!log.no_stop_reply).then(|| response(xid, &id, empty))
             }
-            "_hidC" => {
-                let command = int("_hidC").unwrap();
-                log.lock()
-                    .unwrap()
-                    .hid
-                    .push((command, int("_hBtS").unwrap()));
-                let (menu_event, menu_error, menu_paused, hold_menu) = {
-                    let log = log.lock().unwrap();
-                    (
-                        log.menu_event,
-                        log.menu_error,
-                        log.menu_paused,
-                        log.hold_menu,
-                    )
-                };
-                let menu_down = command == 5 && int("_hBtS") == Some(1);
-                let menu_up = command == 5 && int("_hBtS") == Some(2);
-                if menu_down && let Some(state) = menu_event {
-                    let ev = system_status_event(state);
-                    send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
-                }
-                if menu_up && menu_paused {
-                    after_reply = Some(now_playing_event("Song", 2));
-                }
-                if command == 5 && hold_menu {
-                    None
-                } else if command == 5 && menu_error {
-                    Some(error_response(xid, -6705, "Menu failed"))
-                } else {
-                    // Like a real device, no reply when the screensaver starts.
-                    (command != 11).then(|| response(xid, &id, empty))
-                }
-            }
-            "_mcc" => match int("_mcc").unwrap() {
-                5 => {
-                    let vol = log.lock().unwrap().reply_volume.unwrap_or(0.25);
-                    Some(response(xid, &id, |e| {
-                        e.dict(1, |e| {
-                            e.str("_vol").float(vol);
-                        });
-                    }))
-                }
-                6 => {
-                    log.lock().unwrap().volume = msg.field("_vol").and_then(Value::as_f64);
-                    Some(response(xid, &id, empty))
-                }
-                code => {
-                    log.lock().unwrap().media.push(code);
-                    Some(response(xid, &id, empty))
-                }
-            },
+            "_hidC" => hid_command(&mut s, &mut conn, &log, &msg, xid, &id, &mut after_reply).await,
+            "_mcc" => Some(media_control(&log, &msg, xid, &id)),
             "FetchAttentionState" if std::mem::take(&mut log.lock().unwrap().fail_attention) => {
                 Some(error_response(xid, -6714, "Not ready"))
             }
@@ -596,31 +509,7 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                 send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
                 Some(response(xid, &id, empty))
             }
-            "FetchUserAccountsEvent" => {
-                if log.lock().unwrap().late_screen {
-                    for guide in [true, false] {
-                        send(&mut s, &mut conn, FrameType::E_OPACK, &screen_event(guide)).await;
-                    }
-                }
-                let late = {
-                    let log = log.lock().unwrap();
-                    log.late_now_playing.then_some(log.late_title)
-                };
-                if let Some(titled) = late {
-                    let ev = if titled {
-                        now_playing_event("Nocturne", 1)
-                    } else {
-                        empty_now_playing_event()
-                    };
-                    send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
-                }
-                Some(response(xid, &id, |e| {
-                    e.dict(2, |e| {
-                        e.str("acc-1").str("Anna");
-                        e.str("acc-2").str("Ben");
-                    });
-                }))
-            }
+            "FetchUserAccountsEvent" => Some(user_accounts(&mut s, &mut conn, &log, xid, &id).await),
             "SwitchUserAccountEvent" => {
                 let account = msg.field("SwitchAccountID").and_then(Value::as_str);
                 log.lock().unwrap().account = account.map(str::to_owned);
@@ -761,6 +650,155 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
         }
     }
     log.lock().unwrap().client_closed = true;
+}
+
+/// Fake device side of pair-verify. Enables encryption on `conn` and returns
+/// true when verification succeeds.
+async fn device_pair_verify(
+    s: &mut DuplexStream,
+    conn: &mut Connection,
+    controller: PairedController,
+) -> bool {
+    let mut server = PairVerifyServer::new(
+        DEVICE_ID,
+        &DEVICE_LTSK,
+        &controller.id,
+        controller.ltpk,
+        [0x55; 32],
+    );
+    while server.shared_secret().is_none() {
+        let Some(frame) = read_frame(s, conn).await else {
+            return false;
+        };
+        let tlv = pairing::decode(&frame.payload).unwrap();
+        let reply = server.handle(&tlv).unwrap();
+        send(s, conn, FrameType::PAIR_VERIFY_NEXT, &pair_reply(&reply)).await;
+        // Tag 7 is the HAP error item: verification failed.
+        let tlv = ratv_codec::tlv8::Tlv8::decode(&reply).unwrap();
+        if tlv.get(0x07).is_some() {
+            return false;
+        }
+    }
+    conn.enable_device_encryption(server.shared_secret().unwrap());
+    true
+}
+
+/// Answer to `_systemInfo`. Logs the IDs of the client.
+fn system_info(log: &Watched<Log>, msg: &Message<'_>, xid: u32, id: &str) -> Vec<u8> {
+    let text = |k: &str| msg.field(k).and_then(Value::as_str).unwrap().to_owned();
+    log.lock().unwrap().system_ids = Some((text("_i"), text("_pubID")));
+    let status = if log.lock().unwrap().siri_off { 2 } else { 1 };
+    let capability = siri_capability(status);
+    response(xid, id, |e| {
+        e.dict(1, |e| {
+            e.str("_siriInfo").dict(1, |e| {
+                e.str("deviceCapabilitiesV2").array(1, |e| {
+                    e.data(&capability);
+                });
+            });
+        });
+    })
+}
+
+/// Handles a `_hidC` key event and returns the answer, if any. Logs the key
+/// and can send a `SystemStatus` event first. Sets `after_reply` to the event
+/// to send after the answer.
+async fn hid_command(
+    s: &mut DuplexStream,
+    conn: &mut Connection,
+    log: &Watched<Log>,
+    msg: &Message<'_>,
+    xid: u32,
+    id: &str,
+    after_reply: &mut Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let int = |k: &str| msg.field(k).and_then(Value::as_i64);
+    let command = int("_hidC").unwrap();
+    log.lock()
+        .unwrap()
+        .hid
+        .push((command, int("_hBtS").unwrap()));
+    let (menu_event, menu_error, menu_paused, hold_menu) = {
+        let log = log.lock().unwrap();
+        (
+            log.menu_event,
+            log.menu_error,
+            log.menu_paused,
+            log.hold_menu,
+        )
+    };
+    let menu_down = command == 5 && int("_hBtS") == Some(1);
+    let menu_up = command == 5 && int("_hBtS") == Some(2);
+    if menu_down && let Some(state) = menu_event {
+        let ev = system_status_event(state);
+        send(s, conn, FrameType::E_OPACK, &ev).await;
+    }
+    if menu_up && menu_paused {
+        *after_reply = Some(now_playing_event("Song", 2));
+    }
+    if command == 5 && hold_menu {
+        None
+    } else if command == 5 && menu_error {
+        Some(error_response(xid, -6705, "Menu failed"))
+    } else {
+        // Like a real device, no reply when the screensaver starts.
+        (command != 11).then(|| response(xid, id, empty))
+    }
+}
+
+/// Answer to a `_mcc` media command.
+fn media_control(log: &Watched<Log>, msg: &Message<'_>, xid: u32, id: &str) -> Vec<u8> {
+    match msg.field("_mcc").and_then(Value::as_i64).unwrap() {
+        5 => {
+            let vol = log.lock().unwrap().reply_volume.unwrap_or(0.25);
+            response(xid, id, |e| {
+                e.dict(1, |e| {
+                    e.str("_vol").float(vol);
+                });
+            })
+        }
+        6 => {
+            log.lock().unwrap().volume = msg.field("_vol").and_then(Value::as_f64);
+            response(xid, id, empty)
+        }
+        code => {
+            log.lock().unwrap().media.push(code);
+            response(xid, id, empty)
+        }
+    }
+}
+
+/// Answer to `FetchUserAccountsEvent`. Sends the late events first.
+async fn user_accounts(
+    s: &mut DuplexStream,
+    conn: &mut Connection,
+    log: &Watched<Log>,
+    xid: u32,
+    id: &str,
+) -> Vec<u8> {
+    if log.lock().unwrap().late_screen {
+        for guide in [true, false] {
+            send(s, conn, FrameType::E_OPACK, &screen_event(guide)).await;
+        }
+    }
+    let late = {
+        let log = log.lock().unwrap();
+        log.late_now_playing.then_some(log.late_title)
+    };
+    if let Some(titled) = late {
+        let ev = if titled {
+            now_playing_event("Nocturne", 1)
+        } else {
+            empty_now_playing_event()
+        };
+        send(s, conn, FrameType::E_OPACK, &ev).await;
+    }
+    response(xid, id, |e| {
+        e.dict(2, |e| {
+            e.str("acc-1").str("Anna");
+            e.str("acc-2").str("Ben");
+        });
+    })
 }
 
 async fn pair() -> (Credentials, PairedController) {

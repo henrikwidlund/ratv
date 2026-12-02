@@ -247,28 +247,7 @@ impl Merger {
         }
         // Without MRP, `mrp` is the Companion data and must not count as an MRP change.
         if has_mrp {
-            let mrp_state = (mrp.state, mrp.rate);
-            if mrp_state != self.mrp_state {
-                self.mrp_state = mrp_state;
-                self.state_from = Source::Mrp;
-            }
-            // Another app is newer, also if its state is the same.
-            if mrp.app != self.mrp_app {
-                self.mrp_app.clone_from(&mrp.app);
-                self.state_from = Source::Mrp;
-                let old = self
-                    .first_mrp_app_old
-                    .take()
-                    .is_some_and(|until| Instant::now() < until);
-                if !old {
-                    self.app_from = Source::Mrp;
-                }
-            }
-            let mrp_position = (mrp.elapsed, mrp.elapsed_timestamp);
-            if mrp_position != self.mrp_position {
-                self.mrp_position = mrp_position;
-                self.position_from = Source::Mrp;
-            }
+            self.note_mrp(mrp);
         }
 
         let mut f = Fields {
@@ -311,6 +290,33 @@ impl Merger {
             };
         }
         f
+    }
+
+    /// Records which MRP values changed and makes MRP their source. A first
+    /// app inside `first_mrp_app_old` does not change `app_from`.
+    fn note_mrp(&mut self, mrp: &NowPlaying) {
+        let mrp_state = (mrp.state, mrp.rate);
+        if mrp_state != self.mrp_state {
+            self.mrp_state = mrp_state;
+            self.state_from = Source::Mrp;
+        }
+        // Another app is newer, also if its state is the same.
+        if mrp.app != self.mrp_app {
+            self.mrp_app.clone_from(&mrp.app);
+            self.state_from = Source::Mrp;
+            let old = self
+                .first_mrp_app_old
+                .take()
+                .is_some_and(|until| Instant::now() < until);
+            if !old {
+                self.app_from = Source::Mrp;
+            }
+        }
+        let mrp_position = (mrp.elapsed, mrp.elapsed_timestamp);
+        if mrp_position != self.mrp_position {
+            self.mrp_position = mrp_position;
+            self.position_from = Source::Mrp;
+        }
     }
 }
 

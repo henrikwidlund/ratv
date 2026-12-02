@@ -257,7 +257,17 @@ async fn run_value(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std::error
         set_outputs(tv, v).await?;
     } else if let Some(v) = value("swipe=") {
         swipe(tv, v).await?;
-    } else if let Some(v) = value("hold=") {
+    } else {
+        return run_input_value(tv, command).await;
+    }
+    Ok(())
+}
+
+/// Runs the other `name=value` commands: keys, scrubs over one protocol,
+/// touch, text, apps, artwork and Siri.
+async fn run_input_value(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let value = |prefix: &str| command.strip_prefix(prefix);
+    if let Some(v) = value("hold=") {
         let (k, s) = v.split_once(',').ok_or("expected hold=<key>,<s>")?;
         let k = key(k).ok_or("unknown key")?;
         tv.hold(k, Duration::from_secs_f64(s.parse()?)).await?;
