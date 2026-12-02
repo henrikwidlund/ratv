@@ -51,4 +51,6 @@ jobs:
           fi;
 
       - run: cargo audit
+      # The fuzz crate is not in the main workspace and has its own Cargo.lock.
+      - run: cargo audit --file fuzz/Cargo.lock
       - run: cargo deny check

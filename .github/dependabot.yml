@@ -7,6 +7,14 @@ updates:
     cooldown:
       default-days: 14
 
+  # The fuzz crate is not in the main workspace and has its own Cargo.lock.
+  - package-ecosystem: "cargo"
+    directory: "/fuzz"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 14
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

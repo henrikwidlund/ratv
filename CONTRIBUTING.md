@@ -107,3 +107,48 @@ If CI fails, fix your changes or ask for help.
 Maintainers and community members review PRs. Community feedback is valued. At least one maintainer reviews every PR before merge.
 
 Be clear and explicit in your feedback. Be patient with people who do not understand your approach at first.
+
+## Release
+
+The workflow `.github/workflows/release.yml` runs when a tag like `v1.2.3`
+is pushed. It checks that the tag commit is on `main`, checks the crate
+versions and `CHANGELOG.md`, publishes the crates to crates.io, and creates a
+GitHub release with the text of the `CHANGELOG.md` section. It skips crates
+that are already on crates.io.
+
+Steps for each release:
+
+1. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`,
+   add a new empty `## [Unreleased]` heading above it, and update the link
+   references at the end of the file.
+2. In the root `Cargo.toml`, set `version` in `[workspace.package]` and the
+   `version` of each path dependency in `[workspace.dependencies]` to `X.Y.Z`.
+   Run `cargo check` and `cargo check --manifest-path fuzz/Cargo.toml`, and
+   commit the changed `Cargo.lock` and `fuzz/Cargo.lock` too. CI uses
+   `--locked`.
+3. Merge these changes to `main` and wait until CI passes.
+4. Tag the merged commit on `main` and push the tag:
+   `git tag vX.Y.Z <commit>` and `git push origin vX.Y.Z`.
+   Push one tag at a time. GitHub cancels a waiting release run when a newer
+   one starts to wait. If a tag run shows as canceled, run it again.
+
+A pre-release uses a tag like `vX.Y.Z-beta.N`. The crate version must be
+`X.Y.Z-beta.N` and `CHANGELOG.md` needs a `## [X.Y.Z-beta.N]` heading. The
+GitHub release is then marked as a pre-release.
+
+Setup for the first release:
+
+1. On GitHub, create the environment `release` with a deployment tag rule
+   `v*`.
+2. Do release steps 1 to 3. In the same change, replace the git dependency
+   in the "Install" section of `README.md` with the crates.io version, for
+   example `ratv = "0.1"`. The README is part of the published crate.
+3. From that commit on `main`, publish the first version of each crate by
+   hand with a crates.io API token: `cargo publish --workspace --locked`.
+   Trusted publishing works only for crates that are already on crates.io.
+4. On crates.io, add a trusted publisher to each of the 7 crates (`ratv`,
+   `ratv-airplay`, `ratv-codec`, `ratv-companion`, `ratv-discovery`,
+   `ratv-hap`, `ratv-mrp`): owner `henrikwidlund`, repository `ratv`,
+   workflow `release.yml`, environment `release`.
+5. Do release step 4. All crates are already on crates.io, so the workflow
+   only creates the GitHub release.
