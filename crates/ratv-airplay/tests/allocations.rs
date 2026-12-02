@@ -5,8 +5,8 @@ use std::hint::black_box;
 
 use allocation_counter::measure;
 use bytes::BytesMut;
-use ratv_airplay::FrameCipher;
 use ratv_airplay::datastream::DataStream;
+use ratv_airplay::{Channel, FrameCipher};
 
 /// One MRP message with a varint length prefix.
 const MESSAGES: [u8; 5] = [4, 1, 2, 3, 4];
@@ -106,4 +106,37 @@ fn data_stream_split_read() {
     round();
     let info = measure(|| (0..ROUNDS).for_each(|_| round()));
     assert_eq!(info.count_total, 0, "split read allocated {info:?}");
+}
+
+#[test]
+fn channel_body_in_parts() {
+    const BODY: [u8; 100] = [9; 100];
+    let mut sender = Channel::new();
+    sender.send_request("POST", "/feedback", "HTTP/1.1", &[], &BODY);
+    let wire = sender.take_transmit();
+    let body_start = wire.len() - BODY.len();
+    let mut receiver = Channel::new();
+    // The head and the first body byte: the head is parsed here.
+    receiver
+        .receive_buffer(0)
+        .extend_from_slice(&wire[..=body_start]);
+    assert!(receiver.poll_message().unwrap().is_none());
+    let info = measure(|| {
+        for &byte in &wire[body_start + 1..wire.len() - 1] {
+            let before = receiver.receive_buffer(0).len();
+            receiver.receive_buffer(1).extend_from_slice(&[byte]);
+            assert!(receiver.poll_message().unwrap().is_none());
+            assert_eq!(receiver.receive_buffer(0).len(), before + 1);
+        }
+    });
+    assert_eq!(
+        info.count_total, 0,
+        "polls with a missing body allocated {info:?}"
+    );
+    receiver
+        .receive_buffer(1)
+        .extend_from_slice(&wire[wire.len() - 1..]);
+    let message = receiver.poll_message().unwrap().unwrap();
+    assert_eq!(&message.body()[..], BODY);
+    assert_eq!(receiver.receive_buffer(0).len(), 0);
 }

@@ -1,6 +1,6 @@
 use bytes::BytesMut;
 
-use crate::http::{self, Message};
+use crate::http::{self, Message, ParseState};
 use crate::{Error, FrameCipher};
 
 /// HTTP/RTSP connection state with optional encryption.
@@ -14,6 +14,8 @@ pub struct Channel {
     plain: BytesMut,
     tx: BytesMut,
     scratch: BytesMut,
+    /// Parse state of the buffer that holds the plain text.
+    parse: ParseState,
 }
 
 impl Channel {
@@ -26,6 +28,7 @@ impl Channel {
     /// Encrypts everything sent and received from now on.
     pub fn enable_encryption(&mut self, cipher: FrameCipher) {
         self.cipher = Some(cipher);
+        self.parse = ParseState::default();
     }
 
     /// True after [`Channel::enable_encryption`].
@@ -35,6 +38,7 @@ impl Channel {
     }
 
     /// Buffer for received bytes, with room for at least `min` more bytes.
+    /// Only append to it.
     pub fn receive_buffer(&mut self, min: usize) -> &mut BytesMut {
         self.rx.reserve(min);
         &mut self.rx
@@ -45,9 +49,9 @@ impl Channel {
         match &mut self.cipher {
             Some(c) => {
                 c.open(&mut self.rx, &mut self.plain)?;
-                Message::parse(&mut self.plain)
+                Message::parse_from(&mut self.plain, &mut self.parse)
             }
-            None => Message::parse(&mut self.rx),
+            None => Message::parse_from(&mut self.rx, &mut self.parse),
         }
     }
 
