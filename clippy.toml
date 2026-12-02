@@ -1,1 +1,10 @@
 doc-valid-idents = ["HomeKit", "AirPlay", "OPACK", "TLV8", "tvOS", ".."]
+allow-unwrap-in-tests = true
+disallowed-methods = [
+    { path = "tokio::net::TcpStream::connect", reason = "use `tcp::connect`, it sets a time limit and keepalive" },
+    { path = "tokio::net::TcpSocket::connect", reason = "use `tcp::connect`, it sets a time limit and keepalive" },
+    { path = "tokio::io::AsyncWriteExt::write_all", reason = "use `tcp::write_all`, it has a time limit" },
+    { path = "tokio::io::AsyncWriteExt::write", reason = "use `tcp::write_all`, it has a time limit" },
+    { path = "tokio::io::AsyncWriteExt::write_buf", reason = "use `tcp::write_all`, it has a time limit" },
+    { path = "tokio::io::AsyncWriteExt::write_all_buf", reason = "use `tcp::write_all`, it has a time limit" },
+]

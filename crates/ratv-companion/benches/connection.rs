@@ -1,5 +1,7 @@
 //! Encrypted Companion frames: send, then receive on the device side.
 
+#![allow(clippy::unwrap_used)]
+
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};

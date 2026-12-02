@@ -23,6 +23,10 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// device does not read it in time.
 pub(crate) async fn write_all<W: AsyncWrite + Unpin>(w: &mut W, buf: &[u8]) -> Result<(), Error> {
     tokio::time::timeout(WRITE_TIMEOUT, async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "this is the wrapper with a time limit"
+        )]
         w.write_all(buf).await?;
         w.flush().await
     })
@@ -49,6 +53,10 @@ pub(crate) async fn close_gracefully<S: AsyncRead + AsyncWrite + Unpin>(stream: 
 /// a send time limit then finds the device in about 25 s. Options that the
 /// system refuses are skipped.
 pub(crate) async fn connect(addr: SocketAddr, timeout: Duration) -> Result<TcpStream, Error> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is the wrapper with a time limit"
+    )]
     let stream = tokio::time::timeout(timeout, TcpStream::connect(addr)).await??;
     let _ = stream.set_nodelay(true);
     let socket = SockRef::from(&stream);

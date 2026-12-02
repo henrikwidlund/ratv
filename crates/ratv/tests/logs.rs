@@ -4,6 +4,9 @@
 //! One test in its own binary: no other test thread can register a log
 //! callsite while the capture starts, which could turn it off.
 
+// Fake devices may panic and write without a time limit.
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
+
 // Each fake is in its own module, so equal names do not clash. The test is
 // in a child module, which can use the private items of both.
 #[allow(dead_code, unused_imports)]

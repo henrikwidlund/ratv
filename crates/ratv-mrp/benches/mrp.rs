@@ -1,5 +1,7 @@
 //! MRP `SET_STATE` encode, decode and now-playing update.
 
+#![allow(clippy::unwrap_used)]
+
 use std::hint::black_box;
 
 use bytes::BytesMut;

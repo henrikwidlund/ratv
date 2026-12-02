@@ -1,5 +1,8 @@
 //! End-to-end tests against a fake AirPlay device on localhost.
 
+// Fake devices may panic and write without a time limit.
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
+
 include!("support/mrp_device.rs");
 
 use ratv::Argument;

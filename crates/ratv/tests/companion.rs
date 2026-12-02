@@ -1,5 +1,8 @@
 //! End-to-end tests against a fake Apple TV over an in-memory stream.
 
+// Fake devices may panic and write without a time limit.
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
+
 include!("support/companion_device.rs");
 
 use ratv::Argument;
