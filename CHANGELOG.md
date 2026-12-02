@@ -75,7 +75,7 @@ First release, version 0.1.0.
   again later.
 - `Error::is_closed`, `is_refused`, `is_network_down`, `is_timeout`,
   `is_transient`, `is_auth` and `is_other_device` check the cause of a
-  failed pairing step.
+  failed pairing step. `Error::root_cause` gives that cause.
   `is_network_down` is also true when the system reports that the device is
   down (`EHOSTDOWN`), for example on macOS when it sleeps.
 - API docs on docs.rs show the features that each item needs.

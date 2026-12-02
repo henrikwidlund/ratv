@@ -162,7 +162,7 @@ pub enum Error {
         step: &'static str,
         /// Type and payload length of the first frames skipped while waiting.
         skipped: Vec<(u8, usize)>,
-        /// The cause.
+        /// The cause. [`Error::root_cause`] gives the cause of nested steps.
         source: Box<Self>,
     },
 }
@@ -265,9 +265,11 @@ impl From<tokio::time::error::Elapsed> for Error {
 impl Error {
     /// The cause of a failed pairing step, also of nested steps. Other
     /// errors give `self`. `is_closed`, `is_refused`, `is_network_down`,
-    /// `is_timeout`, `is_transient`, `is_auth`, `is_other_device` and
-    /// `is_stall` use it, so a pairing step gives the answer of its cause.
-    const fn root_cause(&self) -> &Self {
+    /// `is_timeout`, `is_transient`, `is_auth` and `is_other_device` use it,
+    /// so a pairing step gives the answer of its cause. It does not follow
+    /// `source()` of other errors.
+    #[must_use]
+    pub const fn root_cause(&self) -> &Self {
         match self {
             #[cfg(feature = "companion")]
             Self::PairingStep { source, .. } => source.root_cause(),
@@ -756,6 +758,27 @@ mod tests {
         assert!(!step(Error::Protocol("x")).is_transient());
         assert!(step(step(Error::Timeout)).is_stall());
         assert!(!step(step(Error::Disconnected)).is_stall());
+    }
+
+    /// An error that is not a pairing step gives itself.
+    #[test]
+    fn root_cause_of_other_error() {
+        let error = Error::Timeout;
+        assert!(core::ptr::eq(error.root_cause(), &raw const error));
+    }
+
+    /// A nested pairing step gives the innermost cause.
+    #[test]
+    #[cfg(feature = "companion")]
+    fn root_cause_of_pairing_step() {
+        let outer = step(step(Error::Timeout));
+        let Error::PairingStep { source: middle, .. } = &outer else {
+            panic!("not a pairing step");
+        };
+        let Error::PairingStep { source: inner, .. } = &**middle else {
+            panic!("not a pairing step");
+        };
+        assert!(core::ptr::eq(outer.root_cause(), &raw const **inner));
     }
 
     #[test]
