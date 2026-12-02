@@ -18,6 +18,21 @@ use crate::mrp::{
 };
 use crate::{Argument, ClientOptions, Credentials, Error, PairOptions, Siri, log, now_playing};
 
+/// Gives back a wake claim of [`AppleTv::play_pause`] when dropped while
+/// armed: when Menu fails or the call is dropped before Menu is answered.
+struct WakeClaim<'a> {
+    client: &'a companion::Client,
+    armed: bool,
+}
+
+impl Drop for WakeClaim<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.client.undo_wake();
+        }
+    }
+}
+
 /// Where the device's services listen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Endpoints {
@@ -755,20 +770,35 @@ impl AppleTv {
         Some(f(&m.now_playing().borrow()))
     }
 
+    /// Time left of [`ClientOptions::state_wait`] after the MRP connect.
+    /// `None` without open MRP or when the time is over.
+    fn state_wait_left(&self) -> Option<(&mrp::Client, Duration)> {
+        let m = self.open_mrp()?;
+        let left = self
+            .policy
+            .state_wait
+            .checked_sub(m.connected_at().elapsed())?;
+        Some((m, left))
+    }
+
     /// Right after the MRP connect, waits until the app's command list
     /// arrives, see [`ClientOptions::state_wait`].
     async fn wait_for_state(&self) {
-        let Some(m) = self.open_mrp() else {
-            return;
-        };
-        let Some(left) = self
-            .policy
-            .state_wait
-            .checked_sub(m.connected_at().elapsed())
-        else {
+        let Some((m, left)) = self.state_wait_left() else {
             return;
         };
         let mut np = m.now_playing();
+        let _ = tokio::time::timeout(left, np.wait_for(|n| !n.commands.is_empty())).await;
+    }
+
+    /// Like [`wait_for_state`](Self::wait_for_state), but on the merged now
+    /// playing, which [`state`](Self::state) reads. It gets MRP data a bit
+    /// after the MRP receiver.
+    async fn wait_for_merged_state(&self) {
+        let Some((_, left)) = self.state_wait_left() else {
+            return;
+        };
+        let mut np = self.now_playing.clone();
         let _ = tokio::time::timeout(left, np.wait_for(|n| !n.commands.is_empty())).await;
     }
 
@@ -777,15 +807,20 @@ impl AppleTv {
             .unwrap_or(Support::Unknown)
     }
 
-    /// True if playing, false if paused or stopped, `None` if not known.
-    /// Uses the merged state, which changes sooner than the MRP state.
-    fn playing(&self) -> Option<bool> {
-        let state = if self.merge.is_some() {
+    /// Playback state. Uses the merged state, which changes sooner than the
+    /// MRP state.
+    fn state(&self) -> Option<PlaybackState> {
+        if self.merge.is_some() {
             self.now_playing.borrow().state
         } else {
             self.with_now_playing(|np| np.state).flatten()
-        };
-        match state? {
+        }
+    }
+
+    /// True if playing, false if paused or stopped, `None` if not known.
+    /// Uses the merged state, see [`state`](Self::state).
+    fn playing(&self) -> Option<bool> {
+        match self.state()? {
             PlaybackState::Playing => Some(true),
             PlaybackState::Paused | PlaybackState::Stopped => Some(false),
             _ => None,
@@ -856,7 +891,29 @@ impl AppleTv {
     }
 
     /// Toggles play and pause.
+    ///
+    /// When Companion is open and [`last_power_state`](Self::last_power_state)
+    /// is [`AttentionState::Screensaver`], this wakes the device with
+    /// [`Key::Menu`] and does not toggle. Menu is sent at once. Then, right
+    /// after the MRP connect, it waits for the app's command list as other
+    /// playback calls do (see [`ClientOptions::state_wait`]), so that the
+    /// now playing state is current. If playback is paused, it then resumes
+    /// it as [`play`](Self::play) does. Otherwise only Menu is sent, also
+    /// when the device sends no now playing data.
+    ///
+    /// From the start of the wake, `last_power_state` is
+    /// [`AttentionState::Awake`] until the device sends a state, so only one
+    /// of several calls at the same time wakes the device; the others toggle.
+    /// If Menu fails, or the returned future is dropped before Menu is
+    /// answered, the state goes back to the screensaver, unless the device
+    /// sent a state since. If the device sent the screensaver state again
+    /// during a failed wake, a later call can press Menu again.
     pub async fn play_pause(&self) -> Result<(), Error> {
+        if let Some(c) = self.open_companion()
+            && c.claim_wake()
+        {
+            return self.leave_screensaver(c).await;
+        }
         self.wait_for_state().await;
         let support = self.support(Command::TogglePlayPause);
         if support == Support::No {
@@ -884,6 +941,25 @@ impl AppleTv {
                 result
             }
         }
+    }
+
+    /// Wakes the device from the screensaver with Menu, waits for the now
+    /// playing state, then calls [`play`](Self::play) if playback is paused.
+    /// Called after a `claim_wake` that worked.
+    async fn leave_screensaver(&self, c: &companion::Client) -> Result<(), Error> {
+        let mut claim = WakeClaim {
+            client: c,
+            armed: true,
+        };
+        c.press(HidCommand::Menu).await?;
+        claim.armed = false;
+        self.wait_for_merged_state().await;
+        let paused = self.state() == Some(PlaybackState::Paused);
+        tracing::debug!(paused, "play/pause in the screensaver");
+        // Select only shows the progress bar after the wake; `play`
+        // resumes. `play` waits for the command list only until the
+        // same end of `state_wait`, so the waits do not add up.
+        if paused { self.play().await } else { Ok(()) }
     }
 
     /// Next track.
@@ -1345,6 +1421,15 @@ impl AppleTv {
     /// Power state, see [`AttentionState`]. Needs Companion.
     pub async fn power_state(&self) -> Result<AttentionState, Error> {
         self.need_companion()?.power_state().await
+    }
+
+    /// Last known power state, without a request. See
+    /// [`companion::Client::last_power_state`].
+    /// [`AttentionState::Unknown`] without an open Companion connection.
+    #[must_use]
+    pub fn last_power_state(&self) -> AttentionState {
+        self.open_companion()
+            .map_or(AttentionState::Unknown, companion::Client::last_power_state)
     }
 
     /// Wakes the device. Needs Companion. See [`companion::Client::turn_on`](crate::companion::Client::turn_on).

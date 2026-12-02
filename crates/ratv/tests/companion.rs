@@ -1101,7 +1101,7 @@ async fn turn_on_waits_after_turn_off() {
 #[tokio::test(start_paused = true)]
 async fn turn_on_waits_after_asleep_event() {
     let (client, log) = connect_with(Log::default()).await;
-    log.lock().unwrap().asleep_event = true;
+    log.lock().unwrap().status_event = Some(1);
     let mut events = client.events();
     // Before the event, so the wait is at least 6 s from here.
     let start = tokio::time::Instant::now();
@@ -1171,6 +1171,59 @@ async fn now_playing_read_when_connecting() {
     assert_eq!(np.title.as_deref(), Some("Nocturne"));
     assert_eq!(np.state, Some(companion::PlaybackState::Playing));
     assert_eq!(np.artwork.as_deref(), Some(&b"jpeg"[..]));
+}
+
+/// The power state is read when connecting, and each power state event
+/// updates it. The last value stays after the close.
+#[tokio::test]
+async fn power_state_read_when_connecting() {
+    let (client, _) = connect().await;
+    assert_eq!(client.last_power_state(), AttentionState::Awake);
+    let (client, _) = connect_with(Log {
+        attention: Some(2),
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(client.last_power_state(), AttentionState::Screensaver);
+    client.request(&SendSystemStatus(1)).await.unwrap();
+    assert_eq!(client.last_power_state(), AttentionState::Asleep);
+    client.request(&SendSystemStatus(3)).await.unwrap();
+    assert_eq!(client.last_power_state(), AttentionState::Awake);
+    client.close().await.unwrap();
+    assert_eq!(client.last_power_state(), AttentionState::Awake);
+}
+
+/// A power state event that comes before the answer to the connect fetch
+/// is kept.
+#[tokio::test]
+async fn power_state_event_before_fetch_answer_is_kept() {
+    let (client, _) = connect_with(Log {
+        status_event: Some(1),
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(client.last_power_state(), AttentionState::Asleep);
+}
+
+/// An unknown power state from an event that comes before the answer to the
+/// connect fetch is kept too.
+#[tokio::test]
+async fn unknown_power_state_event_before_fetch_answer_is_kept() {
+    let (client, _) = connect_with(Log {
+        status_event: Some(0),
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(client.last_power_state(), AttentionState::Unknown);
+}
+
+/// An answer to `power_state` does not replace a state from an event.
+#[tokio::test]
+async fn power_state_answer_does_not_replace_event() {
+    let (client, _) = connect().await;
+    client.request(&SendSystemStatus(2)).await.unwrap();
+    assert_eq!(client.power_state().await.unwrap(), AttentionState::Awake);
+    assert_eq!(client.last_power_state(), AttentionState::Screensaver);
 }
 
 /// An optional request that gets no answer does not start the connect again.
@@ -1715,6 +1768,218 @@ async fn apple_tv_from_companion_client() {
     let np = tv.now_playing();
     assert_eq!(np.borrow().title.as_deref(), Some("Nocturne"));
     tv.close().await.unwrap();
+}
+
+/// Companion-only handle on a fake device with these settings. Waits until
+/// the merged now playing holds the device data.
+#[cfg(feature = "mrp")]
+async fn apple_tv_with(log: Log) -> (ratv::AppleTv, Arc<Watched<Log>>) {
+    let (client, log) = connect_with(log).await;
+    let tv = ratv::AppleTv::from_clients(Some(client), None, &options()).unwrap();
+    assert!(tv.wait_now_playing_known(WAIT_LIMIT).await);
+    (tv, log)
+}
+
+/// In the screensaver, `play_pause` wakes the device with Menu and resumes
+/// paused playback as `play` does. The next call toggles, also before the
+/// device sends the awake event.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn play_pause_in_screensaver_resumes_paused() {
+    let (tv, log) = apple_tv_with(Log {
+        attention: Some(2),
+        paused: true,
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(
+        tv.now_playing().borrow().state,
+        Some(ratv::mrp::PlaybackState::Paused)
+    );
+    assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
+    tv.play_pause().await.unwrap();
+    // Play, sent as `play` does without MRP.
+    assert_sent(&log, &[(5, 1), (5, 2)], &[1]);
+    assert_eq!(tv.last_power_state(), AttentionState::Awake);
+    tv.play_pause().await.unwrap();
+    tv.close().await.unwrap();
+    assert_sent(&log, &[(5, 1), (5, 2), (14, 1), (14, 2)], &[1]);
+}
+
+/// A `play_pause` that is dropped before Menu is answered gives back the
+/// wake, so the next call wakes the device again.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn play_pause_dropped_before_menu_answer_keeps_screensaver() {
+    let (tv, log) = apple_tv_with(Log {
+        attention: Some(2),
+        hold_menu: true,
+        ..Log::default()
+    })
+    .await;
+    tokio::select! {
+        biased;
+        () = log.wait(|l| l.hid.contains(&(5, 1))) => {}
+        result = tv.play_pause() => panic!("{result:?}"),
+    }
+    assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
+    tv.close().await.unwrap();
+    // The release comes from the drop guard of the key press.
+    assert_sent(&log, &[(5, 1), (5, 2)], &[]);
+}
+
+/// In the screensaver while playing, `play_pause` only wakes the device.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn play_pause_in_screensaver_while_playing_only_wakes() {
+    let (tv, log) = apple_tv_with(Log {
+        attention: Some(2),
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(
+        tv.now_playing().borrow().state,
+        Some(ratv::mrp::PlaybackState::Playing)
+    );
+    tv.play_pause().await.unwrap();
+    tv.close().await.unwrap();
+    assert_sent(&log, &[(5, 1), (5, 2)], &[]);
+}
+
+/// A power state that the device sends during the wake is kept.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn play_pause_in_screensaver_keeps_newer_state() {
+    let (tv, log) = apple_tv_with(Log {
+        attention: Some(2),
+        menu_event: Some(1),
+        ..Log::default()
+    })
+    .await;
+    tv.play_pause().await.unwrap();
+    assert_eq!(tv.last_power_state(), AttentionState::Asleep);
+    tv.close().await.unwrap();
+    assert_sent(&log, &[(5, 1), (5, 2)], &[]);
+}
+
+/// When the connect fetch fails, a later `power_state` answer sets the last
+/// power state, so `play_pause` wakes the device.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn power_state_answer_stored_when_connect_fetch_failed() {
+    let (tv, log) = apple_tv_with(Log {
+        attention: Some(2),
+        fail_attention: true,
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(tv.last_power_state(), AttentionState::Unknown);
+    assert_eq!(tv.power_state().await.unwrap(), AttentionState::Screensaver);
+    assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
+    tv.play_pause().await.unwrap();
+    tv.close().await.unwrap();
+    assert_sent(&log, &[(5, 1), (5, 2)], &[]);
+}
+
+/// A connect fetch answer that is unknown is not stored, so a later
+/// `power_state` answer sets the last power state and `play_pause` wakes
+/// the device.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn unknown_fetch_answer_is_not_stored() {
+    let (tv, log) = apple_tv_with(Log {
+        attention_once: Some(0),
+        attention: Some(2),
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(tv.last_power_state(), AttentionState::Unknown);
+    assert_eq!(tv.power_state().await.unwrap(), AttentionState::Screensaver);
+    assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
+    tv.play_pause().await.unwrap();
+    tv.close().await.unwrap();
+    assert_sent(&log, &[(5, 1), (5, 2)], &[]);
+}
+
+/// When Menu fails while the device sends a state, that state is kept.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn play_pause_menu_error_keeps_newer_state() {
+    let (tv, log) = apple_tv_with(Log {
+        attention: Some(2),
+        menu_event: Some(4),
+        menu_error: true,
+        ..Log::default()
+    })
+    .await;
+    assert!(tv.play_pause().await.is_err());
+    assert_eq!(tv.last_power_state(), AttentionState::Idle);
+    tv.close().await.unwrap();
+    assert_sent(&log, &[(5, 1), (5, 2)], &[]);
+}
+
+/// When Menu fails, the screensaver state comes back, so the next call
+/// tries to wake again.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn play_pause_menu_error_keeps_screensaver() {
+    let (tv, log) = apple_tv_with(Log {
+        attention: Some(2),
+        menu_error: true,
+        ..Log::default()
+    })
+    .await;
+    let err = tv.play_pause().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Companion(ratv_companion::Error::Device { .. })),
+        "{err}"
+    );
+    assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
+    tv.close().await.unwrap();
+    assert_sent(&log, &[(5, 1), (5, 2)], &[]);
+}
+
+/// Two `play_pause` calls at the same time in the screensaver: only one
+/// presses Menu, the other toggles.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn play_pause_at_same_time_wakes_once() {
+    let (tv, log) = apple_tv_with(Log {
+        attention: Some(2),
+        ..Log::default()
+    })
+    .await;
+    let (a, b) = tokio::join!(biased; tv.play_pause(), tv.play_pause());
+    a.unwrap();
+    b.unwrap();
+    tv.close().await.unwrap();
+    let (mut hid, media) = {
+        let log = log.lock().unwrap();
+        (log.hid.clone(), log.media.clone())
+    };
+    hid.sort_unstable();
+    assert_eq!(
+        (hid.as_slice(), media.as_slice()),
+        (&[(5, 1), (5, 2), (14, 1), (14, 2)][..], &[][..])
+    );
+}
+
+/// `play_pause` toggles while the device is awake, and wakes it after a
+/// screensaver event.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn play_pause_after_screensaver_event() {
+    let (tv, log) = apple_tv_with(Log::default()).await;
+    assert_eq!(tv.last_power_state(), AttentionState::Awake);
+    tv.play_pause().await.unwrap();
+    assert_sent(&log, &[(14, 1), (14, 2)], &[]);
+    let client = tv.companion().unwrap();
+    client.request(&SendSystemStatus(2)).await.unwrap();
+    assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
+    tv.play_pause().await.unwrap();
+    tv.close().await.unwrap();
+    assert_sent(&log, &[(14, 1), (14, 2), (5, 1), (5, 2)], &[]);
+    assert_eq!(tv.last_power_state(), AttentionState::Unknown);
 }
 
 /// A closed Companion connects again, and the new handle has the merged

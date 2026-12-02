@@ -321,10 +321,12 @@ level `ERROR`. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#log-spans).
 ## Tested
 
 - Apple TV 4K (AppleTV6,2) with tvOS 26.6.1: all commands of the `remote`
-  example, except the ones in [Not tested](#not-tested).
+  example, except `power` and the ones in [Not tested](#not-tested).
 - Apple TV 4K (AppleTV18,1) with tvOS 27.2.1: now playing, playback
   speed, fast forward and rewind, power, Guide, Siri over Companion, the play
-  queue, separate key down and up, and IPv6 for both protocols.
+  queue, separate key down and up, IPv6 for both protocols, and
+  `AppleTv::play_pause` in the screensaver (TV app, Disney+, HBO Max and
+  Music).
 
 ## Not tested
 
@@ -343,6 +345,9 @@ level `ERROR`. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#log-spans).
   switching back to the first account failed.
 - `Key::TopMenu`: some apps go to the Home Screen, some do nothing.
   `Key::PageUp` did nothing on the test device.
+- `AppleTv::play_pause` in the screensaver: while the TV app plays an
+  advertisement before a show, the device sends no now playing data, so
+  the call only wakes the device and does not resume playback.
 
 ## Notes about apps
 

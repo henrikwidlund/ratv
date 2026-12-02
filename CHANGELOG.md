@@ -20,6 +20,18 @@ First release, version 0.1.0.
 - Remote control: buttons, playback, seek, skip, fast forward and rewind,
   playback speed, shuffle and repeat, chapters, rating, like and dislike,
   app switcher, control center, power, volume, text input, touch.
+- `AppleTv::play_pause` in the screensaver wakes the device with Menu at
+  once and does not toggle. Right after the MRP connect, it then waits for
+  the app's command list (`ClientOptions::state_wait`), so that the now
+  playing state is current. If playback is paused, it then resumes it as
+  `play` does. This needs an open Companion connection. Of several calls
+  at the same time, only one wakes the device; the others toggle.
+- `last_power_state` on `AppleTv` and `companion::Client`: the power state
+  read when connecting and updated with each power state event, also an
+  unknown one, without a request. A fetch answer (at connect or from
+  `power_state`) sets it only while there was no event and no known
+  answer; an unknown answer is not stored, so a later answer can still set
+  it. An unknown state from an event counts as set.
 - Audio and subtitle languages: turn on and off, turn off subtitles.
 - Play queue (`NowPlaying::up_next`): read the items after the current one
   and play one with `play_queue_item`.

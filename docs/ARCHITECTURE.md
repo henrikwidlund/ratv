@@ -87,8 +87,8 @@ stateDiagram-v2
 
 - Connect steps of Companion: TCP connect, HAP pair verify, start the task,
   then the start requests (system info, session, touch, TV remote, text
-  input, events, supported actions, now playing). Optional requests that
-  fail do not fail the connect.
+  input, events, power state, supported actions, now playing). Optional
+  requests that fail do not fail the connect.
 - Connect steps of MRP: AirPlay control connection, HAP pair verify, SETUP
   of the event and data connections, `DEVICE_INFO` and the start messages,
   then the task starts.

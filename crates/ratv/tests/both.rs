@@ -28,6 +28,28 @@ mod mrp_device {
             async fn connect(
                 configure: impl FnOnce(&mut mrp::Log),
             ) -> (Arc<MrpLog>, Arc<CompanionLog>, AppleTv) {
+                connect_with(configure, &mrp::options()).await
+            }
+
+            /// Fails unless the fakes recorded exactly these MRP commands,
+            /// Companion key events and Companion media commands.
+            fn assert_sent(
+                mrp_log: &MrpLog,
+                comp_log: &CompanionLog,
+                commands: &[Command],
+                hid: &[(i64, i64)],
+                media: &[i64],
+            ) {
+                let commands: Vec<i32> = commands.iter().map(|&c| c as i32).collect();
+                assert_eq!(mrp_log.lock().unwrap().commands, commands);
+                companion::assert_sent(comp_log, hid, media);
+            }
+
+            /// [`connect`] with these options.
+            async fn connect_with(
+                configure: impl FnOnce(&mut mrp::Log),
+                options: &ratv::ClientOptions,
+            ) -> (Arc<MrpLog>, Arc<CompanionLog>, AppleTv) {
                 let device = mrp::start_device().await;
                 configure(&mut device.log.lock().unwrap());
                 let controller = PairedController {
@@ -43,7 +65,7 @@ mod mrp_device {
                     companion: Some(comp_addr),
                     airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
                 };
-                let tv = AppleTv::connect(&endpoints, &mrp::credentials(), &mrp::options())
+                let tv = AppleTv::connect(&endpoints, &mrp::credentials(), options)
                     .await
                     .unwrap();
                 (device.log, comp_log, tv)
@@ -160,6 +182,92 @@ mod mrp_device {
                 let (protocol, reason) = closed.unwrap();
                 assert_eq!(protocol, Protocol::Companion);
                 assert!(reason.is_none(), "{reason:?}");
+            }
+
+            /// In the screensaver, `play_pause` presses Menu, then waits for
+            /// the command list on the merged now playing before it reads the
+            /// state. Here the paused state and then the command list come
+            /// only after the Menu answer, while the call runs, and the call
+            /// resumes as `play` does. A call that reads the state right after
+            /// Menu sees playing and sends only Menu.
+            #[tokio::test]
+            async fn play_pause_in_screensaver_waits_for_command_list() {
+                use ratv::companion::{AttentionState, Event};
+                use ratv::mrp::PlaybackState;
+
+                let mut options = mrp::options();
+                // Long, so that a slow machine is still in the wait. The wait
+                // ends when the command list comes.
+                options.state_wait = mrp::WAIT_LIMIT;
+                // No command list until the test pushes it.
+                let (mrp_log, comp_log, tv) =
+                    connect_with(|l| l.late_commands = true, &options).await;
+                let client = tv.companion().unwrap();
+                client
+                    .request(&companion::SendSystemStatus(2))
+                    .await
+                    .unwrap();
+                comp_log.lock().unwrap().menu_paused = true;
+                assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
+                assert_eq!(
+                    tv.now_playing().borrow().state,
+                    Some(PlaybackState::Playing)
+                );
+                // After the answer to the Menu release, the fake sends an idle
+                // event, then the paused state once `send_paused` is set. The
+                // answer comes before the event, and `biased` polls
+                // `play_pause` first, so a call that does not wait ends before
+                // `send_paused` is set. The command list comes after the
+                // merged state is paused.
+                let mut events = client.events();
+                let mut now_playing = tv.now_playing();
+                let release = async {
+                    loop {
+                        let event = events.recv().await.unwrap();
+                        if event == Event::SystemStatus(AttentionState::Idle) {
+                            break;
+                        }
+                    }
+                    comp_log.lock().unwrap().send_paused = true;
+                    now_playing
+                        .wait_for(|n| n.state == Some(PlaybackState::Paused))
+                        .await
+                        .unwrap();
+                    mrp_log.lock().unwrap().push_now = Some(mrp::commands_state());
+                };
+                let (result, ()) = tokio::join!(biased; tv.play_pause(), release);
+                result.unwrap();
+                tv.close().await.unwrap();
+                // The app lists neither Play nor TogglePlayPause, so `play`
+                // presses the play/pause key.
+                let hid = [(5, 1), (5, 2), (14, 1), (14, 2)];
+                assert_sent(&mrp_log, &comp_log, &[], &hid, &[]);
+            }
+
+            /// After Companion closes, `play_pause` does not use the last
+            /// Companion power state: it toggles over MRP. MRP alone has no
+            /// power state.
+            #[tokio::test]
+            async fn play_pause_without_companion_toggles() {
+                use ratv::Protocol;
+                use ratv::companion::AttentionState;
+
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                let client = tv.companion().unwrap();
+                client
+                    .request(&companion::SendSystemStatus(2))
+                    .await
+                    .unwrap();
+                assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
+                client.close().await.unwrap();
+                assert!(!tv.is_open(Protocol::Companion));
+                assert_eq!(tv.last_power_state(), AttentionState::Unknown);
+                assert_eq!(client.last_power_state(), AttentionState::Screensaver);
+                tv.play_pause().await.unwrap();
+                tv.close().await.unwrap();
+                // The app does not list `TogglePlayPause`, so the playing
+                // item gets `Pause`.
+                assert_sent(&mrp_log, &comp_log, &[Command::Pause], &[], &[]);
             }
 
             /// Without a command list, commands that MRP refuses with 404 go

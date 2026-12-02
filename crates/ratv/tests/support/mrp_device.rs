@@ -61,6 +61,8 @@ struct Log {
     item_requests: usize,
     /// Sent on the data stream after the next read.
     push: Option<Vec<u8>>,
+    /// Sent on the data stream as soon as it is set.
+    push_now: Option<Vec<u8>>,
     /// From the next command on, the data stream is not read while this is set.
     stop_reading: bool,
     /// Closes the connection with a reset while it does not read.
@@ -288,8 +290,21 @@ async fn data_stream(
     let (mut s, _) = listener.accept().await.unwrap();
     let mut ds = DataStream::new(keys::data_stream(&secret, seed, Side::Device), 500);
     loop {
+        let read = tokio::select! {
+            biased;
+            () = log.until(|l| l.push_now.is_some()) => None,
+            read = s.read_buf(ds.receive_buffer(4096)) => Some(read),
+        };
+        let Some(read) = read else {
+            let out = log.lock().unwrap().push_now.take();
+            if let Some(out) = out {
+                ds.send(&out);
+                s.write_all(&ds.take_transmit()).await.unwrap();
+            }
+            continue;
+        };
         // Windows reports a closed connection as a reset.
-        let Ok(n) = s.read_buf(ds.receive_buffer(4096)).await else {
+        let Ok(n) = read else {
             return;
         };
         if n == 0 {
@@ -438,19 +453,11 @@ fn command_reply(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> O
     }
     let late = [Command::SkipForward, Command::Stop, Command::BeginRewind];
     if late_commands && late.iter().any(|&c| c as i32 == cmd) {
-        let state = proto::SetStateMessage {
-            player_path: Some(proto::PlayerPath {
-                client: Some(music_client()),
-                ..Default::default()
-            }),
-            supported_commands: Some(supported_commands()),
-            ..Default::default()
-        };
         let result = proto::SendCommandResultMessage {
             handler_return_status: Some(404),
             ..Default::default()
         };
-        let mut out = mrp(&state, None, 0);
+        let mut out = commands_state();
         out.extend(mrp(&result, id, 0));
         return Some(out);
     }
@@ -465,6 +472,19 @@ fn command_reply(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> O
         ..Default::default()
     };
     Some(mrp(&result, id, 0))
+}
+
+/// State message with only the command list of the app.
+fn commands_state() -> Vec<u8> {
+    let state = proto::SetStateMessage {
+        player_path: Some(proto::PlayerPath {
+            client: Some(music_client()),
+            ..Default::default()
+        }),
+        supported_commands: Some(supported_commands()),
+        ..Default::default()
+    };
+    mrp(&state, None, 0)
 }
 
 /// Now playing client and state, sent after `CLIENT_UPDATES_CONFIG`.

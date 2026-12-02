@@ -7,7 +7,7 @@
 //! Without a name the first Apple TV found is used. A link-local IPv6 address
 //! needs the interface index, for example `fe80::1%4`. Commands: `up`, `down`,
 //! `left`, `right`, `select`, `menu`, `home`, `top_menu`, `guide`, `control_center`, `play`, `pause`, `toggle`,
-//! `next`, `previous`, `stop`, `on`, `off`, `seek=<s>`, `skip=<s>`,
+//! `next`, `previous`, `stop`, `on`, `off`, `power` (print the power state), `seek=<s>`, `skip=<s>`,
 //! `volume=<0..1>`, `launch=<bundle id>`, `artwork=<file>`, `watch`,
 //! `text` (print the focused text field), `text=<text>`, `append=<text>`, `clear_text`,
 //! `swipe_up`, `swipe_down`, `swipe_left`, `swipe_right`, `progress`,
@@ -93,7 +93,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Some(k), _) => tv.press(k).await?,
         (None, "play") => tv.play().await?,
         (None, "pause") => tv.pause().await?,
-        (None, "toggle") => tv.play_pause().await?,
+        (None, "toggle") => {
+            println!("power state before: {:?}", tv.last_power_state());
+            tv.play_pause().await?;
+        }
+        (None, "power") => println!(
+            "power state: last {:?}, fetched {:?}",
+            tv.last_power_state(),
+            tv.power_state().await?
+        ),
         (None, "next") => tv.next().await?,
         (None, "previous") => tv.previous().await?,
         (None, "stop") => tv.stop().await?,

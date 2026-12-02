@@ -64,11 +64,37 @@ struct Log {
     late_screen: bool,
     /// Does not answer `_sessionStop`.
     no_stop_reply: bool,
-    /// Sends an asleep power state event before it handles the next message,
-    /// as when another remote puts the device to sleep.
-    asleep_event: bool,
+    /// Sends a power state event with this state (1 is asleep) before it
+    /// handles the next message, as when another remote puts the device to
+    /// sleep.
+    status_event: Option<i64>,
+    /// On a Menu press, sends a power state event with this state before the
+    /// answer, as when the device changes state during the press.
+    menu_event: Option<i64>,
+    /// Answers a Menu press with an error.
+    menu_error: bool,
+    /// After the answer to the Menu release, sends an idle power state event
+    /// that a test can wait for, waits until `send_paused` is set, then sends
+    /// a now playing event that says paused, as when the paused item becomes
+    /// known after the wake. Its title is the one of the fake MRP item, so the
+    /// merge uses its state.
+    menu_paused: bool,
+    /// See `menu_paused`.
+    send_paused: bool,
+    /// Does not answer a Menu press.
+    hold_menu: bool,
+    /// Answers the next `FetchAttentionState` with an error.
+    fail_attention: bool,
+    /// `state` in the answer to the next `FetchAttentionState`, before
+    /// `attention` is used.
+    attention_once: Option<i64>,
     /// `_i` and `_pubID` of the last `_systemInfo` request.
     system_ids: Option<(String, String)>,
+    /// `state` in the answer to `FetchAttentionState`: 3 (awake) when `None`.
+    attention: Option<i64>,
+    /// The now playing event that answers `FetchCurrentNowPlayingInfoEvent`
+    /// says paused.
+    paused: bool,
 }
 
 /// Value of an integer key in an OPACK dictionary.
@@ -336,18 +362,39 @@ fn now_playing_event(title: &str, state: i64) -> Vec<u8> {
     ev
 }
 
-/// `SystemStatus` event: the device is asleep.
-fn asleep_event() -> Vec<u8> {
+/// `SystemStatus` event with a power state, for example 1 for asleep.
+fn system_status_event(state: i64) -> Vec<u8> {
     let mut ev = Vec::new();
     Encoder::new(&mut ev).dict(4, |e| {
         e.str("_i").str("SystemStatus");
         e.str("_x").int(6);
         e.str("_t").int(MessageType::Event as i64);
         e.str("_c").dict(1, |e| {
-            e.str("state").int(1);
+            e.str("state").int(state);
         });
     });
     ev
+}
+
+/// Test only request: the fake device sends a `SystemStatus` event with
+/// this power state, then answers.
+struct SendSystemStatus(i64);
+
+impl ratv_companion::message::Outgoing for SendSystemStatus {
+    const ID: &str = "sendSystemStatus";
+    fn content(&self, e: &mut Encoder<'_>) {
+        e.dict(1, |e| {
+            e.str("state").int(self.0);
+        });
+    }
+}
+
+/// Fails unless the fake recorded exactly these key events and media
+/// commands. Used by the `AppleTv` tests, which need MRP.
+#[cfg(feature = "mrp")]
+fn assert_sent(log: &Watched<Log>, hid: &[(i64, i64)], media: &[i64]) {
+    let log = log.lock().unwrap();
+    assert_eq!((log.hid.as_slice(), log.media.as_slice()), (hid, media));
 }
 
 fn empty(e: &mut Encoder<'_>) {
@@ -398,9 +445,13 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
         let xid = msg.xid().unwrap();
         let id = msg.id().unwrap().to_owned();
         let int = |k: &str| msg.field(k).and_then(Value::as_i64);
-        if std::mem::take(&mut log.lock().unwrap().asleep_event) {
-            send(&mut s, &mut conn, FrameType::E_OPACK, &asleep_event()).await;
+        let status = log.lock().unwrap().status_event.take();
+        if let Some(state) = status {
+            let ev = system_status_event(state);
+            send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
         }
+        // Sent after the reply.
+        let mut after_reply = None;
         let reply = match id.as_str() {
             "_interest" => {
                 let reg = msg.field("_regEvents").and_then(Value::as_array).unwrap();
@@ -467,8 +518,32 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                     .unwrap()
                     .hid
                     .push((command, int("_hBtS").unwrap()));
-                // Like a real device, no reply when the screensaver starts.
-                (command != 11).then(|| response(xid, &id, empty))
+                let (menu_event, menu_error, menu_paused, hold_menu) = {
+                    let log = log.lock().unwrap();
+                    (
+                        log.menu_event,
+                        log.menu_error,
+                        log.menu_paused,
+                        log.hold_menu,
+                    )
+                };
+                let menu_down = command == 5 && int("_hBtS") == Some(1);
+                let menu_up = command == 5 && int("_hBtS") == Some(2);
+                if menu_down && let Some(state) = menu_event {
+                    let ev = system_status_event(state);
+                    send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
+                }
+                if menu_up && menu_paused {
+                    after_reply = Some(now_playing_event("Song", 2));
+                }
+                if command == 5 && hold_menu {
+                    None
+                } else if command == 5 && menu_error {
+                    Some(error_response(xid, -6705, "Menu failed"))
+                } else {
+                    // Like a real device, no reply when the screensaver starts.
+                    (command != 11).then(|| response(xid, &id, empty))
+                }
             }
             "_mcc" => match int("_mcc").unwrap() {
                 5 => {
@@ -488,11 +563,20 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                     Some(response(xid, &id, empty))
                 }
             },
-            "FetchAttentionState" => Some(response(xid, &id, |e| {
-                e.dict(1, |e| {
-                    e.str("state").int(3);
-                });
-            })),
+            "FetchAttentionState" if std::mem::take(&mut log.lock().unwrap().fail_attention) => {
+                Some(error_response(xid, -6714, "Not ready"))
+            }
+            "FetchAttentionState" => {
+                let state = {
+                    let mut log = log.lock().unwrap();
+                    log.attention_once.take().or(log.attention).unwrap_or(3)
+                };
+                Some(response(xid, &id, |e| {
+                    e.dict(1, |e| {
+                        e.str("state").int(state);
+                    });
+                }))
+            }
             "FetchSupportedActionsEvent" => {
                 // The event comes before the response; `late_screen` tests the other order.
                 if !log.lock().unwrap().late_screen {
@@ -507,7 +591,8 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                 Some(response(xid, &id, empty))
             }
             "FetchCurrentNowPlayingInfoEvent" => {
-                let ev = now_playing_event("Nocturne", 1);
+                let state = if log.lock().unwrap().paused { 2 } else { 1 };
+                let ev = now_playing_event("Nocturne", state);
                 send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
                 Some(response(xid, &id, empty))
             }
@@ -618,6 +703,13 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                 send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
                 Some(response(xid, &id, empty))
             }
+            // Test only: the device sends `SystemStatus` with the power state
+            // in `state`.
+            "sendSystemStatus" => {
+                let ev = system_status_event(int("state").unwrap());
+                send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
+                Some(response(xid, &id, empty))
+            }
             // Test only: the device sends `SiriStatus` with Siri off.
             "turnSiriOff" => {
                 let capability = siri_capability(2);
@@ -660,6 +752,12 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
         };
         if let Some(reply) = reply {
             send(&mut s, &mut conn, FrameType::E_OPACK, &reply).await;
+        }
+        if let Some(ev) = after_reply {
+            let idle = system_status_event(4);
+            send(&mut s, &mut conn, FrameType::E_OPACK, &idle).await;
+            log.until(|l| l.send_paused).await;
+            send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
         }
     }
     log.lock().unwrap().client_closed = true;

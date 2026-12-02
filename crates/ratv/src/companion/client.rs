@@ -125,6 +125,9 @@ struct Shared {
     /// When the device started to sleep: the last `turn_off` that succeeded,
     /// or an asleep event when no sleep was known. `None` while it is awake.
     asleep_at: Mutex<Option<tokio::time::Instant>>,
+    /// Last power state, see [`attention_code`] and [`WOKE`].
+    /// [`NO_ATTENTION`] until the device says.
+    attention: AtomicU8,
 }
 
 /// Stores an `Option<bool>` in an atomic: 0 unknown, 1 false, 2 true.
@@ -141,6 +144,37 @@ const fn from_flag(v: u8) -> Option<bool> {
         1 => Some(false),
         2 => Some(true),
         _ => None,
+    }
+}
+
+/// Value of [`Shared::attention`] before a power state event or a known
+/// fetch answer.
+const NO_ATTENTION: u8 = 0;
+/// Value of [`Shared::attention`] from the start of a wake from the
+/// screensaver by a key press, until the device sends a state or the wake
+/// is given back. Reads as awake.
+const WOKE: u8 = 6;
+
+/// Stores an [`AttentionState`] from the device in an atomic. Never
+/// [`NO_ATTENTION`], so an unknown state from the device is not taken for
+/// "not set".
+const fn attention_code(state: AttentionState) -> u8 {
+    match state {
+        AttentionState::Asleep => 1,
+        AttentionState::Screensaver => 2,
+        AttentionState::Awake => 3,
+        AttentionState::Idle => 4,
+        _ => 5,
+    }
+}
+
+const fn attention_from(code: u8) -> AttentionState {
+    match code {
+        1 => AttentionState::Asleep,
+        2 => AttentionState::Screensaver,
+        3 | WOKE => AttentionState::Awake,
+        4 => AttentionState::Idle,
+        _ => AttentionState::Unknown,
     }
 }
 
@@ -197,6 +231,8 @@ impl Shared {
     /// Records the power state from an event. Keeps the first time of a
     /// sleep, so a repeated asleep event does not move it.
     fn power_event(&self, state: AttentionState) {
+        self.attention
+            .store(attention_code(state), Ordering::Relaxed);
         let mut at = self
             .asleep_at
             .lock()
@@ -235,6 +271,28 @@ impl Shared {
             self.set_now_playing(NP_UNKNOWN, NP_KNOWN);
         }
         self.screen_fetch_done.fetch_or(!screen, Ordering::Relaxed);
+    }
+
+    /// After the power state fetch of the connect.
+    fn power_answered(&self, reply: Result<Bytes, Error>) {
+        let state = reply.and_then(|r| Ok(message::attention_response(&Message::decode(&r)?)?));
+        match state {
+            Ok(state) => self.power_fetched(state),
+            Err(err) => tracing::debug!(%err, "FetchAttentionState failed"),
+        }
+    }
+
+    /// Records a power state fetch answer if no state is known yet. An
+    /// unknown answer is not stored, so a later answer can still set it.
+    fn power_fetched(&self, state: AttentionState) {
+        if state == AttentionState::Unknown {
+            return;
+        }
+        // Each change after the interest comes as an event, so an event
+        // that came first is as new as this answer or newer.
+        let code = attention_code(state);
+        let flag = &self.attention;
+        let _ = flag.compare_exchange(NO_ATTENTION, code, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     /// Locks the outbox. A panic while locked cannot leave it invalid.
@@ -355,7 +413,7 @@ impl Client {
         let touch_area = TouchStart::default();
         // Each request has its own limit, so an optional one that gets no
         // answer does not fail the connect.
-        let (info, touch_start, session, tv_remote, text_input, interest, actions, playing) = tokio::join!(
+        let (info, touch_start, session, tv_remote, text_input, interest, power, actions, playing) = tokio::join!(
             within(step, client.request_with(&info, None)),
             within(step, client.request_with(&touch_area, None)),
             within(step, client.request_with(&session, None)),
@@ -376,6 +434,8 @@ impl Client {
                     deregister: &[],
                 })
             ),
+            // After the interest, so each later change comes as an event.
+            within(step, client.request_with(&FetchAttentionState, None)),
             // The device then sends the current state as an event.
             within(step, client.request_with(&FetchSupportedActions, None)),
             // The device then sends what plays as an event.
@@ -396,6 +456,7 @@ impl Client {
         );
         // If the device sent the now playing event, it came before this reply.
         shared.fetches_answered(playing.is_ok(), actions.is_ok());
+        shared.power_answered(power);
         // Older tvOS versions may not support these.
         for (id, result) in [
             ("_touchStart", touch_start),
@@ -841,7 +902,51 @@ impl Client {
     /// Returns the power state.
     pub async fn power_state(&self) -> Result<AttentionState, Error> {
         let reply = self.request(&FetchAttentionState).await?;
-        Ok(message::attention_response(&Message::decode(&reply)?)?)
+        let state = message::attention_response(&Message::decode(&reply)?)?;
+        self.inner.shared.power_fetched(state);
+        Ok(state)
+    }
+
+    /// Last known power state, without a request. Read when connecting and
+    /// updated with each [`Event::SystemStatus`], also an unknown one. A
+    /// fetch answer, from the connect or from
+    /// [`power_state`](Self::power_state), sets it only while there was no
+    /// event and no known fetch answer, for example when the fetch during
+    /// connect failed. A fetch answer that is [`AttentionState::Unknown`] is
+    /// not stored, so a later answer can still set it. An unknown state from
+    /// an event counts as set.
+    /// `AppleTv::play_pause` sets it to [`AttentionState::Awake`] when it
+    /// wakes the device from the screensaver, until the device sends a state.
+    /// [`AttentionState::Unknown`] if the device did not say. Keeps the last
+    /// value after the connection closes.
+    #[must_use]
+    pub fn last_power_state(&self) -> AttentionState {
+        attention_from(self.inner.shared.attention.load(Ordering::Relaxed))
+    }
+
+    /// Claims the wake from the screensaver before the key press: if the
+    /// last state is the screensaver, it reads as awake from here on and this
+    /// returns true. Only one of several calls at the same time gets true. A
+    /// newer state from the device replaces the claim. If the device sends
+    /// the screensaver state again while a wake fails, a later claim works
+    /// again, so Menu can be pressed again.
+    #[cfg(feature = "mrp")]
+    pub(crate) fn claim_wake(&self) -> bool {
+        let screensaver = attention_code(AttentionState::Screensaver);
+        let flag = &self.inner.shared.attention;
+        flag.compare_exchange(screensaver, WOKE, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Gives back a claim from [`claim_wake`](Self::claim_wake) when the key
+    /// press failed or was dropped before its answer. Does nothing if the
+    /// device sent a state since, unless a later claim was made after that
+    /// state.
+    #[cfg(feature = "mrp")]
+    pub(crate) fn undo_wake(&self) {
+        let screensaver = attention_code(AttentionState::Screensaver);
+        let flag = &self.inner.shared.attention;
+        let _ = flag.compare_exchange(WOKE, screensaver, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     /// Text of the focused text field. `None` if no text field has focus.
@@ -1401,6 +1506,46 @@ mod tests {
         // Awake: no wait, and the next sleep starts new.
         shared.power_event(AttentionState::Awake);
         assert_eq!(*shared.asleep_at.lock().unwrap(), None);
+    }
+
+    /// `FetchAttentionState` response with `state`.
+    fn attention_reply(state: i64) -> Bytes {
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(3, |e| {
+            e.str("_i").str("FetchAttentionState");
+            e.str("_t").int(MessageType::Response as i64);
+            e.str("_c").dict(1, |e| {
+                e.str("state").int(state);
+            });
+        });
+        out.into()
+    }
+
+    #[test]
+    fn attention_codes_round_trip() {
+        for state in [
+            AttentionState::Unknown,
+            AttentionState::Asleep,
+            AttentionState::Screensaver,
+            AttentionState::Awake,
+            AttentionState::Idle,
+        ] {
+            assert_eq!(attention_from(attention_code(state)), state);
+        }
+        // A state from the device is never "not set", also when it is unknown.
+        assert_ne!(attention_code(AttentionState::Unknown), NO_ATTENTION);
+        assert_eq!(attention_from(NO_ATTENTION), AttentionState::Unknown);
+        assert_eq!(attention_from(WOKE), AttentionState::Awake);
+        let shared = Shared::default();
+        assert_eq!(shared.attention.load(Ordering::Relaxed), NO_ATTENTION);
+        shared.power_event(AttentionState::Screensaver);
+        let code = shared.attention.load(Ordering::Relaxed);
+        assert_eq!(attention_from(code), AttentionState::Screensaver);
+        // An unknown state from the device is kept over the connect fetch answer.
+        shared.power_event(AttentionState::Unknown);
+        shared.power_answered(Ok(attention_reply(3)));
+        let code = shared.attention.load(Ordering::Relaxed);
+        assert_eq!(attention_from(code), AttentionState::Unknown);
     }
 
     #[test]
