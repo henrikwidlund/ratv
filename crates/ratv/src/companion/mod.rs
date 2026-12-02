@@ -7,7 +7,7 @@ mod io;
 mod pairing;
 mod siri;
 
-pub use crate::{ClientOptions, PairOptions};
+pub use crate::{ClientOptions, MacAddress, PairOptions};
 pub use client::Client;
 pub use pairing::{PinPrompt, pair, pair_stream};
 pub use ratv_companion::message::{

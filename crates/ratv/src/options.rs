@@ -2,11 +2,13 @@
 
 use std::time::Duration;
 
-use crate::Error;
+use crate::{Argument, Credentials, Error, MacAddress, rng};
 
 /// Options for connecting to a device.
 ///
 /// Start from `ClientOptions::default()` and change the fields you need.
+/// Connect calls fail with [`Error::InvalidArgument`] if `timeout`,
+/// `connect_timeout` or `stall_timeout` is zero.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ClientOptions {
@@ -18,9 +20,9 @@ pub struct ClientOptions {
     pub os_version: String,
     /// iOS build we report. Used by MRP.
     pub os_build: String,
-    /// Device id, `AA:BB:CC:DD:EE:FF`. If `None`, it is made from the
+    /// Device id, a MAC address. If `None`, it is made from the
     /// credentials, so it is the same on each connect.
-    pub device_id: Option<String>,
+    pub device_id: Option<MacAddress>,
     /// Unique id for `DEVICE_INFO`, usually a UUID. If `None`, it is made
     /// from the credentials, so it is the same on each connect. Used by MRP.
     pub unique_identifier: Option<String>,
@@ -28,13 +30,13 @@ pub struct ClientOptions {
     /// in the outbox after this time fails with [`Error::SendTimeout`] and is
     /// not sent. A request that is still being written gives
     /// [`Error::NoAnswer`]. Also the
-    /// connect limit if `connect_timeout` is `None`.
+    /// connect limit if `connect_timeout` is `None`. Must not be zero.
     pub timeout: Duration,
     /// Time to wait for each connect step: the TCP connect, pair-verify and
     /// each setup step. A required step that does not finish in this time
     /// fails the connect; optional ones are skipped. If `stall_timeout` is
     /// set, a stalled connect first starts again once. `None` uses `timeout`.
-    /// Pairing uses [`PairOptions::timeout`].
+    /// Must not be zero. Pairing uses [`PairOptions::timeout`].
     pub connect_timeout: Option<Duration>,
     /// If set, a connect step that gets no answer within this time cancels
     /// the connect of that protocol and starts it once more, with
@@ -42,7 +44,8 @@ pub struct ClientOptions {
     /// lost, for example right after the network is ready. With `None`,
     /// connect never starts again by itself. Not used unless it is below
     /// `connect_timeout` (or `timeout`). Optional Companion steps that get no
-    /// answer within this time are skipped, not started again.
+    /// answer within this time are skipped, not started again. Must not be
+    /// zero.
     pub stall_timeout: Option<Duration>,
     /// Number of requests in sequence that get no answer while the device
     /// sends nothing. Companion then closes the connection. A request that was not sent
@@ -51,13 +54,27 @@ pub struct ClientOptions {
     /// started before another counted timeout does not count. `0` never closes it.
     /// After this close, `closed` returns [`Error::NoAnswer`].
     pub max_silent_timeouts: u32,
-    /// Used by [`AppleTv`](crate::AppleTv): right after connect, playback calls
+    #[cfg_attr(
+        all(feature = "companion", feature = "mrp"),
+        doc = "Used by [`AppleTv`](crate::AppleTv): right after connect, playback calls"
+    )]
+    #[cfg_attr(
+        not(all(feature = "companion", feature = "mrp")),
+        doc = "Used by `AppleTv`: right after connect, playback calls"
+    )]
     /// wait until the app's command list arrives, at most until this time
     /// after the MRP connection was set up. Apps may ignore commands sent
     /// before it. Volume calls wait for the volume state in the same way.
     /// `Duration::ZERO` never waits. The default is 1 s.
     pub state_wait: Duration,
-    /// Used by [`AppleTv`](crate::AppleTv): bundle ids of apps that list fast
+    #[cfg_attr(
+        all(feature = "companion", feature = "mrp"),
+        doc = "Used by [`AppleTv`](crate::AppleTv): bundle ids of apps that list fast"
+    )]
+    #[cfg_attr(
+        not(all(feature = "companion", feature = "mrp")),
+        doc = "Used by `AppleTv`: bundle ids of apps that list fast"
+    )]
     /// forward and rewind but do not handle them well. For these apps,
     /// `begin_fast_forward` and `begin_rewind` skip instead when the app
     /// lists skip. The default has Disney+, which goes back to the start
@@ -66,6 +83,27 @@ pub struct ClientOptions {
 }
 
 impl ClientOptions {
+    /// Fails with [`Error::InvalidArgument`] if a time limit is zero.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        let invalid = |argument| Err(Error::InvalidArgument(argument));
+        if self.timeout.is_zero() {
+            return invalid(Argument::Timeout);
+        }
+        if self.connect_timeout.is_some_and(|t| t.is_zero()) {
+            return invalid(Argument::ConnectTimeout);
+        }
+        if self.stall_timeout.is_some_and(|t| t.is_zero()) {
+            return invalid(Argument::StallTimeout);
+        }
+        Ok(())
+    }
+
+    /// `device_id`, or the id made from the credentials.
+    pub(crate) fn device_id_for(&self, credentials: &Credentials) -> MacAddress {
+        self.device_id
+            .unwrap_or_else(|| rng::stable_device_id(credentials.client_id()))
+    }
+
     /// Time to wait for each connect step.
     pub(crate) fn connect_step(&self) -> Duration {
         self.connect_timeout.unwrap_or(self.timeout)
@@ -113,6 +151,7 @@ impl Default for ClientOptions {
 /// Options for pairing.
 ///
 /// Start from `PairOptions::default()` and change the fields you need.
+/// Pairing fails with [`Error::InvalidArgument`] if `timeout` is zero.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PairOptions {
@@ -122,8 +161,19 @@ pub struct PairOptions {
     pub model: String,
     /// Pairing identifier. A random UUID is used when `None`.
     pub client_id: Option<String>,
-    /// Time to wait for the connection and each response.
+    /// Time to wait for the connection and each response. Pairing fails
+    /// with [`Error::InvalidArgument`] if it is zero.
     pub timeout: Duration,
+}
+
+impl PairOptions {
+    /// Fails with [`Error::InvalidArgument`] if `timeout` is zero.
+    pub(crate) const fn check(&self) -> Result<(), Error> {
+        if self.timeout.is_zero() {
+            return Err(Error::InvalidArgument(Argument::Timeout));
+        }
+        Ok(())
+    }
 }
 
 impl Default for PairOptions {
@@ -156,6 +206,71 @@ mod tests {
         assert_eq!(c.max_silent_timeouts, 2);
         assert_eq!(c.state_wait, Duration::from_secs(1));
         assert_eq!(c.skip_only_apps, ["com.disney.disneyplus"]);
+    }
+
+    #[test]
+    fn check_refuses_zero_times() {
+        let zero = Duration::ZERO;
+        let invalid = |options: ClientOptions| match options.check() {
+            Err(Error::InvalidArgument(argument)) => argument,
+            other => panic!("{other:?}"),
+        };
+        let base = ClientOptions::default;
+        assert!(base().check().is_ok());
+        let c = ClientOptions {
+            timeout: zero,
+            ..base()
+        };
+        assert_eq!(invalid(c), Argument::Timeout);
+        // `timeout` is still checked when `connect_timeout` is set.
+        let c = ClientOptions {
+            timeout: zero,
+            connect_timeout: Some(Duration::from_secs(1)),
+            ..base()
+        };
+        assert_eq!(invalid(c), Argument::Timeout);
+        let c = ClientOptions {
+            connect_timeout: Some(zero),
+            ..base()
+        };
+        assert_eq!(invalid(c), Argument::ConnectTimeout);
+        let c = ClientOptions {
+            stall_timeout: Some(zero),
+            ..base()
+        };
+        assert_eq!(invalid(c), Argument::StallTimeout);
+
+        // Values that have a meaning are accepted.
+        let c = ClientOptions {
+            timeout: Duration::from_nanos(1),
+            connect_timeout: Some(Duration::MAX),
+            stall_timeout: Some(Duration::MAX),
+            max_silent_timeouts: 0,
+            state_wait: zero,
+            skip_only_apps: Vec::new(),
+            ..base()
+        };
+        assert!(c.check().is_ok());
+        let c = ClientOptions {
+            timeout: Duration::MAX,
+            ..base()
+        };
+        assert!(c.check().is_ok());
+
+        assert!(PairOptions::default().check().is_ok());
+        let p = PairOptions {
+            timeout: zero,
+            ..PairOptions::default()
+        };
+        assert!(matches!(
+            p.check(),
+            Err(Error::InvalidArgument(Argument::Timeout))
+        ));
+        let p = PairOptions {
+            timeout: Duration::from_nanos(1),
+            ..PairOptions::default()
+        };
+        assert!(p.check().is_ok());
     }
 
     #[tokio::test]

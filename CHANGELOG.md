@@ -35,8 +35,23 @@ First release, version 0.1.0.
 - Features `companion`, `mrp` and `discovery` (on by default), `opus` and
   `sensitive-logs`.
 - Logs with `tracing` when feature `companion`, `mrp` or `discovery` is on,
-  with a `session` span for each connection and pairing, and for
-  `AppleTv::connect` and `connect_missing`.
+  with a `session` span (level `error`) for each connection and pairing, and
+  for `AppleTv::connect` and `connect_missing`. Lines at `warn` and `info`
+  keep the span fields.
+- `ClientOptions::device_id` is a `MacAddress`. `MacAddress` parses
+  `AA:BB:CC:DD:EE:FF` and `aa-bb-cc-dd-ee-ff` and shows upper case with `:`.
+  Other text gives `Error::InvalidArgument(Argument::MacAddress)`.
+- Connect fails with `Error::InvalidArgument` if a time limit in
+  `ClientOptions` is zero (`Argument::Timeout`, `ConnectTimeout`,
+  `StallTimeout`), and pairing if `PairOptions::timeout` is zero.
+- `Error::is_transient`: true if the same call can work when it is tried
+  again later.
+- `Error::is_closed`, `is_refused`, `is_network_down`, `is_timeout`,
+  `is_transient`, `is_auth` and `is_other_device` check the cause of a
+  failed pairing step.
+  `is_network_down` is also true when the system reports that the device is
+  down (`EHOSTDOWN`), for example on macOS when it sleeps.
+- API docs on docs.rs show the features that each item needs.
 - Sans-IO protocol crates: `ratv-codec`, `ratv-hap`, `ratv-companion`,
   `ratv-airplay`, `ratv-mrp`, `ratv-discovery`.
 - Platforms: Linux, macOS and Windows on x64 and arm64, including

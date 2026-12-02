@@ -195,6 +195,8 @@ async fn control() -> Result<(), Box<dyn std::error::Error>> {
   connecting again. `AppleTv` and the clients are fast to clone.
 - When a call fails with an error where `Error::is_closed` is true, the
   connection is closed; connect again.
+- `Error::is_transient` is true when the same call can work later, for
+  example after a timeout, a closed connection or while the network is down.
 - `AppleTv::closed` returns when one of its connections closes.
   `AppleTv::closed_protocol` waits only on open connections and says which
   one closed. After either returns, close all and connect again, or call
@@ -391,6 +393,12 @@ The iPhone remote can also do these over Companion. ratv does not do them:
 - `ClientOptions::stall_timeout` starts a connect again, one time, when a
   step gets no answer in that time. This helps when packets are lost, for
   example right after the network is ready.
+- A time limit of zero in `ClientOptions::timeout`, `connect_timeout` or
+  `stall_timeout` makes connect fail with `Error::InvalidArgument`. A zero
+  `PairOptions::timeout` makes pairing fail in the same way.
+- `ClientOptions::device_id` sets the device id that the TV sees, as a
+  `MacAddress`, for example `"AA:BB:CC:DD:EE:FF".parse()?`. By default it is
+  made from the credentials.
 
 ### Log spans
 
@@ -400,6 +408,15 @@ Each connection and pairing has a `session` span with `protocol`, `id` and
 `protocol="apple tv"` and `id`. The spans of their connections are inside it.
 After `connect_missing`, protocols that stayed open keep the span of the
 earlier connect.
+
+The `session` spans have level `error`, so they are on at every log level
+except `off`. A `warn` line still shows the fields of its `session` span
+when the filter is `info` or `warn`. The span target is `ratv::log`: a filter
+for only one module, for example `ratv::mrp=debug`, turns the spans off, so
+use a filter for `ratv`. With span events on, for example `FmtSpan::NEW`, these events
+have level `ERROR`. If the `log` feature of `tracing` is on and no `tracing`
+subscriber is set, each new `session` span is a `log` record at level
+`error`.
 
 ## Development
 

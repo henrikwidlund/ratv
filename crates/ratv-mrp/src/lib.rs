@@ -12,6 +12,8 @@
 //! - `VoiceEncoder` (feature `opus`) encodes PCM for voice input.
 //! - [`Fields`] shows encoded fields as text, for logs.
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 mod artwork;
 mod dump;
 mod envelope;

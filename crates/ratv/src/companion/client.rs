@@ -23,7 +23,7 @@ use tracing::{Instrument, Span};
 use super::io::{Step, flush, pairing_step};
 use crate::ClientOptions;
 use crate::link::{Batches, CloseGuard, Link, LinkTx, Queued};
-use crate::{Argument, Error, log, rng, tcp, touch};
+use crate::{Argument, Error, log, mac, rng, tcp, touch};
 
 const EVENT_CAPACITY: usize = 32;
 /// Value of `Shared::now_playing_known`: no now playing data from the device yet.
@@ -241,6 +241,7 @@ impl Shared {
 
 impl Client {
     /// Connects to `addr`, runs pair-verify and starts a session.
+    /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of zero.
     ///
     /// The TV closes an open connection that uses the same credentials.
     pub async fn connect(
@@ -248,6 +249,7 @@ impl Client {
         credentials: &Credentials,
         options: &ClientOptions,
     ) -> Result<Self, Error> {
+        options.check()?;
         let span = log::session("companion", Some(addr));
         async {
             options
@@ -263,7 +265,8 @@ impl Client {
     }
 
     /// Same as [`Client::connect`] on an existing stream. `stall_timeout` is
-    /// not used, because the stream cannot be opened again.
+    /// not used, because the stream cannot be opened again. A zero
+    /// `stall_timeout` still fails with [`Error::InvalidArgument`].
     pub async fn connect_stream<S>(
         stream: S,
         credentials: &Credentials,
@@ -272,6 +275,7 @@ impl Client {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        options.check()?;
         let span = log::session("companion", None);
         Self::start(
             stream,
@@ -332,17 +336,15 @@ impl Client {
             }),
         };
 
-        let rp_id = options
-            .device_id
-            .clone()
-            .unwrap_or_else(|| rng::stable_device_id(credentials.client_id()));
+        let mut rp_id = [0; mac::TEXT_LEN];
+        let rp_id = options.device_id_for(credentials).encode(&mut rp_id);
         let ours = rng::u32();
         let info = SystemInfo {
             name: &options.name,
             model: &options.model,
             client_id: credentials.client_id(),
-            rp_id: &rp_id,
-            pub_id: &rp_id,
+            rp_id,
+            pub_id: rp_id,
         };
         let session = SessionStart { session_id: ours };
         // Sent in this order without waiting for each reply. Replies are matched by xid.

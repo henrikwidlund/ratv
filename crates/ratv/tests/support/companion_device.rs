@@ -62,6 +62,8 @@ struct Log {
     /// Sends an asleep power state event before it handles the next message,
     /// as when another remote puts the device to sleep.
     asleep_event: bool,
+    /// `_i` and `_pubID` of the last `_systemInfo` request.
+    system_ids: Option<(String, String)>,
 }
 
 /// Value of an integer key in an OPACK dictionary.
@@ -410,6 +412,8 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                 Some(ev)
             }
             "_systemInfo" => {
+                let text = |k: &str| msg.field(k).and_then(Value::as_str).unwrap().to_owned();
+                log.lock().unwrap().system_ids = Some((text("_i"), text("_pubID")));
                 let status = if log.lock().unwrap().siri_off { 2 } else { 1 };
                 let capability = siri_capability(status);
                 Some(response(xid, &id, |e| {

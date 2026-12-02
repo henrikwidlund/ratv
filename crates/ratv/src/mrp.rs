@@ -53,8 +53,8 @@ use tokio::net::TcpStream;
 
 use crate::airplay::{self, Connections, Identity, READ_CHUNK};
 use crate::link::{Batches, CloseGuard, Link, LinkTx, Queued};
-use crate::{Argument, Credentials, Error, log, rng, tcp};
-pub use crate::{ClientOptions, PairOptions};
+use crate::{Argument, Credentials, Error, log, mac, rng, tcp};
+pub use crate::{ClientOptions, MacAddress, PairOptions};
 
 /// Encoded messages that are not sent yet. Checked before each push, so the
 /// outbox can be larger than this by one message. Button and Siri releases skip it.
@@ -308,8 +308,9 @@ impl core::fmt::Debug for PinPrompt {
 }
 
 /// Asks the AirPlay service at `addr` to show a PIN and starts pair-setup.
-/// Complete it with [`PinPrompt::finish`].
+/// Complete it with [`PinPrompt::finish`]. Fails with [`Error::InvalidArgument`] if `options.timeout` is zero.
 pub async fn pair(addr: SocketAddr, options: &PairOptions) -> Result<PinPrompt, Error> {
+    options.check()?;
     let span = log::session("airplay pairing", Some(addr));
     pair_inner(addr, options, span.clone())
         .instrument(span)
@@ -518,11 +519,13 @@ fn id_str(mut n: u32, buf: &mut [u8; 10]) -> &str {
 
 impl Client {
     /// Connects to the AirPlay service at `addr` and starts an MRP session.
+    /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of zero.
     pub async fn connect(
         addr: SocketAddr,
         credentials: &Credentials,
         options: &ClientOptions,
     ) -> Result<Self, Error> {
+        options.check()?;
         let span = log::session("mrp", Some(addr));
         options
             .connect_with_retry(|step| Self::start(addr, credentials, options, step, span.clone()))
@@ -539,16 +542,13 @@ impl Client {
         span: Span,
     ) -> Result<Self, Error> {
         tracing::debug!("connecting");
-        let device_id = options
-            .device_id
-            .clone()
-            .unwrap_or_else(|| rng::stable_device_id(credentials.client_id()));
+        let mut device_id = [0; mac::TEXT_LEN];
         let identity = Identity {
             name: &options.name,
             model: &options.model,
             os_version: &options.os_version,
             os_build: &options.os_build,
-            device_id: &device_id,
+            device_id: options.device_id_for(credentials).encode(&mut device_id),
         };
         let mut conns = airplay::connect(addr, credentials, &identity, step).await?;
 

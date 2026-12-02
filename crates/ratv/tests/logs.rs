@@ -33,6 +33,32 @@ mod mrp_device {
                 companion_logs().await;
                 mrp_logs().await;
                 apple_tv_logs().await;
+                warn_keeps_span_at_info().await;
+            }
+
+            /// With the filter at `info`, a `warn` line is still in its
+            /// `session` span.
+            async fn warn_keeps_span_at_info() {
+                let (logs, _guard) = LogBuffer::capture_with("ratv=info");
+                let (client, device) = tokio::io::duplex(8192);
+                let device =
+                    tokio::spawn(companion_fake::device_pair_setup_with_noise(device, true));
+                companion::pair_stream(client, &companion::PairOptions::default())
+                    .await
+                    .unwrap()
+                    .finish(companion_fake::PIN)
+                    .await
+                    .unwrap();
+                device.await.unwrap();
+
+                let span = logs.span_of("skipped frame while waiting for pairing reply");
+                let id = session_id(&span);
+                assert_eq!(
+                    span,
+                    format!("session{{protocol=\"companion pairing\" id={id}}}")
+                );
+                logs.assert_all_in(&[&span]);
+                assert!(!logs.text().contains("DEBUG"), "{}", logs.text());
             }
 
             /// Pairing, connect, task, request and Siri logs are in a `session`

@@ -30,6 +30,8 @@ const CLIENT_ID: &[u8] = b"client-1";
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Default, Debug)]
 struct Log {
+    /// `deviceID` and `macAddress` of each event SETUP.
+    device_ids: Vec<(String, String)>,
     buttons: Vec<(u32, u32, bool)>,
     commands: Vec<i32>,
     /// Positions of seek commands.
@@ -189,6 +191,11 @@ async fn run_device(listener: TcpListener, log: Arc<Mutex<Log>>, fault: Fault) {
                 let listener = socket.listen(8).unwrap();
                 let port = i64::from(listener.local_addr().unwrap().port());
                 if body.get("isRemoteControlOnly").is_some() {
+                    let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap().to_owned();
+                    log.lock()
+                        .unwrap()
+                        .device_ids
+                        .push((text("deviceID"), text("macAddress")));
                     let resp = Value::Dict(vec![("eventPort".into(), Value::Int(port))]).encode();
                     tokio::spawn(event_channel(listener, sec, log.clone()));
                     reply(&mut s, &mut ch, &req, &resp).await;

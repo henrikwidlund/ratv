@@ -22,6 +22,11 @@ impl LogBuffer {
     /// subscriber is set for this thread, so tasks on other threads do not
     /// use it.
     fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        Self::capture_with("ratv=trace")
+    }
+
+    /// Like [`capture`](Self::capture), with an `EnvFilter` text such as `ratv=info`.
+    fn capture_with(filter: &str) -> (Self, tracing::subscriber::DefaultGuard) {
         use tracing_subscriber::util::SubscriberInitExt;
         // With only one dispatcher, `tracing` asks the dispatcher of the
         // thread that first logs at a place in the code (a callsite) if that
@@ -33,7 +38,7 @@ impl LogBuffer {
         let logs = Self::default();
         let writer = logs.clone();
         let guard = tracing_subscriber::fmt()
-            .with_env_filter("ratv=trace")
+            .with_env_filter(filter)
             .with_ansi(false)
             .without_time()
             .with_writer(move || writer.clone())

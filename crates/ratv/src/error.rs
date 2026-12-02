@@ -14,10 +14,19 @@ pub enum Argument {
     Rating,
     /// The size of a Siri audio packet.
     PacketSize,
+    /// `ClientOptions::timeout` or `PairOptions::timeout` is zero.
+    Timeout,
+    /// `ClientOptions::connect_timeout` is zero.
+    ConnectTimeout,
+    /// `ClientOptions::stall_timeout` is zero.
+    StallTimeout,
+    /// Text that is not a MAC address, see `MacAddress`.
+    MacAddress,
 }
 
 impl Argument {
-    /// The name in lowercase words, for example `packet size`.
+    /// The name in words, for example `packet size`. Lowercase, except for
+    /// `MAC`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -27,6 +36,10 @@ impl Argument {
             Self::Rate => "rate",
             Self::Rating => "rating",
             Self::PacketSize => "packet size",
+            Self::Timeout => "timeout",
+            Self::ConnectTimeout => "connect timeout",
+            Self::StallTimeout => "stall timeout",
+            Self::MacAddress => "MAC address",
         }
     }
 }
@@ -75,7 +88,8 @@ pub enum Error {
     /// No address to connect to was given.
     #[error("no endpoints")]
     NoEndpoints,
-    /// A value is outside its range, for example a volume of NaN.
+    /// A value is outside its range, for example a volume of NaN, an option
+    /// of a connect or pairing call is not valid, or text is not a MAC address.
     #[error("invalid {0}")]
     InvalidArgument(Argument),
     /// The app's command list does not have this command. For
@@ -172,6 +186,76 @@ impl core::fmt::Display for Skipped<'_> {
     }
 }
 
+// `EHOSTDOWN` of the target (`WSAEHOSTDOWN` on Windows): the host is down,
+// for example asleep. std has no `ErrorKind` for it.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6"
+    )
+))]
+const EHOSTDOWN: Option<i32> = Some(147);
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const EHOSTDOWN: Option<i32> = Some(64);
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ),
+    target_os = "fuchsia"
+))]
+const EHOSTDOWN: Option<i32> = Some(112);
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const EHOSTDOWN: Option<i32> = Some(64);
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+const EHOSTDOWN: Option<i32> = Some(147);
+#[cfg(windows)]
+const EHOSTDOWN: Option<i32> = Some(10064);
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "fuchsia",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "illumos",
+    target_os = "solaris",
+    windows
+)))]
+const EHOSTDOWN: Option<i32> = None;
+
+/// True if the network, the route or the host is down. See
+/// [`Error::is_network_down`].
+fn io_network_down(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+
+    matches!(
+        e.kind(),
+        ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::NetworkDown
+    ) || (EHOSTDOWN.is_some() && e.raw_os_error() == EHOSTDOWN)
+}
+
 impl From<tokio::time::error::Elapsed> for Error {
     fn from(_: tokio::time::error::Elapsed) -> Self {
         Self::Timeout
@@ -179,37 +263,50 @@ impl From<tokio::time::error::Elapsed> for Error {
 }
 
 impl Error {
-    /// True if a connect step got no answer in time.
-    #[cfg(any(feature = "companion", feature = "mrp"))]
-    #[cfg_attr(not(feature = "companion"), allow(clippy::missing_const_for_fn))]
-    pub(crate) fn is_stall(&self) -> bool {
+    /// The cause of a failed pairing step, also of nested steps. Other
+    /// errors give `self`. `is_closed`, `is_refused`, `is_network_down`,
+    /// `is_timeout`, `is_transient`, `is_auth`, `is_other_device` and
+    /// `is_stall` use it, so a pairing step gives the answer of its cause.
+    const fn root_cause(&self) -> &Self {
         match self {
-            Self::Timeout => true,
             #[cfg(feature = "companion")]
-            Self::PairingStep { source, .. } => matches!(**source, Self::Timeout),
-            _ => false,
+            Self::PairingStep { source, .. } => source.root_cause(),
+            _ => self,
         }
     }
 
+    /// True if a connect step got no answer in time.
+    #[cfg(any(feature = "companion", feature = "mrp"))]
+    pub(crate) const fn is_stall(&self) -> bool {
+        matches!(self.root_cause(), Self::Timeout)
+    }
+
     /// True if the connection is closed; connect again. True for
-    /// [`Error::Closed`] and [`Error::Disconnected`].
+    /// [`Error::Closed`] and [`Error::Disconnected`], also as the cause of a
+    /// failed pairing step.
     ///
-    /// With [`AppleTv`](crate::AppleTv), use
-    /// [`connect_missing`](crate::AppleTv::connect_missing). It also adds a
-    /// protocol that did not connect ([`Error::NotConnected`]).
-    ///
+    #[cfg_attr(
+        all(feature = "companion", feature = "mrp"),
+        doc = "With [`AppleTv`](crate::AppleTv), use",
+        doc = "[`connect_missing`](crate::AppleTv::connect_missing). It also adds a",
+        doc = "protocol that did not connect ([`Error::NotConnected`]).",
+        doc = ""
+    )]
     /// For the error of a call, not for the error from `closed`.
     #[must_use]
     pub const fn is_closed(&self) -> bool {
-        matches!(self, Self::Closed | Self::Disconnected)
+        matches!(self.root_cause(), Self::Closed | Self::Disconnected)
     }
 
     /// True if the device refused the TCP connection. The service may listen
     /// on another port now, so scan again to find it. Other connect errors,
     /// for example [`Error::Timeout`], can mean that the device is still starting.
+    /// Also true as the cause of a failed pairing step.
     #[must_use]
     pub fn is_refused(&self) -> bool {
-        matches!(self, Self::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused)
+        use std::io::ErrorKind;
+
+        matches!(self.root_cause(), Self::Io(e) if e.kind() == ErrorKind::ConnectionRefused)
     }
 
     /// True if something did not finish in time: [`Error::Timeout`],
@@ -219,11 +316,9 @@ impl Error {
     /// that the device does not read, but is not included.
     #[must_use]
     pub fn is_timeout(&self) -> bool {
-        match self {
+        match self.root_cause() {
             Self::Timeout | Self::NoAnswer(_) | Self::SendTimeout(_) => true,
             Self::Io(e) => e.kind() == std::io::ErrorKind::TimedOut,
-            #[cfg(feature = "companion")]
-            Self::PairingStep { source, .. } => source.is_timeout(),
             _ => false,
         }
     }
@@ -231,19 +326,108 @@ impl Error {
     /// True if the network or the route to the device is down
     /// ([`std::io::ErrorKind::NetworkUnreachable`],
     /// [`std::io::ErrorKind::HostUnreachable`] or
-    /// [`std::io::ErrorKind::NetworkDown`]). This is common right after the
-    /// host starts or changes its network setup. Connect again later.
+    /// [`std::io::ErrorKind::NetworkDown`]), or if the system says that the
+    /// device is down (`EHOSTDOWN`, `WSAEHOSTDOWN` on Windows). Also true as
+    /// the cause of a failed pairing step. This is common right after the host
+    /// starts or changes its network setup, and on macOS when the device sleeps.
+    /// Connect again later.
     #[must_use]
     pub fn is_network_down(&self) -> bool {
+        matches!(self.root_cause(), Self::Io(e) if io_network_down(e))
+    }
+
+    /// True if the same call can work when it is tried again later. The
+    /// device, the network or another active call stopped it at that time;
+    /// the call itself is valid. True if [`is_closed`](Self::is_closed),
+    /// [`is_timeout`](Self::is_timeout),
+    /// [`is_network_down`](Self::is_network_down) or
+    /// [`is_refused`](Self::is_refused) is true. Also true for:
+    ///
+    /// - [`Error::QueueFull`] and [`Error::SiriActive`].
+    /// - A network error that closed the connection or that comes from a
+    ///   network change: [`std::io::ErrorKind::ConnectionReset`],
+    ///   [`std::io::ErrorKind::ConnectionAborted`],
+    ///   [`std::io::ErrorKind::BrokenPipe`],
+    ///   [`std::io::ErrorKind::UnexpectedEof`],
+    ///   [`std::io::ErrorKind::NotConnected`] and
+    ///   [`std::io::ErrorKind::AddrNotAvailable`].
+    /// - A pairing error where the device is busy, pairing is not available
+    ///   now, or the device asks to try again after some seconds
+    ///   ([`ratv_hap::DeviceError::Busy`], [`ratv_hap::DeviceError::Unavailable`],
+    ///   [`ratv_hap::DeviceError::Backoff`]).
+    /// - A pairing step whose cause is transient.
+    #[cfg_attr(
+        all(feature = "companion", feature = "mrp"),
+        doc = "- [`Error::NotConnected`]; call",
+        doc = "  [`connect_missing`](crate::AppleTv::connect_missing) before the next try."
+    )]
+    ///
+    /// After a closed connection, connect again before the next try. After
+    /// a refused connect, scan again first: the service may use another port.
+    ///
+    /// False for all other errors. Trying the same call again does not help
+    /// until something changes, for example after [`Error::InvalidArgument`],
+    /// an error answer to a request (see [`is_rejected`](Self::is_rejected)),
+    /// or rejected credentials.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        use ratv_hap::DeviceError;
         use std::io::ErrorKind;
 
-        matches!(
-            self,
-            Self::Io(e) if matches!(
-                e.kind(),
-                ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::NetworkDown
-            )
-        )
+        if matches!(
+            self.hap(),
+            Some(ratv_hap::Error::Device(
+                DeviceError::Busy | DeviceError::Unavailable | DeviceError::Backoff(_)
+            ))
+        ) {
+            return true;
+        }
+        // Each variant is listed, so a new variant needs a choice here.
+        match self.root_cause() {
+            Self::Io(e) => {
+                io_network_down(e)
+                    || matches!(
+                        e.kind(),
+                        ErrorKind::TimedOut
+                            | ErrorKind::ConnectionRefused
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::UnexpectedEof
+                            | ErrorKind::NotConnected
+                            | ErrorKind::AddrNotAvailable
+                    )
+            }
+            // `root_cause` does not return a pairing step.
+            #[cfg(feature = "companion")]
+            Self::PairingStep { .. } => false,
+            #[cfg(all(feature = "companion", feature = "mrp"))]
+            Self::NotConnected(_) => true,
+            Self::Timeout
+            | Self::NoAnswer(_)
+            | Self::SendTimeout(_)
+            | Self::Disconnected
+            | Self::Closed
+            | Self::QueueFull
+            | Self::SiriActive => true,
+            // Pairing errors inside these are handled above.
+            Self::Hap(_) => false,
+            #[cfg(feature = "companion")]
+            Self::Companion(_) => false,
+            #[cfg(feature = "mrp")]
+            Self::Airplay(_) | Self::Mrp(_) | Self::CommandFailed { .. } | Self::NotListed(_) => {
+                false
+            }
+            Self::NoEndpoints
+            | Self::InvalidArgument(_)
+            | Self::NoTextField
+            | Self::SiriDisabled
+            | Self::SiriNotRecording
+            | Self::SiriNoAudio
+            | Self::VolumeNotAvailable
+            | Self::NoChapter
+            | Self::Protocol(_) => false,
+        }
     }
 
     /// True if the device got a request and answered with an error, for
@@ -277,7 +461,8 @@ impl Error {
     }
 
     /// True if the device rejected the credentials, or the PIN while pairing.
-    /// After a failed connect, pair again to fix it.
+    /// Also true as the cause of a failed pairing step. After a failed
+    /// connect, pair again to fix it.
     ///
     /// A device with another identifier is [`is_other_device`](Self::is_other_device) instead.
     #[must_use]
@@ -298,7 +483,8 @@ impl Error {
     /// the paired device. Pairing again with this address pairs the other device.
     ///
     /// The identifier is checked before the signature, so a wrong device always
-    /// gives this error, not [`is_auth`](Self::is_auth).
+    /// gives this error, not [`is_auth`](Self::is_auth). Also true as the
+    /// cause of a failed pairing step.
     #[must_use]
     pub const fn is_other_device(&self) -> bool {
         matches!(self.hap(), Some(ratv_hap::Error::UnknownAccessory))
@@ -306,12 +492,10 @@ impl Error {
 
     /// The pairing error inside `self`, also inside `PairingStep`, if any.
     const fn hap(&self) -> Option<&ratv_hap::Error> {
-        match self {
+        match self.root_cause() {
             Self::Hap(e) => Some(e),
             #[cfg(feature = "companion")]
             Self::Companion(ratv_companion::Error::Hap(e)) => Some(e),
-            #[cfg(feature = "companion")]
-            Self::PairingStep { source, .. } => source.hap(),
             #[cfg(feature = "mrp")]
             Self::Airplay(ratv_airplay::Error::Hap(e)) => Some(e),
             _ => None,
@@ -320,10 +504,15 @@ impl Error {
 
     /// True if the request was not sent, so it is safe to send it again,
     /// for example after a reconnect. True for [`Error::Closed`],
-    /// [`Error::SendTimeout`], [`Error::QueueFull`], [`Error::NotConnected`],
-    /// [`Error::NoEndpoints`], [`Error::InvalidArgument`], [`Error::NotListed`],
+    /// [`Error::SendTimeout`], [`Error::QueueFull`],
+    /// [`Error::NoEndpoints`], [`Error::InvalidArgument`],
     /// [`Error::VolumeNotAvailable`], [`Error::NoChapter`],
     /// [`Error::NoTextField`], [`Error::SiriActive`], [`Error::SiriDisabled`],
+    #[cfg_attr(feature = "mrp", doc = "[`Error::NotListed`],")]
+    #[cfg_attr(
+        all(feature = "companion", feature = "mrp"),
+        doc = "[`Error::NotConnected`],"
+    )]
     /// and for a Companion message that is too large (see
     /// [`is_too_large`](Self::is_too_large)).
     ///
@@ -348,7 +537,7 @@ impl Error {
     /// still be sent.
     ///
     /// Not for the error from `closed`. Of the connect errors, only
-    /// [`Error::NoEndpoints`] is covered.
+    /// [`Error::NoEndpoints`] and [`Error::InvalidArgument`] are covered.
     #[must_use]
     pub const fn is_not_sent(&self) -> bool {
         match self {
@@ -465,6 +654,10 @@ mod tests {
             (Argument::Rate, "invalid rate"),
             (Argument::Rating, "invalid rating"),
             (Argument::PacketSize, "invalid packet size"),
+            (Argument::Timeout, "invalid timeout"),
+            (Argument::ConnectTimeout, "invalid connect timeout"),
+            (Argument::StallTimeout, "invalid stall timeout"),
+            (Argument::MacAddress, "invalid MAC address"),
         ];
         for (argument, text) in texts {
             assert_eq!(Error::InvalidArgument(argument).to_string(), text);
@@ -516,6 +709,53 @@ mod tests {
         assert!(!Error::SendTimeout("x").is_closed());
         assert!(!Error::NoAnswer("x").is_closed());
         assert!(!Error::Timeout.is_closed());
+        #[cfg(feature = "companion")]
+        {
+            assert!(step(Error::Disconnected).is_closed());
+            assert!(step(step(Error::Closed)).is_closed());
+            assert!(!step(Error::Timeout).is_closed());
+        }
+    }
+
+    /// A failed pairing step with `source` as its cause.
+    #[cfg(feature = "companion")]
+    fn step(source: Error) -> Error {
+        Error::PairingStep {
+            step: "pair-verify M2",
+            skipped: Vec::new(),
+            source: Box::new(source),
+        }
+    }
+
+    /// Each pairing step check gives the answer of the cause, also two steps deep.
+    #[test]
+    #[cfg(feature = "companion")]
+    fn checks_use_cause_of_pairing_step() {
+        use std::io::ErrorKind;
+
+        type Check = fn(&Error) -> bool;
+        let io = |kind| Error::Io(std::io::Error::from(kind));
+        let checks: [(Check, Error); 7] = [
+            (Error::is_closed, Error::Disconnected),
+            (Error::is_refused, io(ErrorKind::ConnectionRefused)),
+            (Error::is_network_down, io(ErrorKind::NetworkDown)),
+            (Error::is_timeout, Error::Timeout),
+            (Error::is_transient, Error::QueueFull),
+            (Error::is_auth, Error::Hap(ratv_hap::Error::BadSignature)),
+            (
+                Error::is_other_device,
+                Error::Hap(ratv_hap::Error::UnknownAccessory),
+            ),
+        ];
+        for (check, cause) in checks {
+            assert!(check(&cause), "{cause}");
+            let text = cause.to_string();
+            let nested = step(step(cause));
+            assert!(check(&nested), "{text}");
+        }
+        assert!(!step(Error::Protocol("x")).is_transient());
+        assert!(step(step(Error::Timeout)).is_stall());
+        assert!(!step(step(Error::Disconnected)).is_stall());
     }
 
     #[test]
@@ -531,6 +771,11 @@ mod tests {
         assert!(io(std::io::ErrorKind::ConnectionRefused).is_refused());
         assert!(!io(std::io::ErrorKind::TimedOut).is_refused());
         assert!(!Error::Timeout.is_refused());
+        #[cfg(feature = "companion")]
+        {
+            assert!(step(io(std::io::ErrorKind::ConnectionRefused)).is_refused());
+            assert!(!step(io(std::io::ErrorKind::TimedOut)).is_refused());
+        }
     }
 
     #[test]
@@ -565,6 +810,97 @@ mod tests {
     }
 
     #[test]
+    fn is_transient() {
+        use std::io::ErrorKind;
+
+        let io = |kind| Error::Io(std::io::Error::from(kind));
+        for e in [
+            Error::Closed,
+            Error::Disconnected,
+            Error::Timeout,
+            Error::NoAnswer("x"),
+            Error::SendTimeout("x"),
+            Error::QueueFull,
+            io(ErrorKind::TimedOut),
+            io(ErrorKind::ConnectionRefused),
+            io(ErrorKind::NetworkUnreachable),
+            io(ErrorKind::HostUnreachable),
+            io(ErrorKind::NetworkDown),
+            io(ErrorKind::ConnectionReset),
+            io(ErrorKind::ConnectionAborted),
+            io(ErrorKind::BrokenPipe),
+            io(ErrorKind::UnexpectedEof),
+            io(ErrorKind::NotConnected),
+            io(ErrorKind::AddrNotAvailable),
+            Error::SiriActive,
+            Error::Hap(ratv_hap::Error::Device(ratv_hap::DeviceError::Busy)),
+            Error::Hap(ratv_hap::Error::Device(ratv_hap::DeviceError::Unavailable)),
+            Error::Hap(ratv_hap::Error::Device(ratv_hap::DeviceError::Backoff(
+                Some(5),
+            ))),
+        ] {
+            assert!(e.is_transient(), "{e}");
+        }
+        for e in [
+            Error::InvalidArgument(Argument::Volume),
+            Error::NoEndpoints,
+            Error::Protocol("x"),
+            Error::NoChapter,
+            Error::VolumeNotAvailable,
+            Error::Hap(ratv_hap::Error::BadSignature),
+            Error::Hap(ratv_hap::Error::Device(ratv_hap::DeviceError::MaxTries)),
+            Error::Hap(ratv_hap::Error::Device(ratv_hap::DeviceError::MaxPeers)),
+            Error::Hap(ratv_hap::Error::Device(ratv_hap::DeviceError::Unknown)),
+            Error::Hap(ratv_hap::Error::Device(
+                ratv_hap::DeviceError::Authentication,
+            )),
+            Error::SiriDisabled,
+            Error::SiriNotRecording,
+            Error::SiriNoAudio,
+            Error::NoTextField,
+            io(ErrorKind::PermissionDenied),
+        ] {
+            assert!(!e.is_transient(), "{e}");
+        }
+        #[cfg(feature = "companion")]
+        {
+            assert!(step(Error::Timeout).is_transient());
+            assert!(step(Error::Disconnected).is_transient());
+            assert!(step(io(ErrorKind::ConnectionReset)).is_transient());
+            let busy = ratv_hap::Error::Device(ratv_hap::DeviceError::Busy);
+            assert!(step(Error::Companion(ratv_companion::Error::Hap(busy))).is_transient());
+            assert!(!step(Error::Hap(ratv_hap::Error::BadProof)).is_transient());
+            let backoff = ratv_hap::Error::Device(ratv_hap::DeviceError::Backoff(None));
+            assert!(step(Error::Hap(backoff)).is_transient());
+            let device = ratv_companion::Error::Device {
+                code: 1,
+                domain: String::new(),
+                message: String::new(),
+            };
+            assert!(!Error::Companion(device).is_transient());
+        }
+        #[cfg(feature = "mrp")]
+        {
+            assert!(!Error::Airplay(ratv_airplay::Error::Status(403)).is_transient());
+            let busy = ratv_hap::Error::Device(ratv_hap::DeviceError::Busy);
+            assert!(Error::Airplay(ratv_airplay::Error::Hap(busy)).is_transient());
+            let device = ratv_mrp::Error::Device {
+                code: 1,
+                description: String::new(),
+            };
+            assert!(!Error::Mrp(device).is_transient());
+            let failed = Error::CommandFailed {
+                send_error: 0,
+                handler_status: 404,
+            };
+            assert!(!failed.is_transient());
+            assert!(!Error::NotListed(ratv_mrp::proto::Command::Play).is_transient());
+        }
+        #[cfg(all(feature = "companion", feature = "mrp"))]
+        assert!(Error::NotConnected(crate::Protocol::Mrp).is_transient());
+    }
+
+    #[test]
     fn is_network_down() {
         use std::io::ErrorKind;
 
@@ -579,6 +915,47 @@ mod tests {
         assert!(!io(ErrorKind::ConnectionRefused).is_network_down());
         assert!(!io(ErrorKind::TimedOut).is_network_down());
         assert!(!Error::Timeout.is_network_down());
+        #[cfg(feature = "companion")]
+        {
+            assert!(step(io(ErrorKind::HostUnreachable)).is_network_down());
+            assert!(!step(io(ErrorKind::TimedOut)).is_network_down());
+        }
+    }
+
+    /// `EHOSTDOWN` has no `ErrorKind`, so it is found by its code.
+    #[test]
+    fn host_down_is_network_down() {
+        let Some(code) = EHOSTDOWN else {
+            return;
+        };
+        let err = Error::Io(std::io::Error::from_raw_os_error(code));
+        assert!(err.is_network_down(), "{err}");
+        assert!(err.is_transient(), "{err}");
+        #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
+        assert_eq!(
+            EHOSTDOWN,
+            Some(if cfg!(target_vendor = "apple") {
+                64
+            } else if cfg!(windows) {
+                10064
+            } else if cfg!(any(
+                target_arch = "mips",
+                target_arch = "mips32r6",
+                target_arch = "mips64",
+                target_arch = "mips64r6"
+            )) {
+                147
+            } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+                64
+            } else {
+                112
+            })
+        );
+        // Another code is not covered.
+        let other = Error::Io(std::io::Error::from_raw_os_error(code - 1));
+        assert!(!other.is_network_down(), "{other}");
+        let custom = Error::Io(std::io::Error::other("x"));
+        assert!(!custom.is_network_down());
     }
 
     #[test]

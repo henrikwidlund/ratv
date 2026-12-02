@@ -1,9 +1,21 @@
 //! Control Apple TV devices on the local network.
 //!
-//! - [`AppleTv`]: one handle that uses Companion and MRP together.
-//! - [`companion`]: pairing, buttons, apps, power and volume over the Companion protocol.
-//! - [`mrp`]: now playing, playback commands and buttons over AirPlay 2.
-//! - [`discovery`]: find devices with mDNS.
+#![cfg_attr(
+    all(feature = "companion", feature = "mrp"),
+    doc = "- [`AppleTv`]: one handle that uses Companion and MRP together."
+)]
+#![cfg_attr(
+    feature = "companion",
+    doc = "- [`companion`]: pairing, buttons, apps, power and volume over the Companion protocol."
+)]
+#![cfg_attr(
+    feature = "mrp",
+    doc = "- [`mrp`]: now playing, playback commands and buttons over AirPlay 2."
+)]
+#![cfg_attr(
+    feature = "discovery",
+    doc = "- [`discovery`]: find devices with mDNS."
+)]
 //!
 //! The protocol crates (`ratv-codec`, `ratv-hap`, `ratv-companion`,
 //! `ratv-airplay`, `ratv-mrp`) are sans-IO. This crate runs them with tokio.
@@ -31,6 +43,8 @@
 //! # }
 //! ```
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 #[cfg(feature = "mrp")]
 mod airplay;
 #[cfg(all(feature = "companion", feature = "mrp"))]
@@ -44,6 +58,8 @@ mod error;
 mod link;
 #[cfg(any(feature = "companion", feature = "mrp"))]
 mod log;
+#[cfg(any(feature = "companion", feature = "mrp"))]
+mod mac;
 #[cfg(feature = "mrp")]
 pub mod mrp;
 #[cfg(all(feature = "companion", feature = "mrp"))]
@@ -62,6 +78,8 @@ mod touch;
 #[cfg(all(feature = "companion", feature = "mrp"))]
 pub use apple_tv::{AppleTv, Endpoints, Key, PinPrompt, Protocol, pair};
 pub use error::{Argument, Error};
+#[cfg(any(feature = "companion", feature = "mrp"))]
+pub use mac::MacAddress;
 #[cfg(any(feature = "companion", feature = "mrp"))]
 pub use options::{ClientOptions, PairOptions};
 #[cfg(all(feature = "companion", feature = "mrp"))]

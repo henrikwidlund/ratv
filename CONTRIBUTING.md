@@ -61,6 +61,7 @@ Describe breaking changes in the PR and explain why they are needed.
       RUSTFLAGS="-D warnings" cargo clippy --locked -p ratv --no-default-features --features "$f" --all-targets
       RUSTFLAGS="-D warnings" cargo check --locked -p ratv --no-default-features --features "$f"
       cargo test --locked -p ratv --no-default-features --features "$f" --doc
+      RUSTDOCFLAGS="-D warnings" cargo doc --locked -p ratv --no-deps --no-default-features --features "$f"
     done
     ```
     - All checks must pass.

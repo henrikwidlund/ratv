@@ -1554,3 +1554,74 @@ async fn hold_released_when_canceled() {
         [(0x0c, 0x40, true), (0x0c, 0x40, false)]
     );
 }
+
+/// Connect and pairing with a time limit of zero fail before they connect.
+#[tokio::test]
+async fn zero_time_limits_are_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let invalid = |result: Result<_, Error>, argument: Argument| match result {
+        Err(Error::InvalidArgument(a)) if a == argument => {}
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("connected"),
+    };
+    let mut o = options();
+    o.timeout = Duration::ZERO;
+    invalid(
+        Client::connect(addr, &credentials(), &o).await,
+        Argument::Timeout,
+    );
+    let mut o = options();
+    o.connect_timeout = Some(Duration::ZERO);
+    invalid(
+        Client::connect(addr, &credentials(), &o).await,
+        Argument::ConnectTimeout,
+    );
+    let mut o = options();
+    o.stall_timeout = Some(Duration::ZERO);
+    invalid(
+        Client::connect(addr, &credentials(), &o).await,
+        Argument::StallTimeout,
+    );
+    let mut p = PairOptions::default();
+    p.timeout = Duration::ZERO;
+    match mrp::pair(addr, &p).await {
+        Err(Error::InvalidArgument(Argument::Timeout)) => {}
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("paired"),
+    }
+    let accepted = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+    assert!(accepted.is_err(), "connected");
+}
+
+/// `device_id` is sent as `deviceID` and `macAddress`. Without it, the id
+/// made from the credentials is sent, the same on each connect.
+#[tokio::test]
+async fn device_id_is_sent() {
+    // The fake device takes one connection.
+    let connect = async |options: &ClientOptions| {
+        let device = start_device().await;
+        let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+        let client = Client::connect(addr, &credentials(), options)
+            .await
+            .unwrap();
+        client.close().await.unwrap();
+        let ids = device.log.lock().unwrap().device_ids.clone();
+        let [ids] = ids.try_into().unwrap();
+        ids
+    };
+    let mut options = options();
+    options.device_id = Some(ratv::MacAddress([0x0A, 0x1B, 0x2C, 0x3D, 0x4E, 0x5F]));
+    let given = "0A:1B:2C:3D:4E:5F".to_owned();
+    assert_eq!(connect(&options).await, (given.clone(), given.clone()));
+
+    options.device_id = None;
+    let (id, mac) = connect(&options).await;
+    assert_eq!(id, mac);
+    assert_ne!(id, given);
+    let parsed: ratv::MacAddress = id.parse().unwrap();
+    assert_eq!(parsed.to_string(), id);
+    // Locally administered, unicast.
+    assert_eq!(parsed.0[0] & 0x03, 0x02);
+    assert_eq!(connect(&options).await, (id.clone(), id));
+}

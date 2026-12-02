@@ -61,7 +61,9 @@ impl std::fmt::Display for Protocol {
 ///
 /// Uses Companion if `endpoints` has it, else AirPlay. Credentials from
 /// Companion pairing work for both protocols on recent tvOS versions.
+/// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero.
 pub async fn pair(endpoints: &Endpoints, options: &PairOptions) -> Result<PinPrompt, Error> {
+    options.check()?;
     let prompt = match (endpoints.companion, endpoints.airplay) {
         (Some(addr), _) => Prompt::Companion(companion::pair(addr, options).await?),
         (None, Some(addr)) => Prompt::Mrp(mrp::pair(addr, options).await?),
@@ -314,11 +316,14 @@ impl AppleTv {
     /// error, else the MRP error, if none does, or with
     /// [`Error::NoEndpoints`] if no endpoint is given. On success, see
     /// [`connect_error`](Self::connect_error) for the protocol that failed.
+    /// Fails with [`Error::InvalidArgument`] before it connects if `options`
+    /// has a time limit of zero.
     pub async fn connect(
         endpoints: &Endpoints,
         credentials: &Credentials,
         options: &ClientOptions,
     ) -> Result<Self, Error> {
+        options.check()?;
         async {
             let (companion, mrp) =
                 connect_clients(endpoints, credentials, options, true, true).await;
@@ -379,6 +384,9 @@ impl AppleTv {
     /// The new handle keeps [`ClientOptions::state_wait`] and
     /// [`ClientOptions::skip_only_apps`] of `self`.
     ///
+    /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of
+    /// zero, also when all protocols are open.
+    ///
     /// Returns `None` if all protocols are open. Fails with the Companion
     /// error, else the MRP error, if no missing protocol connects, and with
     /// [`Error::NoEndpoints`] if no missing protocol has an endpoint. On
@@ -420,6 +428,7 @@ impl AppleTv {
         credentials: &Credentials,
         options: &ClientOptions,
     ) -> Result<Option<Self>, Error> {
+        options.check()?;
         let (companion, mrp) = (self.open_companion(), self.open_mrp());
         if companion.is_some() && mrp.is_some() {
             return Ok(None);

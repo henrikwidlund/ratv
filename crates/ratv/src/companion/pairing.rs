@@ -30,7 +30,9 @@ impl<S> core::fmt::Debug for PinPrompt<S> {
 }
 
 /// Connects to `addr` and starts pairing. The device shows a PIN when this returns.
+/// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero.
 pub async fn pair(addr: SocketAddr, options: &PairOptions) -> Result<PinPrompt<TcpStream>, Error> {
+    options.check()?;
     let span = log::session("companion pairing", Some(addr));
     async {
         let stream = tcp::connect(addr, options.timeout).await?;
@@ -40,11 +42,12 @@ pub async fn pair(addr: SocketAddr, options: &PairOptions) -> Result<PinPrompt<T
     .await
 }
 
-/// Starts pairing on an existing stream.
+/// Starts pairing on an existing stream. Fails with [`Error::InvalidArgument`] if `options.timeout` is zero.
 pub async fn pair_stream<S>(stream: S, options: &PairOptions) -> Result<PinPrompt<S>, Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    options.check()?;
     let span = log::session("companion pairing", None);
     start(stream, options, span.clone()).instrument(span).await
 }

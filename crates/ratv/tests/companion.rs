@@ -1703,3 +1703,110 @@ async fn apple_tv_connects_missing_companion() {
     new.turn_on().await.unwrap();
     new.close().await.unwrap();
 }
+
+/// Options with each time limit that is refused, and the argument it names.
+fn invalid_client_options() -> [(ClientOptions, Argument); 3] {
+    let with = |change: fn(&mut ClientOptions)| {
+        let mut options = options();
+        change(&mut options);
+        options
+    };
+    [
+        (with(|o| o.timeout = Duration::ZERO), Argument::Timeout),
+        (
+            with(|o| o.connect_timeout = Some(Duration::ZERO)),
+            Argument::ConnectTimeout,
+        ),
+        (
+            with(|o| o.stall_timeout = Some(Duration::ZERO)),
+            Argument::StallTimeout,
+        ),
+    ]
+}
+
+/// Fails if the result is not `InvalidArgument` with `argument`.
+fn assert_invalid<T: std::fmt::Debug>(result: Result<T, Error>, argument: Argument) {
+    match result {
+        Err(Error::InvalidArgument(a)) if a == argument => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Fails if the client wrote to `device_io`.
+async fn assert_nothing_sent(mut device_io: DuplexStream) {
+    let mut sent = Vec::new();
+    device_io.read_to_end(&mut sent).await.unwrap();
+    assert_eq!(sent, []);
+}
+
+/// Connect and pairing with a time limit of zero fail before they connect.
+#[tokio::test]
+async fn zero_time_limits_are_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let creds = Credentials::new(
+        [1; 32],
+        [2; 32].into(),
+        DEVICE_ID.to_vec(),
+        b"client".to_vec(),
+    );
+    for (options, argument) in invalid_client_options() {
+        assert_invalid(
+            companion::Client::connect(addr, &creds, &options).await,
+            argument,
+        );
+        let (client_io, device_io) = tokio::io::duplex(64);
+        assert_invalid(
+            companion::Client::connect_stream(client_io, &creds, &options).await,
+            argument,
+        );
+        assert_nothing_sent(device_io).await;
+    }
+
+    let mut pair_options = PairOptions::default();
+    pair_options.timeout = Duration::ZERO;
+    assert_invalid(
+        companion::pair(addr, &pair_options).await,
+        Argument::Timeout,
+    );
+    let (client_io, device_io) = tokio::io::duplex(64);
+    assert_invalid(
+        companion::pair_stream(client_io, &pair_options).await,
+        Argument::Timeout,
+    );
+    assert_nothing_sent(device_io).await;
+
+    let accepted = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+    assert!(accepted.is_err(), "connected");
+}
+
+/// `device_id` is sent as `_i` and `_pubID`. Without it, the id made from
+/// the credentials is sent, the same on each connect.
+#[tokio::test]
+async fn device_id_is_sent() {
+    let (creds, controller) = pair().await;
+    let connect = async |options: &ClientOptions| {
+        let log = Arc::new(Mutex::new(Log::default()));
+        let (client_io, device_io) = tokio::io::duplex(8192);
+        tokio::spawn(device_session(device_io, controller.clone(), log.clone()));
+        let client = companion::Client::connect_stream(client_io, &creds, options)
+            .await
+            .unwrap();
+        client.close().await.unwrap();
+        log.lock().unwrap().system_ids.clone().unwrap()
+    };
+    let mut options = options();
+    options.device_id = Some("0a-1b-2c-3d-4e-5f".parse().unwrap());
+    let given = "0A:1B:2C:3D:4E:5F".to_owned();
+    assert_eq!(connect(&options).await, (given.clone(), given.clone()));
+
+    options.device_id = None;
+    let (id, pub_id) = connect(&options).await;
+    assert_eq!(id, pub_id);
+    assert_ne!(id, given);
+    let mac: ratv::MacAddress = id.parse().unwrap();
+    assert_eq!(mac.to_string(), id);
+    // Locally administered, unicast.
+    assert_eq!(mac.0[0] & 0x03, 0x02);
+    assert_eq!(connect(&options).await, (id.clone(), id));
+}

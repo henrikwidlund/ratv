@@ -51,6 +51,8 @@ jobs:
             # Without dev-dependencies, which turn on more tokio and ratv-hap features.
             cargo check --locked -p ratv --no-default-features --features "$f"
             cargo test --locked -p ratv --no-default-features --features "$f" --doc
+            # Doc links to items of other features fail here.
+            RUSTDOCFLAGS="-D warnings" cargo doc --locked -p ratv --no-deps --no-default-features --features "$f"
             echo "::endgroup::"
           done
 

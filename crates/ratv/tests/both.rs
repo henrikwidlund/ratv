@@ -46,6 +46,72 @@ mod mrp_device {
                 (device.log, comp_log, tv)
             }
 
+            /// `AppleTv::connect`, `connect_missing` and `pair` with a time
+            /// limit of zero fail before they connect, also when all
+            /// protocols are open.
+            #[tokio::test]
+            async fn zero_time_limits_are_refused() {
+                use std::time::Duration;
+
+                use ratv::{Argument, ClientOptions, Error, PairOptions};
+
+                type Change = fn(&mut ClientOptions);
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let endpoints = Endpoints {
+                    companion: Some(addr),
+                    airplay: Some(addr),
+                };
+                let (_, _, tv) = connect(|_| {}).await;
+                let credentials = mrp::credentials();
+                let cases: [(Change, Argument); 3] = [
+                    (|o| o.timeout = Duration::ZERO, Argument::Timeout),
+                    (
+                        |o| o.connect_timeout = Some(Duration::ZERO),
+                        Argument::ConnectTimeout,
+                    ),
+                    (
+                        |o| o.stall_timeout = Some(Duration::ZERO),
+                        Argument::StallTimeout,
+                    ),
+                ];
+                for (change, argument) in cases {
+                    let mut options = mrp::options();
+                    change(&mut options);
+                    for endpoints in [endpoints, Endpoints::default()] {
+                        match AppleTv::connect(&endpoints, &credentials, &options).await {
+                            Err(Error::InvalidArgument(a)) => assert_eq!(a, argument),
+                            Err(other) => panic!("{other}"),
+                            Ok(_) => panic!("connected"),
+                        }
+                    }
+                    match tv.connect_missing(&endpoints, &credentials, &options).await {
+                        Err(Error::InvalidArgument(a)) => assert_eq!(a, argument),
+                        other => panic!("{other:?}"),
+                    }
+                }
+                let mut pair_options = PairOptions::default();
+                pair_options.timeout = Duration::ZERO;
+                match ratv::pair(&endpoints, &pair_options).await {
+                    Err(Error::InvalidArgument(Argument::Timeout)) => {}
+                    other => panic!("{other:?}"),
+                }
+                // Checked before the endpoints.
+                match ratv::pair(&Endpoints::default(), &pair_options).await {
+                    Err(Error::InvalidArgument(Argument::Timeout)) => {}
+                    other => panic!("{other:?}"),
+                }
+                let accepted =
+                    tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+                assert!(accepted.is_err(), "connected");
+                // Valid options with all protocols open give `None`.
+                let options = mrp::options();
+                let none = tv.connect_missing(&endpoints, &credentials, &options).await;
+                assert!(none.unwrap().is_none());
+                tv.close().await.unwrap();
+            }
+
             /// The command list comes with the 404 answer to `BeginRewind`. It
             /// lists `SkipBackward` but not `BeginRewind`, so the rewind skips
             /// back over MRP instead of using Companion.
