@@ -249,6 +249,16 @@ impl NowPlaying {
         )
     }
 
+    /// [`duration`](Self::duration) if it is above 0. Live content can
+    /// send 0.
+    #[must_use]
+    pub const fn known_duration(&self) -> Option<f64> {
+        match self.duration {
+            Some(d) if d > 0.0 => Some(d),
+            _ => None,
+        }
+    }
+
     /// Artwork URL for about this size, if the app provides one.
     /// If one size is 0, the other size is used for both. If both are 0, the
     /// size is 600 x 600. Download it with any HTTP client.
@@ -694,6 +704,8 @@ struct Player {
     commands: Vec<CommandInfo>,
     items: Vec<ContentItem>,
     location: usize,
+    // From the info plist of the current item. Read when its bytes change.
+    additional: Option<AdditionalMetadata>,
 }
 
 impl Player {
@@ -706,6 +718,20 @@ impl Player {
             commands: Vec::new(),
             items: Vec::new(),
             location: 0,
+            additional: None,
+        }
+    }
+
+    /// Info plist bytes of the current item.
+    fn info_data(&self) -> Option<&bytes::Bytes> {
+        self.metadata()?.now_playing_info_data.as_ref()
+    }
+
+    /// Reads the info plist of the current item if its bytes differ from
+    /// `before`, the bytes that `additional` was read from.
+    fn read_additional(&mut self, before: Option<&bytes::Bytes>) {
+        if self.info_data() != before {
+            self.additional = self.info_data().and_then(|d| AdditionalMetadata::parse(d));
         }
     }
 
@@ -747,6 +773,7 @@ impl Player {
             .and_then(|l| usize::try_from(l).ok())
             .unwrap_or(0);
         let mut items = queue.content_items;
+        let before = self.info_data().cloned();
         let mut old = std::mem::take(&mut self.items);
         let same_item = match (items.get(location), old.get(self.location)) {
             (Some(n), Some(o)) => n.identifier.is_some() && n.identifier == o.identifier,
@@ -772,10 +799,12 @@ impl Player {
         }
         self.items = items;
         self.location = location;
+        self.read_additional(before.as_ref());
     }
 
     /// `scratch` is a buffer for the merge, kept between calls.
     fn update_items(&mut self, items: Vec<ContentItem>, scratch: &mut Vec<u8>) {
+        let before = self.info_data().cloned();
         for new in items {
             let Some(old) = self
                 .items
@@ -788,6 +817,10 @@ impl Player {
                 match &mut old.metadata {
                     // Protobuf merge keeps fields that are not set in the update.
                     Some(m) => {
+                        // Protobuf merge appends repeated fields. A new list replaces the old one.
+                        if !meta.alternative_formats.is_empty() {
+                            m.alternative_formats.clear();
+                        }
                         scratch.clear();
                         meta.encode(scratch).unwrap_or_default();
                         m.merge(scratch.as_slice()).unwrap_or_default();
@@ -811,6 +844,7 @@ impl Player {
                 old.sections = new.sections;
             }
         }
+        self.read_additional(before.as_ref());
     }
 
     /// `supported_rates` as in [`NowPlaying::supported_rates`].
@@ -967,7 +1001,13 @@ impl NowPlayingState {
             return;
         };
         let id = path.player.as_ref().and_then(|p| p.identifier.as_deref());
-        if let (Some(c), Some(id)) = (path.client.as_ref().and_then(|c| self.client_mut(c)), id) {
+        let bundle = path
+            .client
+            .as_ref()
+            .and_then(|c| c.bundle_identifier.as_deref());
+        if let (Some(bundle), Some(id)) = (bundle, id)
+            && let Some(c) = self.clients.iter_mut().find(|c| c.bundle_id == bundle)
+        {
             c.players.retain(|p| p.id != id);
             if c.active_player.as_deref() == Some(id) {
                 c.active_player = None;
@@ -1053,8 +1093,15 @@ impl NowPlayingState {
         );
         if let Some(m) = meta {
             copy_metadata(m, &mut np);
-            if let Some(data) = m.now_playing_info_data.as_deref() {
-                copy_additional_metadata(data, &mut np);
+            // `additional` is always read from the bytes of the current item.
+            debug_assert_eq!(
+                player.additional,
+                player
+                    .info_data()
+                    .and_then(|d| AdditionalMetadata::parse(d))
+            );
+            if let Some(extra) = &player.additional {
+                extra.copy_to(&mut np);
             }
         }
         np.is_live = np.is_live.or_else(|| info?.is_always_live);
@@ -1281,62 +1328,71 @@ fn copy_metadata(m: &ContentItemMetadata, np: &mut NowPlaying) {
     np.audio_format.clone_from(&m.active_format);
 }
 
-/// Copies fields from `TVRAdditionalMetadata` in an archived info dictionary.
+/// Fields from `TVRAdditionalMetadata` in an archived info dictionary.
 /// The Apple TV app sends season, episode, genre and rating only there.
-/// Fields that are already set are kept.
-fn copy_additional_metadata(data: &[u8], np: &mut NowPlaying) {
-    if np.season.is_some()
-        && np.episode.is_some()
-        && np.subtitle.is_some()
-        && np.genre.is_some()
-        && np.content_rating.is_some()
-    {
-        return;
-    }
-    let Ok(archive) = bplist::decode(data) else {
-        return;
-    };
-    let Some(objects) = archive.get("$objects").and_then(bplist::Value::as_array) else {
-        return;
-    };
-    let root = archive.get("$top").and_then(|t| t.get("root"));
-    let Some(extra) = root.and_then(|r| archived_entry(objects, r, "TVRAdditionalMetadata")) else {
-        return;
-    };
-    let get = |key| archived_entry(objects, extra, key);
-    let number = |key| {
-        get(key).and_then(|v| match v {
-            bplist::Value::String(s) => s.parse().ok(),
-            _ => v.as_i64().and_then(|n| i32::try_from(n).ok()),
+#[derive(Debug, Default, PartialEq)]
+struct AdditionalMetadata {
+    season: Option<i32>,
+    episode: Option<i32>,
+    subtitle: Option<String>,
+    genre: Option<String>,
+    content_rating: Option<String>,
+}
+
+impl AdditionalMetadata {
+    /// `None` if `data` is not an archive with `TVRAdditionalMetadata`.
+    fn parse(data: &[u8]) -> Option<Self> {
+        let archive = bplist::decode(data).ok()?;
+        let objects = archive.get("$objects")?.as_array()?;
+        let root = archive.get("$top")?.get("root")?;
+        let extra = archived_entry(objects, root, "TVRAdditionalMetadata")?;
+        let get = |key| archived_entry(objects, extra, key);
+        let number = |key| {
+            get(key).and_then(|v| match v {
+                bplist::Value::String(s) => s.parse().ok(),
+                _ => v.as_i64().and_then(|n| i32::try_from(n).ok()),
+            })
+        };
+        let string = |key| {
+            get(key)
+                .and_then(bplist::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Some(Self {
+            season: number("avkt/com.apple.avkit.seasonNumber"),
+            episode: number("avkt/com.apple.avkit.episodeNumber"),
+            subtitle: string("mdta/com.apple.hls.episode-title"),
+            genre: string("mdta/com.apple.hls.genre"),
+            content_rating: string("mdta/com.apple.hls.rating-display-name"),
         })
-    };
-    let string = |key| {
-        get(key)
-            .and_then(bplist::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    np.season = np
-        .season
-        .or_else(|| number("avkt/com.apple.avkit.seasonNumber"));
-    np.episode = np
-        .episode
-        .or_else(|| number("avkt/com.apple.avkit.episodeNumber"));
-    np.subtitle = np
-        .subtitle
-        .take()
-        .or_else(|| string("mdta/com.apple.hls.episode-title"));
-    np.genre = np
-        .genre
-        .take()
-        .or_else(|| string("mdta/com.apple.hls.genre"));
-    np.content_rating = np
-        .content_rating
-        .take()
-        .or_else(|| string("mdta/com.apple.hls.rating-display-name"));
-    // The title of an episode is the series name.
-    if np.series_name.is_none() && np.episode.is_some() {
-        np.series_name.clone_from(&np.title);
+    }
+
+    /// Copies the fields to `np`. Fields that are already set are kept.
+    fn copy_to(&self, np: &mut NowPlaying) {
+        if np.season.is_some()
+            && np.episode.is_some()
+            && np.subtitle.is_some()
+            && np.genre.is_some()
+            && np.content_rating.is_some()
+        {
+            return;
+        }
+        np.season = np.season.or(self.season);
+        np.episode = np.episode.or(self.episode);
+        if np.subtitle.is_none() {
+            np.subtitle.clone_from(&self.subtitle);
+        }
+        if np.genre.is_none() {
+            np.genre.clone_from(&self.genre);
+        }
+        if np.content_rating.is_none() {
+            np.content_rating.clone_from(&self.content_rating);
+        }
+        // The title of an episode is the series name.
+        if np.series_name.is_none() && np.episode.is_some() {
+            np.series_name.clone_from(&np.title);
+        }
     }
 }
 
@@ -1346,10 +1402,7 @@ fn archived_entry<'v, 'a>(
     dict: &'v bplist::Value<'a>,
     key: &str,
 ) -> Option<&'v bplist::Value<'a>> {
-    let resolve = |v: &'v bplist::Value<'a>| match v {
-        bplist::Value::Uid(i) => objects.get(usize::try_from(*i).ok()?),
-        _ => Some(v),
-    };
+    let resolve = |v| bplist::resolve(objects, v);
     let dict = resolve(dict)?;
     let keys = dict.get("NS.keys")?.as_array()?;
     let values = dict.get("NS.objects")?.as_array()?;
@@ -1387,16 +1440,13 @@ fn mode(
 
 #[cfg(test)]
 mod tests {
-    use bytes::BytesMut;
-
     use super::*;
+    use crate::Payload;
+    use crate::envelope::test_envelope;
     use crate::proto::{PlaybackQueue, SupportedCommands};
-    use crate::{Payload, encode, frames};
 
     fn env<P: Payload>(p: &P) -> Envelope {
-        let mut out = BytesMut::new();
-        encode(p, None, &mut out);
-        frames(out.freeze()).next().unwrap().unwrap()
+        test_envelope(p, None)
     }
 
     #[test]
@@ -1407,7 +1457,7 @@ mod tests {
             genre: Some("Drama".into()),
             ..NowPlaying::default()
         };
-        copy_additional_metadata(data, &mut np);
+        AdditionalMetadata::parse(data).unwrap().copy_to(&mut np);
         assert_eq!(np.season, Some(1));
         assert_eq!(np.episode, Some(1));
         assert_eq!(np.series_name.as_deref(), Some("Slow Horses"));
@@ -1416,9 +1466,227 @@ mod tests {
         // Values from the metadata are kept.
         assert_eq!(np.genre.as_deref(), Some("Drama"));
 
+        assert_eq!(AdditionalMetadata::parse(b"not a plist"), None);
+    }
+
+    /// Archived info dictionary with `entries` in `TVRAdditionalMetadata`.
+    fn info_archive(entries: Vec<(&'static str, bplist::Value<'static>)>) -> bytes::Bytes {
+        use bplist::Value as P;
+        let (keys, values): (Vec<_>, Vec<_>) =
+            entries.into_iter().map(|(k, v)| (P::from(k), v)).unzip();
+        let dict = |keys, values| {
+            P::Dict(vec![
+                ("NS.keys".into(), P::Array(keys)),
+                ("NS.objects".into(), P::Array(values)),
+            ])
+        };
+        P::Dict(vec![
+            ("$top".into(), P::Dict(vec![("root".into(), P::Uid(1))])),
+            (
+                "$objects".into(),
+                P::Array(vec![
+                    P::from("$null"),
+                    dict(vec![P::from("TVRAdditionalMetadata")], vec![P::Uid(2)]),
+                    dict(keys, values),
+                ]),
+            ),
+        ])
+        .encode()
+        .into()
+    }
+
+    #[test]
+    fn null_additional_metadata_is_not_set() {
+        use bplist::Value as P;
+        let data = info_archive(vec![
+            ("avkt/com.apple.avkit.seasonNumber", P::Int(2)),
+            ("avkt/com.apple.avkit.episodeNumber", P::Uid(0)),
+            ("mdta/com.apple.hls.episode-title", P::Uid(0)),
+            ("mdta/com.apple.hls.genre", P::from("Drama")),
+        ]);
+        assert_eq!(
+            AdditionalMetadata::parse(&data),
+            Some(AdditionalMetadata {
+                season: Some(2),
+                genre: Some("Drama".into()),
+                ..AdditionalMetadata::default()
+            })
+        );
+        // `$null` in place of the dictionary.
+        let data: bytes::Bytes = P::Dict(vec![
+            ("$top".into(), P::Dict(vec![("root".into(), P::Uid(0))])),
+            ("$objects".into(), P::Array(vec![P::from("$null")])),
+        ])
+        .encode()
+        .into();
+        assert_eq!(AdditionalMetadata::parse(&data), None);
+    }
+
+    #[test]
+    fn additional_metadata_follows_the_items() {
+        use bplist::Value as P;
+        let season = |n| info_archive(vec![("avkt/com.apple.avkit.seasonNumber", P::Int(n))]);
+        let with_info = |title: &str, data: Option<bytes::Bytes>| {
+            let mut item = item("a", title);
+            item.metadata.as_mut().unwrap().now_playing_info_data = data;
+            item
+        };
+        let update = |item: ContentItem| UpdateContentItemMessage {
+            player_path: path("com.apple.TVMusic", None),
+            content_items: vec![item],
+        };
+        let queue = |item: ContentItem| SetStateMessage {
+            player_path: path("com.apple.TVMusic", None),
+            playback_queue: Some(PlaybackQueue {
+                location: Some(0),
+                content_items: vec![item],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut s = NowPlayingState::new();
+        set_client(&mut s, "com.apple.TVMusic");
+        s.apply(&env(&queue(with_info("Show", Some(season(1))))))
+            .unwrap();
+        assert_eq!(s.now_playing().season, Some(1));
+
+        // An update with a new dictionary replaces the values.
+        s.apply(&env(&update(with_info("Show", Some(season(2))))))
+            .unwrap();
+        assert_eq!(s.now_playing().season, Some(2));
+        // An update without a dictionary keeps them.
+        s.apply(&env(&update(with_info("Other", None)))).unwrap();
+        let np = s.now_playing();
+        assert_eq!(np.title.as_deref(), Some("Other"));
+        assert_eq!(np.season, Some(2));
+        // A dictionary that cannot be read removes them.
+        let bad = bytes::Bytes::from_static(b"not a plist");
+        s.apply(&env(&update(with_info("Other", Some(bad)))))
+            .unwrap();
+        assert_eq!(s.now_playing().season, None);
+
+        // A new queue reads the dictionary of the new item.
+        s.apply(&env(&queue(with_info("Show", Some(season(3))))))
+            .unwrap();
+        assert_eq!(s.now_playing().season, Some(3));
+        s.apply(&env(&queue(item("b", "Movie")))).unwrap();
+        assert_eq!(s.now_playing().season, None);
+
+        // Two items: the values follow the location.
+        let named = |id: &str, n| {
+            let mut item = item(id, "Show");
+            item.metadata.as_mut().unwrap().now_playing_info_data = Some(season(n));
+            item
+        };
+        let two = |location| SetStateMessage {
+            player_path: path("com.apple.TVMusic", None),
+            playback_queue: Some(PlaybackQueue {
+                location: Some(location),
+                content_items: vec![named("a", 4), named("b", 5)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        s.apply(&env(&two(0))).unwrap();
+        assert_eq!(s.now_playing().season, Some(4));
+        s.apply(&env(&two(1))).unwrap();
+        assert_eq!(s.now_playing().season, Some(5));
+        // An update for an item that is not the current one changes nothing.
+        s.apply(&env(&update(named("a", 6)))).unwrap();
+        assert_eq!(s.now_playing().season, Some(5));
+        s.apply(&env(&two(0))).unwrap();
+        assert_eq!(s.now_playing().season, Some(4));
+
+        // An update gives metadata to an item that has none.
+        let mut bare = item("c", "Show");
+        bare.metadata = None;
+        s.apply(&env(&queue(bare))).unwrap();
+        assert_eq!(s.now_playing().season, None);
+        s.apply(&env(&update(named("c", 7)))).unwrap();
+        assert_eq!(s.now_playing().season, Some(7));
+    }
+
+    #[test]
+    fn item_update_replaces_alternative_formats() {
+        let update = |codec: u32| {
+            let mut item = item("a", "Song");
+            item.metadata.as_mut().unwrap().alternative_formats = vec![proto::AudioFormat {
+                codec: Some(codec),
+                ..Default::default()
+            }];
+            UpdateContentItemMessage {
+                player_path: path("com.apple.TVMusic", None),
+                content_items: vec![item],
+            }
+        };
+        let mut s = NowPlayingState::new();
+        set_client(&mut s, "com.apple.TVMusic");
+        let msg = SetStateMessage {
+            player_path: path("com.apple.TVMusic", None),
+            playback_queue: Some(PlaybackQueue {
+                location: Some(0),
+                content_items: vec![item("a", "Song")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        s.apply(&env(&msg)).unwrap();
+        let formats = |s: &NowPlayingState| {
+            let meta = s.clients[0].players[0].metadata().unwrap();
+            meta.alternative_formats
+                .iter()
+                .map(|f| f.codec)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(formats(&s), []);
+        s.apply(&env(&update(1))).unwrap();
+        assert_eq!(formats(&s), [Some(1)]);
+        s.apply(&env(&update(2))).unwrap();
+        assert_eq!(formats(&s), [Some(2)]);
+        // An update without formats keeps the list.
+        let mut title = update(3);
+        title.content_items[0]
+            .metadata
+            .as_mut()
+            .unwrap()
+            .alternative_formats
+            .clear();
+        s.apply(&env(&title)).unwrap();
+        assert_eq!(formats(&s), [Some(2)]);
+    }
+
+    #[test]
+    fn remove_player_of_unknown_client_adds_no_client() {
+        let mut s = NowPlayingState::new();
+        let rm = RemovePlayerMessage {
+            player_path: path("unknown", Some("p1")),
+        };
+        s.apply(&env(&rm)).unwrap();
+        assert!(s.clients.is_empty());
+
+        // A known client stays, without the player.
+        let mut msg = playing();
+        msg.player_path = path("tv", Some("p1"));
+        s.apply(&env(&msg)).unwrap();
+        assert_eq!(s.clients[0].players.len(), 1);
+        s.apply(&env(&rm)).unwrap();
+        assert_eq!(s.clients[0].players.len(), 1);
+        let rm = RemovePlayerMessage {
+            player_path: path("tv", Some("p1")),
+        };
+        s.apply(&env(&rm)).unwrap();
+        assert_eq!(s.clients.len(), 1);
+        assert!(s.clients[0].players.is_empty());
+    }
+
+    #[test]
+    fn known_duration_is_above_zero() {
         let mut np = NowPlaying::default();
-        copy_additional_metadata(b"not a plist", &mut np);
-        assert_eq!(np, NowPlaying::default());
+        assert_eq!(np.known_duration(), None);
+        for (duration, known) in [(0.0, None), (-1.0, None), (0.5, Some(0.5))] {
+            np.duration = Some(duration);
+            assert_eq!(np.known_duration(), known);
+        }
     }
 
     #[test]

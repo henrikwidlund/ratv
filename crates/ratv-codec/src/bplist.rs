@@ -1,4 +1,4 @@
-//! Binary property list (`bplist00`), used by AirPlay.
+//! Binary property list (`bplist0x`), used by AirPlay.
 //!
 //! Layout: 8-byte header, objects, offset table, 32-byte trailer. Containers
 //! hold indices into the offset table. All numbers are big-endian.
@@ -12,6 +12,15 @@ pub const MAX_DEPTH: usize = 32;
 /// limits plists that reference the same container many times.
 pub const MAX_VALUES: usize = 100_000;
 
+/// String bytes in the input that one decode call can read, for each input
+/// byte. A shared string counts each time it is referenced. UTF-16 text can
+/// decode to 1.5 times as many bytes.
+pub const STRING_BYTES_PER_INPUT_BYTE: usize = 16;
+
+/// String bytes in the input that one decode call can always read, for small
+/// inputs with many shared dictionary keys.
+pub const MIN_STRING_BYTES: usize = 64 * 1024;
+
 const MAGIC: &[u8; 8] = b"bplist00";
 const TRAILER_LEN: usize = 32;
 
@@ -19,7 +28,7 @@ const TRAILER_LEN: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// Header is not `bplist00`.
+    /// Header does not start with `bplist0`.
     #[error("not a binary plist")]
     InvalidHeader,
     /// Trailer or offset table is invalid.
@@ -49,6 +58,10 @@ pub enum Error {
     /// More than [`MAX_VALUES`] values.
     #[error("too many values")]
     TooManyValues,
+    /// Strings need more bytes than [`STRING_BYTES_PER_INPUT_BYTE`] and
+    /// [`MIN_STRING_BYTES`] allow.
+    #[error("too many string bytes")]
+    TooManyStringBytes,
 }
 
 /// A plist value. ASCII strings and data borrow from the input.
@@ -409,8 +422,43 @@ pub fn decode(data: &[u8]) -> Result<Value<'_>, Error> {
         ref_size,
         objects_end: table,
     };
-    let mut budget = MAX_VALUES;
+    let mut budget = Budget {
+        values: MAX_VALUES,
+        string_bytes: data
+            .len()
+            .saturating_mul(STRING_BYTES_PER_INPUT_BYTE)
+            .max(MIN_STRING_BYTES),
+    };
     r.value(top, 0, &mut budget)
+}
+
+/// Follows a keyed archiver UID into `objects`. UID 0 is `$null`, which
+/// means that the field is not set. A UID outside `objects` also gives
+/// `None`. Other values are returned as they are.
+#[must_use]
+pub fn resolve<'v, 'a>(objects: &'v [Value<'a>], v: &'v Value<'a>) -> Option<&'v Value<'a>> {
+    match *v {
+        Value::Uid(0) => None,
+        Value::Uid(i) => objects.get(usize::try_from(i).ok()?),
+        _ => Some(v),
+    }
+}
+
+/// Work that one decode call can still do.
+struct Budget {
+    values: usize,
+    string_bytes: usize,
+}
+
+impl Budget {
+    /// Counts `len` input bytes of one string.
+    fn string(&mut self, len: usize) -> Result<(), Error> {
+        self.string_bytes = self
+            .string_bytes
+            .checked_sub(len)
+            .ok_or(Error::TooManyStringBytes)?;
+        Ok(())
+    }
 }
 
 struct Reader<'a> {
@@ -422,8 +470,8 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn value(&self, index: u64, depth: usize, budget: &mut usize) -> Result<Value<'a>, Error> {
-        *budget = budget.checked_sub(1).ok_or(Error::TooManyValues)?;
+    fn value(&self, index: u64, depth: usize, budget: &mut Budget) -> Result<Value<'a>, Error> {
+        budget.values = budget.values.checked_sub(1).ok_or(Error::TooManyValues)?;
         let pos = self.offset(index)?;
         let marker = *self.data.get(pos).ok_or(Error::UnexpectedEof)?;
         let low = marker & 0xF;
@@ -454,12 +502,15 @@ impl<'a> Reader<'a> {
             }
             0x5 => {
                 let len = self.len(low, &mut pos)?;
-                let s = str::from_utf8(self.bytes(pos, len)?).map_err(|_| Error::InvalidString)?;
+                let b = self.bytes(pos, len)?;
+                budget.string(len)?;
+                let s = str::from_utf8(b).map_err(|_| Error::InvalidString)?;
                 Value::String(Cow::Borrowed(s))
             }
             0x6 => {
                 let len = self.len(low, &mut pos)?;
                 let b = self.bytes(pos, len.checked_mul(2).ok_or(Error::UnexpectedEof)?)?;
+                budget.string(b.len())?;
                 let units = b.as_chunks::<2>().0.iter().map(|&c| u16::from_be_bytes(c));
                 let s = char::decode_utf16(units)
                     .collect::<Result<String, _>>()
@@ -474,7 +525,7 @@ impl<'a> Reader<'a> {
                     pos,
                     len.checked_mul(self.ref_size).ok_or(Error::UnexpectedEof)?,
                 )?;
-                let mut items = Vec::with_capacity(len.min(*budget));
+                let mut items = Vec::with_capacity(len.min(budget.values));
                 for r in refs.chunks_exact(self.ref_size) {
                     items.push(self.value(read_uint(r), depth, budget)?);
                 }
@@ -486,7 +537,7 @@ impl<'a> Reader<'a> {
                 let size = len.checked_mul(self.ref_size).ok_or(Error::UnexpectedEof)?;
                 let refs = self.bytes(pos, size.checked_mul(2).ok_or(Error::UnexpectedEof)?)?;
                 let (keys, values) = refs.split_at(size);
-                let mut entries = Vec::with_capacity(len.min(*budget));
+                let mut entries = Vec::with_capacity(len.min(budget.values));
                 for (k, v) in keys
                     .chunks_exact(self.ref_size)
                     .zip(values.chunks_exact(self.ref_size))
@@ -759,6 +810,115 @@ mod tests {
         trailer[31] = table as u8;
         data.extend_from_slice(&trailer);
         assert_eq!(decode(&data), Err(Error::TooManyValues));
+    }
+
+    /// Plist with one string object and an array that references it `refs`
+    /// times. `string` is the full string object.
+    fn shared_string(string: &[u8], refs: u16) -> Vec<u8> {
+        let mut data = b"bplist00".to_vec();
+        let string_at = data.len() as u32;
+        data.extend_from_slice(string);
+        let array_at = data.len() as u32;
+        data.extend_from_slice(&[0xAF, 0x11]);
+        data.extend_from_slice(&refs.to_be_bytes());
+        data.extend(std::iter::repeat_n(0u8, usize::from(refs)));
+        let table = data.len() as u64;
+        data.extend_from_slice(&string_at.to_be_bytes());
+        data.extend_from_slice(&array_at.to_be_bytes());
+        let mut trailer = [0u8; 32];
+        trailer[6] = 4;
+        trailer[7] = 1;
+        trailer[15] = 2;
+        trailer[23] = 1;
+        trailer[24..].copy_from_slice(&table.to_be_bytes());
+        data.extend_from_slice(&trailer);
+        data
+    }
+
+    /// String object with `len` units. `marker` is 0x5F (ASCII) or 0x6F
+    /// (UTF-16).
+    fn long_string(marker: u8, len: u16) -> Vec<u8> {
+        let mut s = vec![marker, 0x11];
+        s.extend_from_slice(&len.to_be_bytes());
+        let bytes = if marker == 0x6F {
+            2 * usize::from(len)
+        } else {
+            usize::from(len)
+        };
+        s.extend(std::iter::repeat_n(0x41u8, bytes));
+        s
+    }
+
+    #[test]
+    fn other_version_digit_decodes() {
+        let value = Value::Int(7);
+        let mut data = value.encode();
+        assert_eq!(&data[..8], b"bplist00");
+        data[7] = b'1';
+        assert_eq!(decode(&data), Ok(value));
+    }
+
+    #[test]
+    fn shared_strings_decode() {
+        let data = shared_string(&long_string(0x5F, 100), 50);
+        let Value::Array(items) = decode(&data).unwrap() else {
+            panic!("not an array");
+        };
+        assert_eq!(items.len(), 50);
+        assert!(
+            items
+                .iter()
+                .all(|v| v.as_str() == Some("A".repeat(100).as_str()))
+        );
+
+        let data = shared_string(&long_string(0x6F, 100), 50);
+        let Value::Array(items) = decode(&data).unwrap() else {
+            panic!("not an array");
+        };
+        assert_eq!(items.len(), 50);
+        assert!(
+            items
+                .iter()
+                .all(|v| v.as_str() == Some("\u{4141}".repeat(100).as_str()))
+        );
+    }
+
+    #[test]
+    fn shared_string_bytes_are_limited() {
+        // 20 000 references to a string of 20 000 units: 400 MB or more if
+        // expanded.
+        for marker in [0x5F, 0x6F] {
+            let data = shared_string(&long_string(marker, 20_000), 20_000);
+            assert!(data.len() * STRING_BYTES_PER_INPUT_BYTE >= MIN_STRING_BYTES);
+            assert_eq!(decode(&data), Err(Error::TooManyStringBytes));
+        }
+    }
+
+    #[test]
+    fn string_bytes_at_the_limit_decode() {
+        // 256 references to 256 bytes are exactly `MIN_STRING_BYTES`.
+        let string = long_string(0x5F, 256);
+        let data = shared_string(&string, 256);
+        assert!(data.len() * STRING_BYTES_PER_INPUT_BYTE < MIN_STRING_BYTES);
+        let Value::Array(items) = decode(&data).unwrap() else {
+            panic!("not an array");
+        };
+        assert_eq!(items.len(), 256);
+        let data = shared_string(&string, 257);
+        assert!(data.len() * STRING_BYTES_PER_INPUT_BYTE < MIN_STRING_BYTES);
+        assert_eq!(decode(&data), Err(Error::TooManyStringBytes));
+    }
+
+    #[test]
+    fn resolve_follows_uids() {
+        let objects = [Value::from("$null"), Value::Int(7)];
+        assert_eq!(resolve(&objects, &Value::Uid(0)), None);
+        assert_eq!(resolve(&objects, &Value::Uid(1)), Some(&Value::Int(7)));
+        assert_eq!(resolve(&objects, &Value::Uid(2)), None);
+        assert_eq!(
+            resolve(&objects, &Value::Bool(true)),
+            Some(&Value::Bool(true))
+        );
     }
 
     fn value() -> impl Strategy<Value = Value<'static>> {

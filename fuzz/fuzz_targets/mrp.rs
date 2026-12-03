@@ -1,10 +1,12 @@
-//! MRP frames, envelopes and now-playing state.
+//! MRP frames, envelopes, now-playing state and the field text for logs.
 #![no_main]
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use ratv_mrp::proto::Command;
-use ratv_mrp::{NowPlayingState, PlaybackState, SubtitleState, VolumeState, artwork, frames};
+use ratv_mrp::{
+    Fields, NowPlayingState, PlaybackState, SubtitleState, VolumeState, artwork, frames,
+};
 
 fuzz_target!(|data: &[u8]| {
     let mut state = NowPlayingState::new();
@@ -14,6 +16,7 @@ fuzz_target!(|data: &[u8]| {
             return;
         };
         let _ = artwork(&env);
+        let _ = env.payload_bytes().map(|b| Fields(b).to_string());
         if volume.apply(&env).is_ok() {
             // Levels that are not finite are not taken, so the same message
             // again is no change. Other levels are limited to 0.0 to 1.0, and

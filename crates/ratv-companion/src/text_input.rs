@@ -45,14 +45,12 @@ pub fn session(msg: &Message<'_>) -> Result<Option<TextSession>, Error> {
 }
 
 /// Follows `path` from `$top`, resolving UID references into `$objects`.
+/// `None` if a field on the path is not set.
 fn archived<'v, 'a>(archive: &'v Value<'a>, path: &[&str]) -> Option<&'v Value<'a>> {
     let objects = archive.get("$objects")?.as_array()?;
     let mut element = archive.get("$top")?;
     for key in path {
-        element = element.get(key)?;
-        if let Value::Uid(i) = element {
-            element = objects.get(usize::try_from(*i).ok()?)?;
-        }
+        element = bplist::resolve(objects, element.get(key)?)?;
     }
     Some(element)
 }
@@ -178,6 +176,29 @@ mod tests {
         .encode()
     }
 
+    /// As [`start_archive`], with the text field set to `$null`.
+    fn null_text_archive() -> Vec<u8> {
+        Value::Dict(vec![
+            (
+                "$top".into(),
+                Value::Dict(vec![
+                    ("sessionUUID".into(), Value::Uid(1)),
+                    ("documentState".into(), Value::Uid(2)),
+                ]),
+            ),
+            (
+                "$objects".into(),
+                Value::Array(vec![
+                    Value::from("$null"),
+                    Value::Data(Cow::Borrowed(&UUID)),
+                    Value::Dict(vec![("docSt".into(), Value::Uid(3))]),
+                    Value::Dict(vec![("contextBeforeInput".into(), Value::Uid(0))]),
+                ]),
+            ),
+        ])
+        .encode()
+    }
+
     fn start_response(archive: Option<&[u8]>) -> Message<'static> {
         let mut out = Vec::new();
         Encoder::new(&mut out).dict(3, |e| {
@@ -203,6 +224,12 @@ mod tests {
 
         let a = start_archive(None);
         let s = session(&start_response(Some(&a))).unwrap().unwrap();
+        assert_eq!(s.text, "");
+
+        // `$null` means that the field has no text.
+        let a = null_text_archive();
+        let s = session(&start_response(Some(&a))).unwrap().unwrap();
+        assert_eq!(s.uuid, UUID);
         assert_eq!(s.text, "");
 
         assert_eq!(session(&start_response(None)).unwrap(), None);

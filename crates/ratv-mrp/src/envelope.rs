@@ -239,6 +239,17 @@ const fn to_i32(v: u64) -> i32 {
     v.cast_signed() as i32
 }
 
+/// Encodes `payload` and reads it back as one envelope.
+#[cfg(test)]
+pub(crate) fn test_envelope<P: Payload>(payload: &P, identifier: Option<&str>) -> Envelope {
+    let mut out = BytesMut::new();
+    encode(payload, identifier, &mut out);
+    let mut it = frames(out.freeze());
+    let env = it.next().unwrap().unwrap();
+    assert!(it.next().is_none());
+    env
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -247,12 +258,7 @@ mod tests {
     use super::*;
 
     fn roundtrip<P: Payload>(p: &P, id: Option<&str>) -> Envelope {
-        let mut out = BytesMut::new();
-        encode(p, id, &mut out);
-        let mut it = frames(out.freeze());
-        let env = it.next().unwrap().unwrap();
-        assert!(it.next().is_none());
-        env
+        test_envelope(p, id)
     }
 
     #[test]

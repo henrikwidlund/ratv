@@ -113,7 +113,7 @@ impl NowPlaying {
         let root = archive
             .get("$top")
             .and_then(|t| t.get("root"))
-            .and_then(|v| resolve(objects, v))
+            .and_then(|v| bplist::resolve(objects, v))
             .ok_or(INVALID)?;
 
         let mut changed = false;
@@ -211,32 +211,33 @@ impl NowPlaying {
             _ => Some(pos),
         }
     }
+
+    /// [`duration`](Self::duration) if it is above 0. Live content can
+    /// send 0.
+    #[must_use]
+    pub const fn known_duration(&self) -> Option<f64> {
+        match self.duration {
+            Some(d) if d > 0.0 => Some(d),
+            _ => None,
+        }
+    }
 }
 
 /// Value of `key` in an archived object.
 fn field<'v, 'a>(objects: &'v [P<'a>], obj: &'v P<'a>, key: &str) -> Option<&'v P<'a>> {
-    resolve(objects, obj.get(key)?)
-}
-
-/// Follows a UID. UID 0 is `$null`, which means the field is not sent.
-fn resolve<'v, 'a>(objects: &'v [P<'a>], v: &'v P<'a>) -> Option<&'v P<'a>> {
-    match *v {
-        P::Uid(0) => None,
-        P::Uid(i) => objects.get(usize::try_from(i).ok()?),
-        _ => Some(v),
-    }
+    bplist::resolve(objects, obj.get(key)?)
 }
 
 /// String, or archived `NSString`.
 fn string<'v>(objects: &'v [P<'_>], v: &'v P<'_>) -> Option<&'v str> {
     v.as_str()
-        .or_else(|| resolve(objects, v.get("NS.string")?)?.as_str())
+        .or_else(|| bplist::resolve(objects, v.get("NS.string")?)?.as_str())
 }
 
 /// Data, or archived `NSData`.
 fn bytes<'v>(objects: &'v [P<'_>], v: &'v P<'_>) -> Option<&'v [u8]> {
     v.as_bytes()
-        .or_else(|| resolve(objects, v.get("NS.data")?)?.as_bytes())
+        .or_else(|| bplist::resolve(objects, v.get("NS.data")?)?.as_bytes())
 }
 
 /// `None` if `v` is not finite. NaN is never equal to itself, so it would count
@@ -272,7 +273,7 @@ mod tests {
     use crate::message::encode;
 
     /// Builds an event like the device sends. `None` values are `$null`.
-    pub(crate) fn info_event(
+    fn info_event(
         state: Option<i64>,
         rate: Option<f64>,
         image: Option<&[u8]>,
@@ -344,6 +345,16 @@ mod tests {
 
     fn apply(np: &mut NowPlaying, raw: &[u8]) -> bool {
         np.apply(&Message::decode(raw).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn known_duration_is_above_zero() {
+        let mut np = NowPlaying::default();
+        assert_eq!(np.known_duration(), None);
+        for (duration, known) in [(0.0, None), (-1.0, None), (0.5, Some(0.5))] {
+            np.duration = Some(duration);
+            assert_eq!(np.known_duration(), known);
+        }
     }
 
     #[test]

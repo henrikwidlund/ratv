@@ -392,6 +392,12 @@ impl MediaControlFlags {
     pub const fn contains(self, flag: u32) -> bool {
         self.0 & flag == flag
     }
+
+    /// Returns true if no flag is set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 /// Launches an app by bundle id or opens a URL.
@@ -578,10 +584,7 @@ fn siri_info_enabled(info: &Value<'_>) -> Option<bool> {
 fn assistant_enabled(data: &[u8]) -> Option<bool> {
     let archive = bplist::decode(data).ok()?;
     let objects = archive.get("$objects")?.as_array()?;
-    let resolve = |v: &bplist::Value<'_>| match *v {
-        bplist::Value::Uid(i) => objects.get(usize::try_from(i).ok()?),
-        _ => None,
-    };
+    let resolve = |v| bplist::resolve(objects, v);
     let root = resolve(archive.get("$top")?.get("root")?)?;
     let backing = resolve(root.get("SVDAssistantEnabledCapabilityBacking")?)?;
     let status = resolve(backing.get("primitivesMap_AssistantEnabledCapability::supportStatus")?)?;
@@ -1339,6 +1342,9 @@ mod tests {
         };
         assert!(flags.contains(MediaControlFlags::PLAY | MediaControlFlags::VOLUME));
         assert!(!flags.contains(MediaControlFlags::REWIND));
+        assert!(!flags.is_empty());
+        assert!(MediaControlFlags(0).is_empty());
+        assert!(MediaControlFlags::default().is_empty());
 
         let raw = event("TVSystemStatus", |e| {
             e.dict(1, |e| {

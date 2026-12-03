@@ -78,16 +78,13 @@ pub(crate) const fn sniff(data: &[u8]) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use bytes::BytesMut;
-
     use super::*;
+    use crate::Payload;
+    use crate::envelope::test_envelope;
     use crate::proto::{ContentItem, ContentItemMetadata, PlaybackQueue};
-    use crate::{Payload, encode, frames};
 
     fn env<P: Payload>(p: &P) -> Envelope {
-        let mut out = BytesMut::new();
-        encode(p, Some("7"), &mut out);
-        frames(out.freeze()).next().unwrap().unwrap()
+        test_envelope(p, Some("7"))
     }
 
     fn reply(items: Vec<ContentItem>, location: Option<i32>) -> Envelope {

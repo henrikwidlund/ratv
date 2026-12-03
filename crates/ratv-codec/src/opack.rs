@@ -287,7 +287,8 @@ impl<'b> Encoder<'b> {
     }
 
     /// Writes an integer using the smallest encoding.
-    /// The device reads the bytes as signed, so the top bit of the last byte stays 0.
+    /// Some readers take the bytes as signed, so the top bit of the last byte stays 0.
+    /// Then the value is the same for signed and unsigned readers.
     /// Negative values keep their 64-bit pattern.
     pub fn int(&mut self, v: i64) -> &mut Self {
         if (0..0x28).contains(&v) {
@@ -310,6 +311,7 @@ impl<'b> Encoder<'b> {
     }
 
     /// Writes an integer with a fixed width of 1, 2, 4 or 8 bytes.
+    /// Only the low `width` bytes of `v` are written. Higher bytes are dropped.
     ///
     /// # Panics
     /// Panics if `width` is not 1, 2, 4 or 8.
@@ -484,7 +486,7 @@ pub fn decode(input: &[u8]) -> Result<Value<'_>, Error> {
 pub fn decode_prefix(input: &[u8]) -> Result<(Value<'_>, &[u8]), Error> {
     let mut d = Decoder {
         cur: Cursor { input, pos: 0 },
-        objects: Table::new(&[]),
+        objects: Table::new((&[], None)),
         seen: None,
     };
     let value = d.value(0)?;
@@ -493,8 +495,9 @@ pub fn decode_prefix(input: &[u8]) -> Result<(Value<'_>, &[u8]), Error> {
 
 struct Decoder<'a> {
     cur: Cursor<'a>,
-    // Encoded byte ranges of values in the object table.
-    objects: Table<&'a [u8]>,
+    // Values in the object table: the encoded bytes, and the text if the
+    // value is a string. A reference to a string does not check it again.
+    objects: Table<(&'a [u8], Option<&'a str>)>,
     // Same values as `objects`, once the table is large.
     seen: Option<HashSet<&'a [u8]>>,
 }
@@ -598,6 +601,7 @@ impl<'a> Cursor<'a> {
             0x06 => Value::Date(f64::from_le_bytes(
                 self.take(8)?.try_into().expect("8 bytes"),
             )),
+            // 1, 2 and 4 byte values are read as unsigned, as pyatv writes them.
             0x30..=0x33 => Value::Int(self.uint(1 << (tag & 0x0F))?.cast_signed()),
             0x34 => {
                 let bytes = self.take(16)?;
@@ -655,33 +659,41 @@ impl<'a> Decoder<'a> {
                 let value = self.cur.scalar(tag)?;
                 let span = &self.cur.input[start..self.cur.pos];
                 if span.len() > 1 {
-                    self.remember(span);
+                    let text = match value {
+                        Value::Str(Cow::Borrowed(s)) => Some(s),
+                        _ => None,
+                    };
+                    self.remember(span, text);
                 }
                 Ok(value)
             }
         }
     }
 
-    /// Adds `span` to the object table if it is not there yet.
-    fn remember(&mut self, span: &'a [u8]) {
+    /// Adds `span` to the object table if it is not there yet. `text` is the
+    /// decoded value if it is a string.
+    fn remember(&mut self, span: &'a [u8], text: Option<&'a str>) {
         let new = match &mut self.seen {
             Some(seen) => seen.insert(span),
-            None => !self.objects.iter().any(|s| s == span),
+            None => !self.objects.iter().any(|(s, _)| s == span),
         };
         if !new {
             return;
         }
-        self.objects.push(span);
+        self.objects.push((span, text));
         if self.seen.is_none() && self.objects.len() >= SET_FROM {
-            self.seen = Some(self.objects.iter().collect());
+            self.seen = Some(self.objects.iter().map(|(s, _)| s).collect());
         }
     }
 
     fn reference(&self, index: usize) -> Result<Value<'a>, Error> {
-        let span = self
+        let (span, text) = self
             .objects
             .get(index)
             .ok_or(Error::InvalidReference(index))?;
+        if let Some(s) = text {
+            return Ok(Value::Str(Cow::Borrowed(s)));
+        }
         // Table entries are always scalars.
         let mut cur = Cursor {
             input: span,
@@ -933,6 +945,43 @@ mod tests {
         let out = enc(&v);
         assert_eq!(out, hex("e3416141624163e14164a0a301"));
         assert_eq!(decode(&out).unwrap(), v);
+    }
+
+    #[test]
+    fn string_references_use_the_stored_text() {
+        // A long string and 1000 references to it.
+        let text = "x".repeat(1000);
+        let mut out = Vec::new();
+        Encoder::new(&mut out).array(1001, |e| {
+            for _ in 0..1001 {
+                e.str(&text);
+            }
+        });
+        assert_eq!(out.len(), 1 + 3 + 1000 + 1000 + 1);
+        let Value::Array(items) = decode(&out).unwrap() else {
+            panic!("not an array");
+        };
+        assert_eq!(items.len(), 1001);
+        // Each item borrows the one string in the input.
+        let first = items[0].as_str().unwrap();
+        assert_eq!(first, text);
+        assert!(
+            items
+                .iter()
+                .all(|v| matches!(v, Value::Str(Cow::Borrowed(s)) if std::ptr::eq(*s, first)))
+        );
+
+        let mut d = Decoder {
+            cur: Cursor {
+                input: &out,
+                pos: 0,
+            },
+            objects: Table::new((&[], None)),
+            seen: None,
+        };
+        d.value(0).unwrap();
+        assert_eq!(d.objects.len(), 1);
+        assert_eq!(d.objects.get(0).unwrap().1, Some(text.as_str()));
     }
 
     #[test]

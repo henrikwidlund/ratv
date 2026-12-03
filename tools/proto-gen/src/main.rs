@@ -98,7 +98,7 @@ fn main() {
                         .strip_suffix("Message")
                         .is_some_and(|t| name.eq_ignore_ascii_case(t))
             })
-            .map_or(0, |(_, v)| *v);
+            .map_or_else(|| panic!("no Type value for {ty}"), |(_, v)| *v);
         let _ = writeln!(table, "payload!({}, {tag}, {kind});", rust_name(ty));
     }
     fs::write(root.join("src/payloads.rs"), table).expect("write payloads");

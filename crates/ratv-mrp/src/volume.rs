@@ -254,15 +254,12 @@ fn update<T: PartialEq + Copy>(field: &mut Option<T>, value: Option<T>) -> bool 
 
 #[cfg(test)]
 mod tests {
-    use bytes::BytesMut;
-
     use super::*;
-    use crate::{Payload, encode, frames};
+    use crate::Payload;
+    use crate::envelope::test_envelope;
 
     fn env<P: Payload>(p: &P) -> Envelope {
-        let mut out = BytesMut::new();
-        encode(p, None, &mut out);
-        frames(out.freeze()).next().unwrap().unwrap()
+        test_envelope(p, None)
     }
 
     fn connected() -> VolumeState {

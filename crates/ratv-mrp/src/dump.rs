@@ -7,9 +7,9 @@ use ratv_codec::bplist::{self, Value as Plist};
 
 /// Nested messages deeper than this are shown as bytes.
 const MAX_DEPTH: u8 = 8;
-/// Fields after this many are not shown.
+/// Fields and plist items after this many are not shown.
 const MAX_FIELDS: usize = 256;
-/// Longer strings are shown as bytes.
+/// Longer strings are shown as their length.
 const MAX_STRING: usize = 128;
 
 /// Shows encoded protobuf fields as `{tag: value, ...}`.
@@ -17,6 +17,8 @@ const MAX_STRING: usize = 128;
 /// Strings are shown as text, nested messages as `{...}`, binary plists as
 /// `plist{...}` and other bytes as their length only, for example `bytes(120)`.
 /// Fixed 32-bit and 64-bit values are shown as `f32` and `f64`.
+/// Plist strings longer than 128 bytes are shown as their length, for example
+/// `string(300)`. Output stops with `...` after 256 fields and plist items.
 #[derive(Clone, Copy)]
 pub struct Fields<'a>(pub &'a [u8]);
 
@@ -89,8 +91,11 @@ fn valid(mut buf: &[u8], depth: u8) -> bool {
 
 /// Text without control characters, or `None`.
 fn text(v: &[u8]) -> Option<&str> {
+    if v.len() > MAX_STRING {
+        return None;
+    }
     let s = core::str::from_utf8(v).ok()?;
-    (v.len() <= MAX_STRING && !s.chars().any(char::is_control)).then_some(s)
+    (!s.chars().any(char::is_control)).then_some(s)
 }
 
 fn write_message(
@@ -119,12 +124,12 @@ fn write_message(
                 if let Some(s) = text(v) {
                     write!(f, "{s:?}")?;
                 } else if let Some(p) = v
-                    .starts_with(b"bplist00")
+                    .starts_with(b"bplist0")
                     .then(|| bplist::decode(v).ok())
                     .flatten()
                 {
                     f.write_str("plist")?;
-                    write_plist(f, &p)?;
+                    write_plist(f, &p, left)?;
                 } else if !v.is_empty() && valid(v, depth + 1) {
                     write_message(f, v, depth + 1, left)?;
                 } else {
@@ -136,13 +141,23 @@ fn write_message(
     f.write_str("}")
 }
 
-fn write_plist(f: &mut fmt::Formatter<'_>, value: &Plist<'_>) -> fmt::Result {
+/// Plist string, or its length if it is longer than [`MAX_STRING`].
+fn write_plist_string(f: &mut fmt::Formatter<'_>, v: &str) -> fmt::Result {
+    if v.len() > MAX_STRING {
+        write!(f, "string({})", v.len())
+    } else {
+        write!(f, "{v:?}")
+    }
+}
+
+/// `left` is the number of items that can still be shown.
+fn write_plist(f: &mut fmt::Formatter<'_>, value: &Plist<'_>, left: &mut usize) -> fmt::Result {
     match value {
         Plist::Bool(v) => write!(f, "{v}"),
         Plist::Int(v) => write!(f, "{v}"),
         Plist::Real(v) | Plist::Date(v) => write!(f, "{v:?}"),
         Plist::Data(v) => write!(f, "bytes({})", v.len()),
-        Plist::String(v) => write!(f, "{v:?}"),
+        Plist::String(v) => write_plist_string(f, v),
         Plist::Uid(v) => write!(f, "uid({v})"),
         Plist::Array(items) => {
             f.write_str("[")?;
@@ -150,7 +165,11 @@ fn write_plist(f: &mut fmt::Formatter<'_>, value: &Plist<'_>) -> fmt::Result {
                 if i > 0 {
                     f.write_str(", ")?;
                 }
-                write_plist(f, item)?;
+                if *left == 0 {
+                    return f.write_str("...]");
+                }
+                *left -= 1;
+                write_plist(f, item, left)?;
             }
             f.write_str("]")
         }
@@ -160,8 +179,13 @@ fn write_plist(f: &mut fmt::Formatter<'_>, value: &Plist<'_>) -> fmt::Result {
                 if i > 0 {
                     f.write_str(", ")?;
                 }
-                write!(f, "{key:?}: ")?;
-                write_plist(f, item)?;
+                if *left == 0 {
+                    return f.write_str("...}");
+                }
+                *left -= 1;
+                write_plist_string(f, key)?;
+                f.write_str(": ")?;
+                write_plist(f, item, left)?;
             }
             f.write_str("}")
         }
@@ -215,6 +239,43 @@ mod tests {
             Fields(&buf).to_string(),
             r#"{1: plist{"rate": 16000.0, "id": 1, "on": true, "data": bytes(2), "list": ["a", uid(3)]}}"#
         );
+    }
+
+    /// Field 1 with `plist` as its value.
+    fn plist_field(plist: &Plist<'_>) -> Vec<u8> {
+        let plist = plist.encode();
+        let mut buf = vec![0x0a];
+        prost::encoding::encode_varint(plist.len() as u64, &mut buf);
+        buf.extend_from_slice(&plist);
+        buf
+    }
+
+    #[test]
+    fn plist_limits() {
+        let long = "x".repeat(MAX_STRING + 1);
+        let buf = plist_field(&Plist::Array(vec![
+            Plist::String(long.as_str().into()),
+            Plist::Dict(vec![(long.as_str().into(), Plist::Int(1))]),
+        ]));
+        assert_eq!(
+            Fields(&buf).to_string(),
+            "{1: plist[string(129), {string(129): 1}]}"
+        );
+
+        // The field counts as one item.
+        let buf = plist_field(&Plist::Array(vec![Plist::Int(1); MAX_FIELDS + 1]));
+        let text = Fields(&buf).to_string();
+        assert!(text.ends_with(", ...]}"), "{text}");
+        assert_eq!(text.matches("1, ").count(), MAX_FIELDS - 1);
+    }
+
+    #[test]
+    fn plist_with_other_version_digit() {
+        let mut plist = Plist::Int(7).encode();
+        plist[7] = b'1';
+        let mut buf = vec![0x0a, u8::try_from(plist.len()).unwrap()];
+        buf.extend_from_slice(&plist);
+        assert_eq!(Fields(&buf).to_string(), "{1: plist7}");
     }
 
     #[test]

@@ -1,10 +1,83 @@
-//! Keyed archives in Companion events: now playing and Siri status.
+//! Keyed archives: now playing, Siri status and the text field in Companion
+//! events, and the info dictionary in MRP metadata.
 #![no_main]
 
+use bytes::{Bytes, BytesMut};
 use libfuzzer_sys::fuzz_target;
 use ratv_codec::opack::Encoder;
 use ratv_companion::message::{Event, Message};
 use ratv_companion::now_playing::NowPlaying;
+use ratv_companion::text_input;
+use ratv_mrp::proto::{
+    ContentItem, ContentItemMetadata, NowPlayingClient, PlaybackQueue, PlayerPath,
+    SetNowPlayingClientMessage, SetStateMessage, UpdateContentItemMessage,
+};
+use ratv_mrp::{NowPlayingState, Payload, frames};
+
+/// Applies `payload` to `state` as one MRP message.
+fn apply<P: Payload>(state: &mut NowPlayingState, payload: &P) {
+    let mut out = BytesMut::new();
+    ratv_mrp::encode(payload, None, &mut out);
+    for env in frames(out.freeze()) {
+        state.apply(&env.unwrap()).unwrap();
+    }
+}
+
+/// Reads `data` as the info dictionary of the current MRP item.
+fn mrp_info(data: &[u8]) {
+    let player_path = Some(PlayerPath {
+        client: Some(NowPlayingClient {
+            bundle_identifier: Some("app".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let item = |title: &str| ContentItem {
+        identifier: Some("item".into()),
+        metadata: Some(ContentItemMetadata {
+            title: Some(title.into()),
+            now_playing_info_data: Some(Bytes::copy_from_slice(data)),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut state = NowPlayingState::new();
+    apply(
+        &mut state,
+        &SetNowPlayingClientMessage {
+            client: player_path.as_ref().and_then(|p| p.client.clone()),
+        },
+    );
+    apply(
+        &mut state,
+        &SetStateMessage {
+            player_path: player_path.clone(),
+            playback_queue: Some(PlaybackQueue {
+                location: Some(0),
+                content_items: vec![item("a")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let first = state.now_playing();
+    assert_eq!(first.title.as_deref(), Some("a"));
+    // An update with the same dictionary changes only the title.
+    apply(
+        &mut state,
+        &UpdateContentItemMessage {
+            content_items: vec![item("b")],
+            player_path,
+        },
+    );
+    let second = state.now_playing();
+    assert_eq!(second.title.as_deref(), Some("b"));
+    assert_eq!(second.season, first.season);
+    assert_eq!(second.episode, first.episode);
+    assert_eq!(second.subtitle, first.subtitle);
+    assert_eq!(second.genre, first.genre);
+    assert_eq!(second.content_rating, first.content_rating);
+}
 
 fn event(id: &str, key: &str, data: &[u8], list: bool) -> Vec<u8> {
     let mut out = Vec::new();
@@ -122,4 +195,9 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(msg) = Message::decode(&raw) {
         let _ = Event::parse(&msg);
     }
+    let raw = event("_tiStart", "_tiD", data, false);
+    if let Ok(msg) = Message::decode(&raw) {
+        let _ = text_input::session(&msg);
+    }
+    mrp_info(data);
 });

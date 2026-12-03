@@ -293,6 +293,9 @@ pub fn set_volume(volume: f32, output_device_uid: &str) -> SetVolumeMessage {
 }
 
 /// Asks for the volume of an output device. The reply is `GetVolumeResultMessage`.
+///
+/// The reply has no UID, so [`VolumeState`](crate::VolumeState) takes it as the
+/// volume of the connected device. Ask only for that device.
 #[must_use]
 pub fn get_volume(output_device_uid: &str) -> GetVolumeMessage {
     GetVolumeMessage {
@@ -302,6 +305,9 @@ pub fn get_volume(output_device_uid: &str) -> GetVolumeMessage {
 
 /// Asks how the volume of an output device can be controlled.
 /// The reply is `GetVolumeControlCapabilitiesResultMessage`.
+///
+/// The reply has no UID, so [`VolumeState`](crate::VolumeState) takes it as the
+/// volume control of the connected device. Ask only for that device.
 #[must_use]
 pub fn get_volume_control_capabilities(
     output_device_uid: &str,
@@ -312,6 +318,9 @@ pub fn get_volume_control_capabilities(
 }
 
 /// Asks if an output device is muted. The reply is `GetVolumeMutedResultMessage`.
+///
+/// The reply has no UID, so [`VolumeState`](crate::VolumeState) takes it as the
+/// mute state of the connected device. Ask only for that device.
 #[must_use]
 pub fn get_volume_muted(output_device_uid: &str) -> GetVolumeMutedMessage {
     GetVolumeMutedMessage {
