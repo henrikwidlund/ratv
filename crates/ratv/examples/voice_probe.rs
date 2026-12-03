@@ -202,6 +202,38 @@ async fn set_recording(
     Ok(())
 }
 
+/// Sends the recording state and the audio while the Siri key is down.
+/// Returns false when an audio message could not be sent.
+async fn send_voice(
+    mrp: &ratv::mrp::Client,
+    options: &str,
+    packets: &[&[u8]],
+    format: Format,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let has = |name: &str| options.split(',').any(|o| o == name);
+    // Give the device time to ask for recording.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    set_recording(mrp, has("nostate"), RecordingState::Recording).await?;
+
+    println!("-> {} SEND_VOICE_INPUT messages", packets.len());
+    let mut interval = tokio::time::interval(Duration::from_millis(20));
+    for (i, packet) in packets.iter().enumerate() {
+        interval.tick().await;
+        let start = u32::try_from(i)? * FRAMES;
+        let msg = voice_input(packet, format, start, !has("noformat"));
+        if let Err(err) = mrp.send(&msg).await {
+            println!("   failed at message {i} of {}: {err}", packets.len());
+            return Ok(false);
+        }
+    }
+    // Sends are queued; wait to see if the device closes the connection.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    println!("   all sent, connected {}", mrp.is_connected());
+
+    set_recording(mrp, has("nostate"), RecordingState::NotRecording).await?;
+    Ok(true)
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -210,7 +242,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [c, i, p, o] => (c, i, p, o.as_str()),
         _ => return Err("usage: voice_probe <credentials file> <ip> <file> [options]".into()),
     };
-    let has = |name: &str| options.split(',').any(|o| o == name);
     let file = tokio::fs::read(path).await?;
     let is_caf = std::path::Path::new(path)
         .extension()
@@ -260,35 +291,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     siri(&tv, options, true).await?;
-    // Give the device time to ask for recording.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    set_recording(mrp, has("nostate"), RecordingState::Recording).await?;
-
-    println!("-> {} SEND_VOICE_INPUT messages", packets.len());
-    let mut interval = tokio::time::interval(Duration::from_millis(20));
-    for (i, packet) in packets.iter().enumerate() {
-        interval.tick().await;
-        let start = u32::try_from(i)? * FRAMES;
-        let msg = voice_input(packet, format, start, !has("noformat"));
-        if let Err(err) = mrp.send(&msg).await {
-            println!("   failed at message {i} of {}: {err}", packets.len());
-            // The Siri key is still down.
-            let _ = siri(&tv, options, false).await;
-            printer.abort();
-            tv.close().await?;
-            return Ok(());
+    // The Siri key is down: release it and close on every path.
+    let sent = send_voice(mrp, options, &packets, format).await;
+    let released = siri(&tv, options, false).await;
+    // A release error is returned only when all audio was sent.
+    let (all_sent, result) = match sent {
+        Ok(true) => (true, released),
+        failed => {
+            if let Err(err) = &released {
+                println!("   Siri release failed: {err}");
+            }
+            (false, failed.map(|_| ()))
         }
+    };
+    if all_sent && result.is_ok() {
+        println!("listening 8 s for the answer");
+        tokio::time::sleep(Duration::from_secs(8)).await;
     }
-    // Sends are queued; wait to see if the device closes the connection.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    println!("   all sent, connected {}", mrp.is_connected());
-
-    set_recording(mrp, has("nostate"), RecordingState::NotRecording).await?;
-    siri(&tv, options, false).await?;
-
-    println!("listening 8 s for the answer");
-    tokio::time::sleep(Duration::from_secs(8)).await;
     printer.abort();
-    tv.close().await?;
+    let closed = tv.close().await;
+    result?;
+    closed?;
     Ok(())
 }
