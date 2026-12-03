@@ -106,9 +106,10 @@ impl AwaitingM4 {
     /// Checks the device proof.
     pub fn handle_m4(self, msg: &[u8]) -> Result<Verified, Error> {
         let tlv = crate::expect_state(msg, 4)?;
-        let key = *self.srp.verify(required(&tlv, tag::PROOF)?)?;
+        let mut key = Zeroizing::new([0u8; 64]);
+        key.copy_from_slice(self.srp.verify(required(&tlv, tag::PROOF)?)?);
         Ok(Verified {
-            key: Zeroizing::new(key),
+            key,
             transient: self.transient,
         })
     }
@@ -144,7 +145,8 @@ impl Verified {
         self.transient
     }
 
-    /// Ends a transient pairing and returns the SRP session key.
+    /// Ends a transient pairing and returns the SRP session key. Use only
+    /// when [`is_transient`](Self::is_transient) is true.
     #[must_use]
     pub fn into_transient(self) -> SharedSecret {
         SharedSecret::new(self.key.as_ref())
@@ -160,18 +162,18 @@ impl Verified {
         let seed = Zeroizing::new(random_32(rng));
         let signing = SigningKey::from_bytes(&seed);
         let ltpk = signing.verifying_key().to_bytes();
-        let enc_key: [u8; 32] = hkdf_sha512(
+        let enc_key = Zeroizing::new(hkdf_sha512::<32>(
             label::PAIR_SETUP_ENCRYPT_SALT,
             label::PAIR_SETUP_ENCRYPT_INFO,
             self.key.as_ref(),
-        );
-        let x: [u8; 32] = hkdf_sha512(
+        ));
+        let x = Zeroizing::new(hkdf_sha512::<32>(
             label::PAIR_SETUP_CONTROLLER_SIGN_SALT,
             label::PAIR_SETUP_CONTROLLER_SIGN_INFO,
             self.key.as_ref(),
-        );
-        let mut info = Vec::with_capacity(64 + identity.id.len());
-        info.extend_from_slice(&x);
+        ));
+        let mut info = Zeroizing::new(Vec::with_capacity(64 + identity.id.len()));
+        info.extend_from_slice(x.as_ref());
         info.extend_from_slice(identity.id);
         info.extend_from_slice(&ltpk);
         let signature = signing.sign(&info).to_bytes();
@@ -190,7 +192,7 @@ impl Verified {
             .item(tag::ENCRYPTED_DATA, &sub)
             .finish();
         let next = AwaitingM6 {
-            enc_key: Zeroizing::new(enc_key),
+            enc_key,
             srp_key: self.key,
             seed,
             client_id: identity.id.to_vec(),
@@ -228,13 +230,13 @@ impl AwaitingM6 {
         let signature = Signature::from_slice(required(&sub, tag::SIGNATURE)?)
             .map_err(|_| Error::BadSignature)?;
 
-        let x: [u8; 32] = hkdf_sha512(
+        let x = Zeroizing::new(hkdf_sha512::<32>(
             label::PAIR_SETUP_ACCESSORY_SIGN_SALT,
             label::PAIR_SETUP_ACCESSORY_SIGN_INFO,
             self.srp_key.as_ref(),
-        );
-        let mut info = Vec::with_capacity(64 + accessory_id.len());
-        info.extend_from_slice(&x);
+        ));
+        let mut info = Zeroizing::new(Vec::with_capacity(64 + accessory_id.len()));
+        info.extend_from_slice(x.as_ref());
         info.extend_from_slice(accessory_id);
         info.extend_from_slice(&ltpk);
         VerifyingKey::from_bytes(&ltpk)

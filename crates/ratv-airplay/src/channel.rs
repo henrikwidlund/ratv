@@ -1,3 +1,5 @@
+use core::fmt;
+
 use bytes::BytesMut;
 
 use crate::http::{self, Message, ParseState};
@@ -7,7 +9,7 @@ use crate::{Error, FrameCipher};
 ///
 /// Write received bytes into [`Channel::receive_buffer`], read messages with
 /// [`Channel::poll_message`], and send the bytes from [`Channel::take_transmit`].
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Channel {
     cipher: Option<FrameCipher>,
     rx: BytesMut,
@@ -16,6 +18,19 @@ pub struct Channel {
     scratch: BytesMut,
     /// Parse state of the buffer that holds the plain text.
     parse: ParseState,
+}
+
+/// Shows buffer lengths only: the buffers can hold plain text.
+impl fmt::Debug for Channel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Channel")
+            .field("encrypted", &self.cipher.is_some())
+            .field("rx_len", &self.rx.len())
+            .field("plain_len", &self.plain.len())
+            .field("tx_len", &self.tx.len())
+            .field("parse", &self.parse)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Channel {
@@ -154,6 +169,18 @@ mod tests {
         let m = b.poll_message().unwrap().unwrap();
         assert_eq!(m.uri(), Some("/info"));
         assert!(b.poll_message().unwrap().is_none());
+    }
+
+    #[test]
+    fn debug_shows_no_buffer_content() {
+        let mut a = Channel::new();
+        a.send_request("GET", "/SECRET-OUT", "HTTP/1.1", &[], b"");
+        a.receive_buffer(9).extend_from_slice(b"SECRET-IN");
+        let text = format!("{a:?}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("83, 69, 67"), "{text}");
+        assert!(text.contains("rx_len: 9"), "{text}");
+        assert!(text.contains("encrypted: false"), "{text}");
     }
 
     #[test]

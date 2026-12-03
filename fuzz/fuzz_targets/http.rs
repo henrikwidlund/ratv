@@ -4,7 +4,7 @@
 //! `MAX_HEAD_LEN`. Bit 0 turns on encryption: the rest, with the long line of
 //! bit 1, is encrypted before it is fed. The other bits are not used. The
 //! messages and the error must be the same when the input comes in chunks as
-//! when it comes in one piece.
+//! when it comes in one piece. Each message is also read as an RTSP response.
 #![no_main]
 
 mod chunks;
@@ -12,7 +12,7 @@ mod chunks;
 use bytes::BytesMut;
 use libfuzzer_sys::fuzz_target;
 use ratv_airplay::http::{MAX_HEAD_LEN, Message};
-use ratv_airplay::{Channel, Error, FrameCipher};
+use ratv_airplay::{Channel, Error, FrameCipher, rtsp};
 
 /// Keys of the sender. The receiver uses them the other way around.
 const KEY_A: [u8; 32] = [1; 32];
@@ -73,5 +73,12 @@ fuzz_target!(|data: &[u8]| {
     chunks::check(&mut channel(), sizes, input, &whole);
     for m in &whole.items {
         let _ = (m.status(), m.method(), m.uri(), m.body());
+        let _ = (m.is_response(), m.protocol(), m.header("CSeq"), m.cseq());
+        let _ = m.headers().count();
+        let _ = (
+            rtsp::check(m),
+            rtsp::event_port(m),
+            rtsp::data_stream_port(m),
+        );
     }
 });

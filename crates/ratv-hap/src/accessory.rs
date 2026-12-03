@@ -218,33 +218,19 @@ impl PairVerifyServer {
             Some(1) => {
                 let client_public = required_32(&tlv, tag::PUBLIC_KEY)?;
                 let own_public = PublicKey::from(&self.secret);
-                let shared = SharedSecret::new(
-                    self.secret
-                        .diffie_hellman(&PublicKey::from(client_public))
-                        .as_bytes(),
-                );
-                let key: [u8; 32] = hkdf_sha512(
-                    label::PAIR_VERIFY_ENCRYPT_SALT,
-                    label::PAIR_VERIFY_ENCRYPT_INFO,
-                    shared.as_bytes(),
-                );
                 let info = [own_public.as_bytes(), &self.id[..], &client_public].concat();
                 let signature = self.signing.sign(&info).to_bytes();
-                let mut sub = Writer::new()
+                let sub = Writer::new()
                     .item(tag::IDENTIFIER, &self.id)
                     .item(tag::SIGNATURE, &signature)
                     .finish();
-                seal_message(&key, label::PV_MSG02, &mut sub);
+                let (msg, shared, key) = sealed_m2(&self.secret, &client_public, sub);
                 self.state = Some(VerifyState {
                     shared,
                     key,
                     client_public,
                 });
-                Ok(Writer::new()
-                    .byte(tag::STATE, 2)
-                    .item(tag::PUBLIC_KEY, own_public.as_bytes())
-                    .item(tag::ENCRYPTED_DATA, &sub)
-                    .finish())
+                Ok(msg)
             }
             Some(3) => {
                 let st = self.state.take().ok_or(Error::UnexpectedState {
@@ -274,6 +260,41 @@ impl PairVerifyServer {
             got => Err(Error::UnexpectedState { expected: 1, got }),
         }
     }
+}
+
+/// Builds a pair-verify M2 with `sub` as the content of the encrypted
+/// part. Returns the message, the shared secret and the message key.
+fn sealed_m2(
+    secret: &StaticSecret,
+    client_public: &[u8; 32],
+    mut sub: Vec<u8>,
+) -> (Vec<u8>, SharedSecret, [u8; 32]) {
+    let shared = SharedSecret::new(
+        secret
+            .diffie_hellman(&PublicKey::from(*client_public))
+            .as_bytes(),
+    );
+    let key: [u8; 32] = hkdf_sha512(
+        label::PAIR_VERIFY_ENCRYPT_SALT,
+        label::PAIR_VERIFY_ENCRYPT_INFO,
+        shared.as_bytes(),
+    );
+    seal_message(&key, label::PV_MSG02, &mut sub);
+    let msg = Writer::new()
+        .byte(tag::STATE, 2)
+        .item(tag::PUBLIC_KEY, PublicKey::from(secret).as_bytes())
+        .item(tag::ENCRYPTED_DATA, &sub)
+        .finish();
+    (msg, shared, key)
+}
+
+/// Builds a pair-verify M2 for the client key in `m1`. The encrypted part
+/// holds `sub` as it is, so a test can send any content in it. `ephemeral`
+/// is the device key for this exchange.
+pub fn pair_verify_m2(ephemeral: [u8; 32], m1: &[u8], sub: &[u8]) -> Result<Vec<u8>, Error> {
+    let tlv = crate::expect_state(m1, 1)?;
+    let client_public = required_32(&tlv, tag::PUBLIC_KEY)?;
+    Ok(sealed_m2(&StaticSecret::from(ephemeral), &client_public, sub.to_vec()).0)
 }
 
 /// Deterministic generator for tests. Not secure.
@@ -477,6 +498,31 @@ mod tests {
         assert_eq!(
             st.handle_m2(&device.handle(&m1).unwrap()).unwrap_err(),
             Error::UnknownAccessory
+        );
+    }
+
+    #[test]
+    fn pair_verify_m2_holds_the_given_content() {
+        let mut rng = TestRng(8);
+        let creds = pair(&mut server(), &mut rng);
+        // The client can open the message and reads the content.
+        let (m1, st) = pair_verify::start(&creds, &mut rng);
+        let m2 = pair_verify_m2([0x33; 32], &m1, &[]).unwrap();
+        assert_eq!(
+            st.handle_m2(&m2).unwrap_err(),
+            Error::MissingField(tag::IDENTIFIER)
+        );
+        let (m1, st) = pair_verify::start(&creds, &mut rng);
+        let sub = Writer::new().item(tag::IDENTIFIER, b"other").finish();
+        let m2 = pair_verify_m2([0x33; 32], &m1, &sub).unwrap();
+        assert_eq!(st.handle_m2(&m2).unwrap_err(), Error::UnknownAccessory);
+        // M1 must be a pair-verify M1.
+        assert_eq!(
+            pair_verify_m2([0x33; 32], &[], &[]).unwrap_err(),
+            Error::UnexpectedState {
+                expected: 1,
+                got: None
+            }
         );
     }
 

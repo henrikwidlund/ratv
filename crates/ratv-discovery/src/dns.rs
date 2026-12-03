@@ -57,6 +57,24 @@ impl Query {
     /// Adds a question of class IN.
     pub fn question(&mut self, name: &str, ty: RecordType) -> &mut Self {
         write_name(&mut self.buf, name);
+        self.end_question(ty)
+    }
+
+    /// Adds a question of class IN for a service instance. `instance` is
+    /// written as one label, so it can contain dots. `service` is split at
+    /// dots.
+    pub(crate) fn instance_question(
+        &mut self,
+        instance: &str,
+        service: &str,
+        ty: RecordType,
+    ) -> &mut Self {
+        write_label(&mut self.buf, instance);
+        write_name(&mut self.buf, service);
+        self.end_question(ty)
+    }
+
+    fn end_question(&mut self, ty: RecordType) -> &mut Self {
         self.buf.extend_from_slice(&ty.0.to_be_bytes());
         self.buf.extend_from_slice(&1u16.to_be_bytes());
         self.count += 1;
@@ -72,17 +90,23 @@ impl Query {
 }
 
 /// Writes `name` as uncompressed labels. A trailing dot is optional.
+/// Labels longer than 63 bytes are cut.
 pub fn write_name(out: &mut Vec<u8>, name: &str) {
     for label in name
         .trim_end_matches('.')
         .split('.')
         .filter(|l| !l.is_empty())
     {
-        let bytes = &label.as_bytes()[..label.len().min(63)];
-        out.push(bytes.len() as u8);
-        out.extend_from_slice(bytes);
+        write_label(out, label);
     }
     out.push(0);
+}
+
+/// Writes one label. A label longer than 63 bytes is cut.
+fn write_label(out: &mut Vec<u8>, label: &str) {
+    let bytes = &label.as_bytes()[..label.len().min(63)];
+    out.push(bytes.len() as u8);
+    out.extend_from_slice(bytes);
 }
 
 /// Record data.
@@ -232,7 +256,13 @@ impl Response {
         Self { buf, count: 0 }
     }
 
-    fn record(&mut self, name: &str, ty: RecordType, ttl: u32, data: &[u8]) -> &mut Self {
+    pub(crate) fn record(
+        &mut self,
+        name: &str,
+        ty: RecordType,
+        ttl: u32,
+        data: &[u8],
+    ) -> &mut Self {
         write_name(&mut self.buf, name);
         self.buf.extend_from_slice(&ty.0.to_be_bytes());
         self.buf.extend_from_slice(&1u16.to_be_bytes());
@@ -302,6 +332,46 @@ mod tests {
         assert_eq!(&msg[msg.len() - 4..], &[0, 12, 0, 1]);
         // A query has no records.
         assert_eq!(parse(&msg).unwrap(), []);
+    }
+
+    #[test]
+    fn instance_question_keeps_dots_in_one_label() {
+        let mut q = Query::new();
+        q.instance_question("Apt. 3", "_airplay._tcp.local", RecordType::SRV);
+        let msg = q.finish();
+        assert_eq!(msg[4..6], [0, 1]);
+        assert_eq!(
+            &msg[12..],
+            b"\x06Apt. 3\x08_airplay\x04_tcp\x05local\x00\x00\x21\x00\x01"
+        );
+    }
+
+    #[test]
+    fn long_label_is_cut() {
+        let mut out = Vec::new();
+        write_name(&mut out, &format!("{}.local", "a".repeat(70)));
+        assert_eq!(out[0], 63);
+        assert_eq!(&out[64..], b"\x05local\x00");
+    }
+
+    #[test]
+    fn label_of_63_bytes_is_kept_and_64_is_cut() {
+        for (len, written) in [(63, 63), (64, 63)] {
+            let mut out = Vec::new();
+            write_name(&mut out, &format!("{}.local", "a".repeat(len)));
+            assert_eq!(usize::from(out[0]), written);
+            assert_eq!(&out[1 + written..], b"\x05local\x00");
+
+            let mut q = Query::new();
+            q.instance_question(&"b".repeat(len), "_airplay._tcp.local", RecordType::TXT);
+            let msg = q.finish();
+            assert_eq!(usize::from(msg[12]), written);
+            assert_eq!(&msg[13..13 + written], "b".repeat(written).as_bytes());
+            assert_eq!(
+                &msg[13 + written..],
+                b"\x08_airplay\x04_tcp\x05local\x00\x00\x10\x00\x01"
+            );
+        }
     }
 
     #[test]

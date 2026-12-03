@@ -9,6 +9,7 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use ratv_codec::tlv8::{Tlv8, Writer, tag};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 use crate::cipher::{open_message, seal_message};
 use crate::kdf::{hkdf_sha512, label};
@@ -20,7 +21,8 @@ pub fn start<'c>(
     credentials: &'c Credentials,
     rng: &mut impl CryptoRng,
 ) -> (Vec<u8>, AwaitingM2<'c>) {
-    let secret = StaticSecret::from(random_32(rng));
+    let seed = Zeroizing::new(random_32(rng));
+    let secret = StaticSecret::from(*seed);
     let public = PublicKey::from(&secret);
     let msg = Writer::with_capacity(37)
         .byte(tag::STATE, 1)
@@ -59,11 +61,11 @@ impl AwaitingM2<'_> {
             return Err(Error::InvalidPublicKey);
         }
         let shared = SharedSecret::new(shared.as_bytes());
-        let key: [u8; 32] = hkdf_sha512(
+        let key = Zeroizing::new(hkdf_sha512::<32>(
             label::PAIR_VERIFY_ENCRYPT_SALT,
             label::PAIR_VERIFY_ENCRYPT_INFO,
             shared.as_bytes(),
-        );
+        ));
 
         let plain = open_message(&key, label::PV_MSG02, required(&tlv, tag::ENCRYPTED_DATA)?)?;
         let sub = Tlv8::decode(&plain)?;

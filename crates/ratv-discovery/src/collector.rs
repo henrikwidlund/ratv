@@ -293,7 +293,8 @@ impl Collector {
     /// [`Address::scope_id`]). The port is not used. A device uses only the
     /// source of its first service, in order of the instance name, ASCII
     /// case ignored. An unspecified, multicast or IPv4 broadcast `source` is
-    /// not used as an address; its scope id is still used.
+    /// not used as an address; its scope id is still used. Records with TTL 0
+    /// are not used.
     pub fn add(&mut self, msg: &[u8], source: Option<SocketAddr>) -> Result<(), dns::Error> {
         let scope_id = match source {
             Some(SocketAddr::V6(a)) => a.scope_id(),
@@ -303,6 +304,10 @@ impl Collector {
             .map(|a| Address::scoped(a.ip().to_canonical(), scope_id))
             .filter(|a| usable(a.ip));
         for record in dns::parse(msg)? {
+            // TTL 0 means that the device removed the record.
+            if record.ttl == 0 {
+                continue;
+            }
             match record.data {
                 RData::Ptr(instance) if record.ty == RecordType::PTR => {
                     if ServiceKind::split(&instance).is_some() {
@@ -366,7 +371,15 @@ impl Collector {
         let mut q = dns::Query::new();
         let mut any = false;
         for (name, ty) in self.missing() {
-            q.question(name, ty);
+            // The instance label can contain dots, so it is written as one label.
+            match ServiceKind::split(name) {
+                Some((kind, label)) if ty != RecordType::A => {
+                    q.instance_question(label, kind.service_name(), ty);
+                }
+                _ => {
+                    q.question(name, ty);
+                }
+            }
             any = true;
         }
         any.then(|| q.finish())
@@ -715,6 +728,82 @@ mod tests {
         assert!(c.follow_up_query().is_none());
         assert!(c.is_complete());
         assert_eq!(c.complete_devices(), c.devices());
+    }
+
+    #[test]
+    fn follow_up_keeps_dots_in_instance_label() {
+        let instance = "Apt. 3._airplay._tcp.local";
+        let mut r = Response::new();
+        r.ptr("_airplay._tcp.local", instance);
+        let mut c = Collector::new();
+        c.add(&r.finish(), None).unwrap();
+        let q = c.follow_up_query().unwrap();
+        assert_eq!(q[4..6], [0, 2]);
+        let name = b"\x06apt. 3\x08_airplay\x04_tcp\x05local\x00";
+        let mut want = Vec::new();
+        for ty in [RecordType::SRV, RecordType::TXT] {
+            want.extend_from_slice(name);
+            want.extend_from_slice(&ty.0.to_be_bytes());
+            want.extend_from_slice(&[0, 1]);
+        }
+        assert_eq!(q[12..], want);
+
+        // The host name of the A question is split at dots.
+        let mut r = Response::new();
+        r.srv(instance, 7000, HOST).txt(instance, &[]);
+        c.add(&r.finish(), None).unwrap();
+        let q = c.follow_up_query().unwrap();
+        assert_eq!(q[4..6], [0, 1]);
+        let mut want = Vec::new();
+        dns::write_name(&mut want, &HOST.to_ascii_lowercase());
+        want.extend_from_slice(&[0, 1, 0, 1]);
+        assert_eq!(q[12..], want);
+        assert_eq!(c.devices()[0].name(), "Apt. 3");
+    }
+
+    #[test]
+    fn ttl_zero_records_not_used() {
+        let mut target = Vec::new();
+        dns::write_name(&mut target, AP);
+        let mut r = Response::new();
+        r.record("_airplay._tcp.local", RecordType::PTR, 0, &target)
+            .record(HOST, RecordType::A, 0, &[10, 0, 0, 9]);
+        let mut c = Collector::new();
+        c.add(&r.finish(), None).unwrap();
+        assert!(c.follow_up_query().is_none());
+        assert!(!c.is_complete());
+        assert_eq!(c.devices(), []);
+
+        // One packet with a PTR record that is used, and SRV, TXT, A and
+        // AAAA records with TTL 0 that are not.
+        let mut srv = vec![0, 0, 0, 0, 0x1B, 0x58];
+        dns::write_name(&mut srv, HOST);
+        let mut r = Response::new();
+        r.record("_airplay._tcp.local", RecordType::PTR, 1, &target)
+            .record(AP, RecordType::SRV, 0, &srv)
+            .record(AP, RecordType::TXT, 0, b"\x0adeviceid=1")
+            .record(HOST, RecordType::A, 0, &[10, 0, 0, 9])
+            .record(HOST, RecordType::AAAA, 0, &[0xFD; 16]);
+        c.add(&r.finish(), None).unwrap();
+        assert!(!c.is_complete());
+        // SRV and TXT are still missing.
+        let q = c.follow_up_query().unwrap();
+        assert_eq!(q[4..6], [0, 2]);
+
+        // The same records with a TTL above 0 are used.
+        let mut r = Response::new();
+        r.record(AP, RecordType::SRV, 1, &srv)
+            .record(AP, RecordType::TXT, 1, b"\x0adeviceid=1")
+            .record(HOST, RecordType::A, 1, &[10, 0, 0, 2])
+            .record(HOST, RecordType::A, 0, &[10, 0, 0, 9]);
+        c.add(&r.finish(), None).unwrap();
+        assert!(c.is_complete());
+        let devices = c.devices();
+        assert_eq!(
+            devices[0].addresses,
+            [Address::from("10.0.0.2".parse::<IpAddr>().unwrap())]
+        );
+        assert_eq!(devices[0].identifier(), Some("1"));
     }
 
     #[test]

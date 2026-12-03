@@ -90,16 +90,17 @@ fn pad(v: &U3072) -> [u8; GROUP_LEN] {
 }
 
 // K = H(S), with `S` not padded.
-fn session_key(s: &U3072) -> [u8; 64] {
+fn session_key(s: &U3072) -> Zeroizing<[u8; 64]> {
     let bytes = Zeroizing::new(pad(s));
     let start = bytes.iter().position(|&b| b != 0).unwrap_or(GROUP_LEN);
-    hash(&[&bytes[start..]])
+    Zeroizing::new(hash(&[&bytes[start..]]))
 }
 
 // x = H(salt | H(username ":" password))
 fn private_x(salt: &[u8], password: &[u8]) -> Zeroizing<U512> {
-    let inner = hash(&[USERNAME, b":", password]);
-    Zeroizing::new(U512::from_be_slice(&hash(&[salt, &inner])))
+    let inner = Zeroizing::new(hash(&[USERNAME, b":", password]));
+    let outer = Zeroizing::new(hash(&[salt, inner.as_ref()]));
+    Zeroizing::new(U512::from_be_slice(outer.as_ref()))
 }
 
 /// Reads a public value from the other side. Fails if it is 0 mod `N`.
@@ -156,12 +157,12 @@ impl SrpClient {
             return Err(Error::InvalidSrpParameters);
         }
         let x = private_x(salt, password);
-        let base = b - grp.k * grp.g.pow(&*x);
+        let base = Zeroizing::new(b - grp.k * grp.g.pow(&*x));
         // a + u * x is below 2^1025, so it fits without overflow.
-        let ux: U1024 = u.concatenating_mul(&*x);
+        let ux: Zeroizing<U1024> = Zeroizing::new(u.concatenating_mul(&*x));
         let exp = Zeroizing::new(ux.resize::<{ U1280::LIMBS }>().wrapping_add(&a.resize()));
         let s = Zeroizing::new(base.pow(&*exp).retrieve());
-        let key = Zeroizing::new(session_key(&s));
+        let key = session_key(&s);
         let (m1, m2) = proofs(&a_pub, &b_pad, salt, &key);
         Ok(Self { a_pub, m1, m2, key })
     }
@@ -229,7 +230,7 @@ impl SrpServer {
         let key = session_key(&s);
         let (m1, m2) = proofs(&a_pad, &self.b_pub, &self.salt, &key);
         if bool::from(m1.ct_eq(client_proof)) {
-            Ok((m2, key))
+            Ok((m2, *key))
         } else {
             Err(Error::BadProof)
         }

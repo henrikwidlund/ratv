@@ -35,7 +35,8 @@ const KEY_B: [u8; 32] = [2; 32];
 /// Size of one encrypted reply: frame length, header and tag.
 const REPLY_LEN: usize = 2 + HEADER_LEN + TAG_LEN;
 
-/// Plist start of `{"params": {"data": ...}}` up to the data object.
+/// Plist start of `{"params": {"data": ...}}` up to the data object. Same as
+/// `PAYLOAD_START` in `crates/ratv-airplay/src/datastream.rs`.
 const PAYLOAD_START: &[u8] = b"bplist00\xD1\x01\x02\x56params\xD1\x03\x04\x54data";
 
 /// Message with a header of `kind` and `payload`.

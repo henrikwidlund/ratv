@@ -8,8 +8,8 @@ pub enum Error {
     /// Message head is larger than [`http::MAX_HEAD_LEN`](crate::http::MAX_HEAD_LEN).
     #[error("message head too large")]
     HeadTooLarge,
-    /// Body or frame is larger than the allowed size.
-    #[error("message too large: {0} bytes")]
+    /// Body or data stream message size is outside the allowed range.
+    #[error("invalid message size: {0} bytes")]
     TooLarge(usize),
     /// Decryption failed.
     #[error(transparent)]

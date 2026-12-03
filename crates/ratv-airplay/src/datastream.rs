@@ -14,6 +14,8 @@
 //! where `data` holds length-prefixed MRP messages. Every `sync` is answered
 //! with an empty `rply` with the same sequence number.
 
+use core::fmt;
+
 use bytes::{Bytes, BytesMut};
 use ratv_codec::bplist::{self, Value};
 
@@ -30,7 +32,6 @@ const REPLY: &[u8; 12] = b"rply\0\0\0\0\0\0\0\0";
 const COMMAND: &[u8; 4] = b"comm";
 
 /// Data stream connection state.
-#[derive(Debug)]
 pub struct DataStream {
     cipher: FrameCipher,
     seqno: u64,
@@ -38,6 +39,18 @@ pub struct DataStream {
     plain: BytesMut,
     tx: BytesMut,
     scratch: Vec<u8>,
+}
+
+/// Shows buffer lengths only: the buffers can hold plain text.
+impl fmt::Debug for DataStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataStream")
+            .field("seqno", &self.seqno)
+            .field("rx_len", &self.rx.len())
+            .field("plain_len", &self.plain.len())
+            .field("tx_len", &self.tx.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl DataStream {
@@ -63,6 +76,10 @@ impl DataStream {
 
     /// Queues MRP messages. `messages` holds one or more length-prefixed
     /// `ProtocolMessage`s. Does nothing if `messages` is empty.
+    ///
+    /// # Panics
+    /// Panics if the message with its header and plist is larger than
+    /// `u32::MAX` bytes.
     pub fn send(&mut self, messages: &[u8]) {
         if messages.is_empty() {
             return;
@@ -426,6 +443,18 @@ mod tests {
         deliver(&mut device, &mut client);
         assert!(client.poll().unwrap().is_none());
         assert!(!client.has_transmit());
+    }
+
+    #[test]
+    fn debug_shows_no_buffer_content() {
+        let (mut client, _) = pair();
+        client.send(b"SECRET-OUT");
+        client.receive_buffer(9).extend_from_slice(b"SECRET-IN");
+        let text = format!("{client:?}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("83, 69, 67"), "{text}");
+        assert!(text.contains("rx_len: 9"), "{text}");
+        assert!(text.contains("seqno: 4294967302"), "{text}");
     }
 
     #[test]

@@ -11,7 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 bytes = "1"
 ratv-codec = { path = "../crates/ratv-codec" }
-ratv-hap = { path = "../crates/ratv-hap" }
+ratv-hap = { path = "../crates/ratv-hap", features = ["accessory"] }
 ratv-companion = { path = "../crates/ratv-companion" }
 ratv-airplay = { path = "../crates/ratv-airplay" }
 ratv-mrp = { path = "../crates/ratv-mrp" }
@@ -93,6 +93,13 @@ bench = false
 [[bin]]
 name = "datastream"
 path = "fuzz_targets/datastream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hap"
+path = "fuzz_targets/hap.rs"
 test = false
 doc = false
 bench = false

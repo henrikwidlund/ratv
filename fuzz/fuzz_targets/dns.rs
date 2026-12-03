@@ -18,7 +18,9 @@ fn rank(a: &Address) -> u8 {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let _ = dns::parse(data);
+    for record in dns::parse(data).into_iter().flatten() {
+        let _ = (&record.name, record.ty, record.ttl, &record.data);
+    }
     let ll = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     let link = |scope| Some(SocketAddr::V6(SocketAddrV6::new(ll, 5353, 0, scope)));
     let v4 = Some(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 5353)));
@@ -83,7 +85,11 @@ fuzz_target!(|data: &[u8]| {
                 continue 'pairs;
             }
         }
-        let _ = (c.follow_up_query(), c.is_complete());
+        let _ = c.is_complete();
+        // A follow-up query has questions only, and each label fits.
+        if let Some(q) = c.follow_up_query() {
+            assert!(matches!(dns::parse(&q).as_deref(), Ok([])));
+        }
         // A complete device always has an address.
         assert!(c.complete_devices().iter().all(|d| !d.addresses.is_empty()));
         for device in c.devices().iter().chain(&c.complete_devices()) {

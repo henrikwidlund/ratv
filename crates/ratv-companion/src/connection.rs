@@ -1,3 +1,5 @@
+use core::fmt;
+
 use bytes::{Buf, BytesMut};
 use ratv_hap::SharedSecret;
 use ratv_hap::cipher::{NonceLayout, SessionCipher, TAG_LEN};
@@ -22,12 +24,23 @@ const READ_INFO: &[u8] = b"ServerEncrypt-main";
 /// It does no IO. Pass received bytes to [`Connection::receive`], read frames
 /// with [`Connection::poll_frame`], queue frames with [`Connection::send`] and
 /// write the bytes from [`Connection::take_transmit`] to the socket.
-#[derive(Debug)]
 pub struct Connection {
     rx: BytesMut,
     tx: BytesMut,
     cipher: Option<SessionCipher>,
     max_frame_len: usize,
+}
+
+/// Shows buffer lengths only: the buffers can hold plain text.
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("rx_len", &self.rx.len())
+            .field("tx_len", &self.tx.len())
+            .field("encrypted", &self.cipher.is_some())
+            .field("max_frame_len", &self.max_frame_len)
+            .finish()
+    }
 }
 
 impl Default for Connection {
@@ -117,8 +130,14 @@ impl Connection {
     }
 
     /// Queues a frame for sending, encrypting it when encryption is on.
-    /// `payload` must not be longer than [`MAX_MESSAGE_LEN`].
+    ///
+    /// # Panics
+    /// Panics if `payload` is longer than [`MAX_MESSAGE_LEN`].
     pub fn send(&mut self, ty: FrameType, payload: &[u8]) {
+        assert!(
+            payload.len() <= MAX_MESSAGE_LEN,
+            "payload longer than MAX_MESSAGE_LEN"
+        );
         let tag_len = if self.cipher.is_some() { TAG_LEN } else { 0 };
         let hdr = header(ty, payload.len() + tag_len);
         self.tx.reserve(HEADER_LEN + payload.len() + tag_len);
@@ -271,6 +290,35 @@ mod tests {
         let mut c = Connection::default();
         c.receive(&[8, 0x20, 0, 0]);
         assert_eq!(c.poll_frame(), Err(Error::FrameTooLarge(0x20_0000)));
+    }
+
+    #[test]
+    #[should_panic(expected = "payload longer than MAX_MESSAGE_LEN")]
+    fn send_rejects_too_long_payload() {
+        Connection::new().send(FrameType::U_OPACK, &vec![0; MAX_MESSAGE_LEN + 1]);
+    }
+
+    #[test]
+    fn send_takes_longest_payload() {
+        let mut c = Connection::new();
+        c.enable_encryption(&test_secret());
+        c.send(FrameType::E_OPACK, &vec![0; MAX_MESSAGE_LEN]);
+        let bytes = c.take_transmit();
+        assert_eq!(bytes[..4], [8, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(bytes.len(), HEADER_LEN + FRAME_LEN_LIMIT);
+    }
+
+    #[test]
+    fn debug_shows_no_buffer_content() {
+        let mut c = Connection::new();
+        c.send(FrameType::U_OPACK, b"SECRET-OUT");
+        c.receive(b"SECRET-IN");
+        let text = format!("{c:?}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("83, 69, 67"), "{text}");
+        assert!(text.contains("rx_len: 9"), "{text}");
+        assert!(text.contains("tx_len: 14"), "{text}");
+        assert!(text.contains("encrypted: false"), "{text}");
     }
 
     fn test_secret() -> SharedSecret {

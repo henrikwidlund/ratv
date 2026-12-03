@@ -20,10 +20,10 @@ impl SharedSecret {
         Self::new(bytes)
     }
 
-    /// Derives a 32-byte key with HKDF-SHA512.
+    /// Derives a 32-byte key with HKDF-SHA512. The key is cleared on drop.
     #[must_use]
-    pub fn derive(&self, salt: &[u8], info: &[u8]) -> [u8; 32] {
-        kdf::hkdf_sha512(salt, info, &self.0)
+    pub fn derive(&self, salt: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(kdf::hkdf_sha512(salt, info, &self.0))
     }
 
     /// Raw secret bytes.

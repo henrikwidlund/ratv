@@ -45,11 +45,10 @@ pub fn data_stream(secret: &SharedSecret, seed: u64, side: Side) -> FrameCipher 
     // Salt is "DataStream-Salt" followed by the seed in decimal.
     let mut salt = [0u8; 15 + 20];
     salt[..15].copy_from_slice(b"DataStream-Salt");
-    let mut n = 15;
-    for d in seed.to_string().bytes() {
-        salt[n] = d;
-        n += 1;
-    }
+    let digits = crate::http::itoa(seed);
+    let digits = digits.as_str().as_bytes();
+    let n = 15 + digits.len();
+    salt[15..n].copy_from_slice(digits);
     cipher(
         secret,
         &salt[..n],
@@ -121,5 +120,17 @@ mod tests {
             data_stream(&s, u64::MAX, Side::Client),
             FrameCipher::new(&r, &w),
         );
+
+        let w: [u8; 32] = hkdf_sha512(
+            b"DataStream-Salt0",
+            b"DataStream-Output-Encryption-Key",
+            s.as_bytes(),
+        );
+        let r: [u8; 32] = hkdf_sha512(
+            b"DataStream-Salt0",
+            b"DataStream-Input-Encryption-Key",
+            s.as_bytes(),
+        );
+        check(data_stream(&s, 0, Side::Client), FrameCipher::new(&r, &w));
     }
 }
