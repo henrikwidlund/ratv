@@ -51,15 +51,13 @@ async fn listed_rate_sent() {
         .await
         .unwrap();
     let mut np = client.now_playing();
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        np.wait_for(|n| !n.supported_rates.is_empty()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::time::timeout(WAIT_LIMIT, np.wait_for(|n| !n.supported_rates.is_empty()))
+        .await
+        .unwrap()
+        .unwrap();
     client.set_playback_rate(8.0).await.unwrap();
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
     // The last state of a closed connection is not used.
     let err = client.set_playback_rate(8.0).await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
@@ -68,6 +66,10 @@ async fn listed_rate_sent() {
 }
 
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one session that sends each kind of message"
+)]
 async fn session() {
     let device = start_device().await;
     let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
@@ -78,7 +80,7 @@ async fn session() {
     assert_eq!(client.device_info().name, "Fake TV");
 
     let mut np = client.now_playing();
-    tokio::time::timeout(Duration::from_secs(2), np.wait_for(|n| n.title.is_some()))
+    tokio::time::timeout(WAIT_LIMIT, np.wait_for(|n| n.title.is_some()))
         .await
         .unwrap()
         .unwrap();
@@ -121,7 +123,7 @@ async fn session() {
     // Initial volume comes from the replies to the connect requests.
     let mut volume = client.volume();
     let wait = volume.wait_for(|v| v.level.is_some() && v.muted.is_some());
-    let v = tokio::time::timeout(Duration::from_secs(2), wait)
+    let v = tokio::time::timeout(WAIT_LIMIT, wait)
         .await
         .unwrap()
         .unwrap()
@@ -129,7 +131,7 @@ async fn session() {
     assert_eq!((v.level, v.muted), (Some(0.3), Some(false)));
     client.set_muted(true).await.unwrap();
     let wait = volume.wait_for(|v| v.muted == Some(true));
-    tokio::time::timeout(Duration::from_secs(2), wait)
+    tokio::time::timeout(WAIT_LIMIT, wait)
         .await
         .unwrap()
         .unwrap();
@@ -137,7 +139,7 @@ async fn session() {
     // Output devices: add a speaker, then change its volume.
     client.add_outputs(&["HP-1"]).await.unwrap();
     let wait = volume.wait_for(|v| v.outputs.iter().any(|o| o.uid == "HP-1"));
-    let outputs = tokio::time::timeout(Duration::from_secs(2), wait)
+    let outputs = tokio::time::timeout(WAIT_LIMIT, wait)
         .await
         .unwrap()
         .unwrap()
@@ -146,7 +148,7 @@ async fn session() {
     assert_eq!(outputs[0].name, "Speaker HP-1");
     client.set_output_volume("HP-1", 0.4).await.unwrap();
     let wait = volume.wait_for(|v| v.outputs[0].volume == Some(0.4));
-    tokio::time::timeout(Duration::from_secs(2), wait)
+    tokio::time::timeout(WAIT_LIMIT, wait)
         .await
         .unwrap()
         .unwrap();
@@ -162,6 +164,7 @@ async fn session() {
     let log = &device.log;
     log.wait(|l| l.feedback >= 1 && l.event_acks >= 1).await;
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
 
     // `close` returns after the device closed the control and data
     // connections, so the device has read all that was sent.
@@ -200,6 +203,7 @@ async fn siri_kept_over_close() {
     device.log.lock().unwrap().no_recording = true;
     let mut kept = client.start_siri().await.unwrap();
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
     let err = client.start_siri().await.err().unwrap();
     assert!(matches!(err, Error::Closed), "{err}");
     // The packet size is checked first.
@@ -227,6 +231,7 @@ async fn siri_kept_over_close() {
     siri.send(&b"one"[..]).await.unwrap();
     device.log.wait(|l| !l.voice.is_empty()).await;
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
     for _ in 0..2 {
         let err = siri.send(&b"two"[..]).await.unwrap_err();
         assert!(matches!(err, Error::Closed), "{err}");
@@ -248,6 +253,8 @@ async fn siri_packet_too_large() {
         "{err}"
     );
     siri.send(vec![0; 65_535]).await.unwrap();
+    drop((siri, client));
+    device.log.assert_closes(3).await;
 }
 
 #[tokio::test]
@@ -265,7 +272,8 @@ async fn siri() {
     siri.finish().await.unwrap();
     // Dropping releases Siri too. The device is registered once.
     drop(client.start_siri().await.unwrap());
-    // A start can finish or be canceled here. Both release Siri and allow a new start.
+    // Own limit: polls the start once. It can finish or be canceled here.
+    // Both release Siri and allow a new start.
     if let Ok(result) = tokio::time::timeout(Duration::ZERO, client.start_siri()).await {
         drop(result.unwrap());
     }
@@ -273,6 +281,7 @@ async fn siri() {
     // The device reads the last release before the connection closes.
     device.log.wait(|l| l.buttons.len() >= 8).await;
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
 
     let log = device.log.lock().unwrap();
     assert_eq!(log.voice_devices, 1);
@@ -288,7 +297,7 @@ async fn closed_by_device() {
     let client = Client::connect(addr, &credentials(), &options())
         .await
         .unwrap();
-    let reason = tokio::time::timeout(Duration::from_secs(2), client.closed())
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
         .await
         .unwrap();
     assert!(
@@ -301,6 +310,8 @@ async fn closed_by_device() {
     assert!(err.is_not_sent());
     // Nothing to close any more.
     client.close().await.unwrap();
+    // Control and events. The device closed the data connection first.
+    device.log.assert_closes(2).await;
 }
 
 #[tokio::test]
@@ -312,14 +323,22 @@ async fn closed_without_feedback_answer() {
         .unwrap();
     // Time moves forward by itself while all tasks wait.
     tokio::time::pause();
-    let reason = client.closed().await;
+    // Own limit: above the 14 s until the client gives up on the feedback
+    // answers. The paused clock makes the wait free.
+    let reason = tokio::time::timeout(Duration::from_secs(60), client.closed())
+        .await
+        .unwrap();
     assert!(
         matches!(reason.as_deref(), Some(Error::NoAnswer("feedback"))),
         "{reason:?}"
     );
-    // The device can count the last requests after the client has closed.
+    // The client closes its connections after `closed` returns, with a time
+    // limit. `run_session` wakes this task before that close starts, so the
+    // clock runs in real time again before the limit can end. The device can
+    // count the last requests after the client has closed.
     tokio::time::resume();
     device.log.wait(|l| l.feedback >= 4).await;
+    device.log.assert_closes(3).await;
 }
 
 #[tokio::test]
@@ -339,6 +358,7 @@ async fn siri_in_task() {
     .unwrap()
     .unwrap();
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
     assert!(client.closed().await.is_none());
     let err = client.press(Button::Select).await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
@@ -369,6 +389,7 @@ async fn siri_without_audio() {
     drop(client.start_siri().await.unwrap());
     device.log.wait(|l| l.buttons.len() >= 4).await;
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
 
     let log = device.log.lock().unwrap();
     assert_eq!(log.voice, []);
@@ -395,6 +416,7 @@ async fn siri_debug_logs() {
     siri.finish().await.unwrap();
     device.log.wait(|l| l.buttons.len() >= 2).await;
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
 
     let log = device.log.lock().unwrap();
     let times: Vec<f64> = log.voice.iter().map(|&(t, _)| t).collect();
@@ -416,7 +438,7 @@ async fn volume_not_available() {
         .unwrap();
     let mut volume = client.volume();
     let ready = volume.wait_for(|v| v.available == Some(false));
-    tokio::time::timeout(Duration::from_secs(2), ready)
+    tokio::time::timeout(WAIT_LIMIT, ready)
         .await
         .unwrap()
         .unwrap();
@@ -426,6 +448,7 @@ async fn volume_not_available() {
     let err = client.set_muted(true).await.unwrap_err();
     assert!(matches!(err, Error::VolumeNotAvailable), "{err}");
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
     // Not `VolumeNotAvailable` from the last value, so `is_closed` is true.
     let err = client.set_volume(0.5).await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
@@ -443,7 +466,8 @@ async fn messages_close_with_connection() {
         .unwrap();
     let mut before = client.messages();
     client.close().await.unwrap();
-    let closed = tokio::time::timeout(Duration::from_secs(1), async {
+    device.log.assert_closes(3).await;
+    let closed = tokio::time::timeout(WAIT_LIMIT, async {
         loop {
             if before.recv().await == Err(tokio::sync::broadcast::error::RecvError::Closed) {
                 break;
@@ -452,7 +476,7 @@ async fn messages_close_with_connection() {
     });
     closed.await.unwrap();
     let mut after = client.messages();
-    let after = tokio::time::timeout(Duration::from_secs(1), after.recv()).await;
+    let after = tokio::time::timeout(WAIT_LIMIT, after.recv()).await;
     assert!(after.unwrap().is_err());
 }
 
@@ -473,7 +497,7 @@ async fn apple_tv_volume_argument_first() {
         .unwrap();
     let mut volume = tv.volume().unwrap();
     let ready = volume.wait_for(|v| v.available == Some(false));
-    tokio::time::timeout(Duration::from_secs(2), ready)
+    tokio::time::timeout(WAIT_LIMIT, ready)
         .await
         .unwrap()
         .unwrap();
@@ -486,6 +510,7 @@ async fn apple_tv_volume_argument_first() {
     let err = tv.set_volume(0.5).await.unwrap_err();
     assert!(matches!(err, Error::VolumeNotAvailable), "{err}");
     tv.close().await.unwrap();
+    device.log.assert_closes(3).await;
 }
 
 #[tokio::test]
@@ -515,6 +540,7 @@ async fn siri_not_recording() {
     assert!(matches!(siri.finish().await, Err(Error::SiriNotRecording)));
     device.log.wait(|l| l.buttons.len() >= 4).await;
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
 
     let log = device.log.lock().unwrap();
     assert_eq!(log.voice, []);
@@ -540,6 +566,7 @@ async fn siri_pcm() {
     // The release comes after the audio.
     device.log.wait(|l| l.buttons.len() >= 2).await;
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
 
     let log = device.log.lock().unwrap();
     let times: Vec<f64> = log.voice.iter().map(|&(t, _)| t).collect();
@@ -566,7 +593,7 @@ async fn apple_tv_siri_without_companion_uses_mrp() {
     siri.send(&b"one"[..]).await.unwrap();
     siri.finish().await.unwrap();
     tv.close().await.unwrap();
-    device.log.wait(|l| !l.voice.is_empty()).await;
+    device.log.assert_closes(3).await;
     assert_eq!(device.log.lock().unwrap().voice, [(0.0, 3)]);
 }
 
@@ -586,7 +613,7 @@ async fn apple_tv_chapters_and_subtitles() {
         .unwrap();
     let mut np = tv.now_playing();
     let ready = np.wait_for(|n| n.chapters.len() == 4 && n.subtitle_language.is_some());
-    tokio::time::timeout(Duration::from_secs(2), ready)
+    tokio::time::timeout(WAIT_LIMIT, ready)
         .await
         .unwrap()
         .unwrap();
@@ -598,6 +625,7 @@ async fn apple_tv_chapters_and_subtitles() {
     // Turns off the current track, not only the type.
     tv.disable_subtitles().await.unwrap();
     tv.close().await.unwrap();
+    device.log.assert_closes(3).await;
     // The device logs each command before its answer, so the log is complete.
 
     let log = device.log.lock().unwrap();
@@ -647,6 +675,7 @@ async fn apple_tv_uses_supported_commands() {
     tv.begin_fast_forward().await.unwrap();
     tv.end_fast_forward().await.unwrap();
     tv.close().await.unwrap();
+    device.log.assert_closes(3).await;
     // The device logs each command before its answer, so the log is complete.
 
     let log = device.log.lock().unwrap();
@@ -678,12 +707,13 @@ async fn paused_item_requested() {
         .unwrap();
     let mut np = client.now_playing();
     let wait = np.wait_for(|n| n.duration.is_some() && n.chapters.len() == 4);
-    tokio::time::timeout(Duration::from_secs(2), wait)
+    tokio::time::timeout(WAIT_LIMIT, wait)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(np.borrow().state, Some(PlaybackState::Paused));
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
     assert_eq!(device.log.lock().unwrap().item_requests, 1);
 }
 
@@ -709,13 +739,12 @@ async fn paused_item_requested_once() {
             .is_none_or(|id| id != "item")
         {}
     };
-    tokio::time::timeout(Duration::from_secs(2), reply)
-        .await
-        .unwrap();
+    tokio::time::timeout(WAIT_LIMIT, reply).await.unwrap();
     // A new request for the item would be sent while the task handles the
     // reply, so the device reads it before this command.
     client.command(Command::Play).await.unwrap();
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
     assert_eq!(device.log.lock().unwrap().item_requests, 1);
     assert_eq!(client.now_playing().borrow().title, None);
 }
@@ -757,7 +786,7 @@ async fn missing_item_requested_again() {
     let mut np = client.now_playing();
     let has_item = |n: &mrp::NowPlaying| n.duration.is_some();
     let wait = np.wait_for(has_item);
-    tokio::time::timeout(Duration::from_secs(2), wait)
+    tokio::time::timeout(WAIT_LIMIT, wait)
         .await
         .unwrap()
         .unwrap();
@@ -781,7 +810,7 @@ async fn missing_item_requested_again() {
     push(&client, log, mrp(&lost, None, 0)).await;
     log.wait(|l| l.item_requests >= 2).await;
     let wait = np.wait_for(has_item);
-    tokio::time::timeout(Duration::from_secs(2), wait)
+    tokio::time::timeout(WAIT_LIMIT, wait)
         .await
         .unwrap()
         .unwrap();
@@ -804,11 +833,12 @@ async fn missing_item_requested_again() {
     out.extend(mrp(&paused, None, 0));
     push(&client, log, out).await;
     let wait = np.wait_for(|n| n.app.as_deref() == Some(other) && n.duration.is_some());
-    tokio::time::timeout(Duration::from_secs(2), wait)
+    tokio::time::timeout(WAIT_LIMIT, wait)
         .await
         .unwrap()
         .unwrap();
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
     assert_eq!(log.lock().unwrap().item_requests, 3);
 }
 
@@ -821,7 +851,7 @@ async fn request_not_written_is_not_sent() {
     let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
     let mut opts = options();
     opts.timeout = Duration::from_millis(300);
-    opts.connect_timeout = Some(Duration::from_secs(2));
+    opts.connect_timeout = Some(WAIT_LIMIT);
     let client = Client::connect(addr, &credentials(), &opts).await.unwrap();
     log.lock().unwrap().stop_reading = true;
     // The last message that the device reads.
@@ -854,7 +884,10 @@ async fn request_not_written_is_not_sent() {
     client.press(Button::Menu).await.unwrap();
 
     log.lock().unwrap().stop_reading = false;
+    // Own limit: see `DRAIN`.
     log.wait_within(DRAIN, |l| l.buttons.len() >= 2).await;
+    drop(client);
+    log.assert_closes(3).await;
     let log = log.lock().unwrap();
     let mut commands = vec![Command::Play as i32, Command::Pause as i32];
     commands.extend(std::iter::repeat_n(Command::Stop as i32, written));
@@ -871,7 +904,7 @@ async fn request_queued_at_close_is_not_sent() {
     let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
     let mut opts = options();
     opts.timeout = Duration::from_millis(300);
-    opts.connect_timeout = Some(Duration::from_secs(2));
+    opts.connect_timeout = Some(WAIT_LIMIT);
     let client = Client::connect(addr, &credentials(), &opts).await.unwrap();
     log.lock().unwrap().stop_reading = true;
     // The last message that the device reads.
@@ -902,6 +935,8 @@ async fn request_queued_at_close_is_not_sent() {
     assert!(matches!(err, Error::Closed), "{err}");
     assert!(err.is_not_sent());
     assert!(!client.is_connected());
+    // Control and events. The device reset the data connection.
+    log.assert_closes(2).await;
 }
 
 /// Releases skip the outbox limit. A press that does not fit sends nothing.
@@ -913,14 +948,12 @@ async fn release_queued_when_outbox_full() {
     let client = Client::connect(addr, &credentials(), &options())
         .await
         .unwrap();
-    let hold = client.hold(Button::Home, Duration::from_millis(50));
-    tokio::pin!(hold);
-    // Sends the press, then waits in the sleep, which is not polled again here.
-    assert!(
-        tokio::time::timeout(Duration::ZERO, &mut hold)
-            .await
-            .is_err()
-    );
+    // Boxed, so that its borrow of `client` ends when it is awaited.
+    let mut hold = Box::pin(client.hold(Button::Home, Duration::from_millis(50)));
+    // Own limit: polls once. Sends the press, then waits in the sleep, which
+    // is not polled again here.
+    let polled = tokio::time::timeout(Duration::ZERO, &mut hold).await;
+    assert!(polled.is_err());
     log.wait(|l| !l.buttons.is_empty()).await;
     log.lock().unwrap().stop_reading = true;
     // The last message that the device reads.
@@ -945,12 +978,15 @@ async fn release_queued_when_outbox_full() {
     hold.await.unwrap();
 
     log.lock().unwrap().stop_reading = false;
+    // Own limit: see `DRAIN`.
     log.wait_within(DRAIN, |l| l.buttons.len() >= 2).await;
     assert_eq!(
         log.lock().unwrap().buttons,
         [(0x0c, 0x40, true), (0x0c, 0x40, false)]
     );
     assert!(client.is_connected());
+    drop(client);
+    log.assert_closes(3).await;
 }
 
 #[tokio::test]
@@ -958,20 +994,40 @@ async fn failed_setup_sends_teardown() {
     let device = start_faulty_device(Fault::DataPort).await;
     let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
     let result = Client::connect(addr, &credentials(), &options()).await;
-    // Windows retries a refused connect for about 2 s, so the timeout can come first.
-    assert!(matches!(result, Err(Error::Io(_) | Error::Timeout)));
-    device.log.wait(|l| l.teardown).await;
+    // Windows tries a refused connect again for about 2 s. The limit of
+    // `options` is well above that.
+    assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+    // Control and events. The data port is closed.
+    device.log.assert_closes(2).await;
+    assert!(device.log.lock().unwrap().teardown);
 }
 
+/// A step that gets no answer drops the connections at once, without
+/// TEARDOWN, so a new try does not wait.
 #[tokio::test]
-async fn missing_device_info_sends_teardown() {
+async fn missing_device_info_drops_connections() {
     let device = start_faulty_device(Fault::DeviceInfo).await;
     let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
     let mut options = options();
     options.timeout = Duration::from_millis(200);
     let result = Client::connect(addr, &credentials(), &options).await;
     assert!(matches!(result, Err(Error::Timeout)));
-    device.log.wait(|l| l.teardown).await;
+    assert_dropped(&device.log, 3).await;
+}
+
+/// Waits until the client has dropped `connections` connections of `log`
+/// without TEARDOWN and without a graceful close. Allows these plain closes:
+/// a connect step that gets no answer drops the connections on purpose, so
+/// that a new try does not wait.
+async fn assert_dropped(log: &Fake, connections: usize) {
+    // The fake checks the closes only when it is dropped, so this is in time.
+    log.allow_plain_close();
+    log.wait(|l| l.closes.graceful + l.closes.plain >= connections)
+        .await;
+    let log = log.lock().unwrap();
+    assert_eq!(log.closes.graceful, 0);
+    assert_eq!(log.closes.plain, connections);
+    assert!(!log.teardown);
 }
 
 #[tokio::test]
@@ -987,6 +1043,8 @@ async fn wrong_credentials_fail() {
     );
     let err = Client::connect(addr, &creds, &options()).await.unwrap_err();
     assert!(err.is_auth(), "{err}");
+    // The control connection.
+    device.log.assert_closes(1).await;
 }
 
 #[tokio::test]
@@ -994,11 +1052,10 @@ async fn connection_refused() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
-    // Windows retries a refused connect for about 2 s, so the timeout can come first.
-    assert!(matches!(
-        Client::connect(addr, &credentials(), &options()).await,
-        Err(Error::Io(_) | Error::Timeout)
-    ));
+    // Windows tries a refused connect again for about 2 s. The limit of
+    // `options` is well above that.
+    let result = Client::connect(addr, &credentials(), &options()).await;
+    assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
 }
 
 #[tokio::test]
@@ -1012,7 +1069,7 @@ async fn connect_timeout_limits_setup_steps() {
     let result = Client::connect(addr, &credentials(), &options).await;
     assert!(matches!(result, Err(Error::Timeout)));
     assert!(start.elapsed() < Duration::from_secs(5));
-    device.log.wait(|l| l.teardown).await;
+    assert_dropped(&device.log, 3).await;
 }
 
 #[tokio::test]
@@ -1029,26 +1086,81 @@ async fn other_device_fails() {
     let err = Client::connect(addr, &creds, &options()).await.unwrap_err();
     assert!(err.is_other_device(), "{err}");
     assert!(!err.is_auth(), "{err}");
+    // The control connection.
+    device.log.assert_closes(1).await;
 }
 
 #[tokio::test]
 async fn stalled_connect_starts_again() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        // The first connection gets no answer.
-        let (_silent, _) = listener.accept().await.unwrap();
-        run_device(listener, Arc::default(), Fault::None).await;
+    let log = Fake::default();
+    tokio::spawn({
+        let log = log.clone();
+        async move {
+            // The first connection gets no answer.
+            let (_silent, _) = listener.accept().await.unwrap();
+            let (s, _) = listener.accept().await.unwrap();
+            run_device(s, log, Fault::None).await;
+        }
     });
     let mut options = options();
     options.stall_timeout = Some(Duration::from_millis(200));
     let start = Instant::now();
-    Client::connect(addr, &credentials(), &options)
+    let client = Client::connect(addr, &credentials(), &options)
         .await
         .unwrap();
     let elapsed = start.elapsed();
     assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    drop(client);
+    log.assert_closes(3).await;
+}
+
+/// A setup step after pair-verify that gets no answer starts the connect
+/// again. The connections of the first try are dropped at once.
+#[tokio::test]
+async fn stalled_setup_starts_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (first, second) = (Fake::default(), Fake::default());
+    let devices = vec![
+        (first.clone(), Fault::DeviceInfo),
+        (second.clone(), Fault::None),
+    ];
+    tokio::spawn(serve(listener, devices));
+    let mut options = options();
+    options.stall_timeout = Some(Duration::from_millis(200));
+    let client = Client::connect(addr, &credentials(), &options)
+        .await
+        .unwrap();
+    // Control, events and data.
+    assert_dropped(&first, 3).await;
+    drop(client);
+    second.assert_closes(3).await;
+}
+
+/// RECORD that gets no answer starts the connect again. The connections of
+/// the first try are dropped at once.
+#[tokio::test]
+async fn stalled_record_starts_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (first, second) = (Fake::default(), Fake::default());
+    let devices = vec![
+        (first.clone(), Fault::Record),
+        (second.clone(), Fault::None),
+    ];
+    tokio::spawn(serve(listener, devices));
+    let mut options = options();
+    options.stall_timeout = Some(Duration::from_millis(200));
+    let client = Client::connect(addr, &credentials(), &options)
+        .await
+        .unwrap();
+    // Control and events. The data connection was not made.
+    assert_dropped(&first, 2).await;
+    drop(client);
+    second.assert_closes(3).await;
 }
 
 /// A closed MRP connects again without the refused Companion, and the
@@ -1066,9 +1178,9 @@ async fn apple_tv_connects_missing_protocol() {
         companion: Some(companion),
         airplay: Some(format!("127.0.0.1:{}", first.port).parse().unwrap()),
     };
-    let mut opts = options();
-    // Windows tries a refused connect again for about 2 s.
-    opts.timeout = Duration::from_secs(10);
+    // Windows tries a refused connect again for about 2 s. The limit of
+    // `options` is well above that.
+    let opts = options();
     let tv = AppleTv::connect(&endpoints, &credentials(), &opts)
         .await
         .unwrap();
@@ -1099,6 +1211,7 @@ async fn apple_tv_connects_missing_protocol() {
 
     // MRP closes, so both are missing. Only MRP connects again, on a new port.
     tv.mrp().unwrap().close().await.unwrap();
+    first.log.assert_closes(3).await;
     assert!(!tv.is_open(Protocol::Mrp));
     // Calls on the closed protocol give `Closed`.
     for err in [
@@ -1129,7 +1242,7 @@ async fn apple_tv_connects_missing_protocol() {
     assert!(new.connect_error(Protocol::Mrp).is_none());
     new.press(Key::Select).await.unwrap();
     new.close().await.unwrap();
-    second.log.wait(|l| !l.buttons.is_empty()).await;
+    second.log.assert_closes(3).await;
     assert_eq!(second.log.lock().unwrap().buttons[0], (1, 0x89, true));
 }
 
@@ -1146,9 +1259,9 @@ async fn rewind_end_after_failed_skip() {
         companion: Some(companion),
         airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
     };
-    let mut opts = options();
-    // Windows tries a refused connect again for about 2 s.
-    opts.timeout = Duration::from_secs(10);
+    // Windows tries a refused connect again for about 2 s. The limit of
+    // `options` is well above that.
+    let opts = options();
 
     // After a skip that worked, the end does nothing, also when closed.
     let device = start_device().await;
@@ -1157,6 +1270,7 @@ async fn rewind_end_after_failed_skip() {
         .unwrap();
     tv.begin_rewind().await.unwrap();
     tv.mrp().unwrap().close().await.unwrap();
+    device.log.assert_closes(3).await;
     tv.end_rewind().await.unwrap();
 
     // After a failed skip, the end checks again and gives `Closed`.
@@ -1168,6 +1282,7 @@ async fn rewind_end_after_failed_skip() {
     let err = tv.begin_rewind().await.unwrap_err();
     assert!(matches!(err, Error::CommandFailed { .. }), "{err}");
     tv.mrp().unwrap().close().await.unwrap();
+    device.log.assert_closes(3).await;
     let err = tv.end_rewind().await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
 }
@@ -1208,6 +1323,7 @@ async fn shuffle_and_repeat_need_listed_command() {
     );
     tv.set_repeat(mrp::RepeatMode::All).await.unwrap();
     tv.close().await.unwrap();
+    device.log.assert_closes(3).await;
     assert_eq!(
         device.log.lock().unwrap().commands,
         [Command::ChangeRepeatMode as i32]
@@ -1217,10 +1333,11 @@ async fn shuffle_and_repeat_need_listed_command() {
 #[cfg(feature = "companion")]
 #[tokio::test]
 async fn now_playing_known_after_first_state() {
-    let (_device, tv) = mrp_tv().await;
-    assert!(tv.wait_now_playing_known(Duration::from_secs(2)).await);
+    let (device, tv) = mrp_tv().await;
+    assert!(tv.wait_now_playing_known(WAIT_LIMIT).await);
     assert!(tv.now_playing_known());
     tv.close().await.unwrap();
+    device.log.assert_closes(3).await;
     assert!(!tv.now_playing_known());
     assert!(!tv.wait_now_playing_known(Duration::from_secs(1)).await);
 }
@@ -1230,7 +1347,7 @@ async fn now_playing_known_after_first_state() {
 async fn closed_protocol_names_protocol() {
     use ratv::Protocol;
 
-    let (_device, tv) = mrp_tv().await;
+    let (device, tv) = mrp_tv().await;
     // `biased` polls `closed` first, so it waits before the close starts.
     let closed = tv.closed_protocol();
     let close = async {
@@ -1243,6 +1360,7 @@ async fn closed_protocol_names_protocol() {
     // No protocol is open.
     assert!(tv.closed_protocol().await.is_none());
     assert!(tv.closed().await.is_none());
+    device.log.assert_closes(3).await;
 }
 
 #[cfg(feature = "companion")]
@@ -1262,6 +1380,7 @@ async fn from_clients_uses_given_client() {
     assert!(tv.connect_error(Protocol::Mrp).is_none());
     tv.pause().await.unwrap();
     tv.close().await.unwrap();
+    device.log.assert_closes(3).await;
     assert_eq!(device.log.lock().unwrap().commands, [Command::Pause as i32]);
     let err = AppleTv::from_clients(None, None, &options()).unwrap_err();
     assert!(matches!(err, Error::NoEndpoints), "{err}");
@@ -1293,6 +1412,7 @@ async fn from_clients_waits_from_mrp_connect() {
         tv.play().await.unwrap();
         let waited = start.elapsed();
         tv.close().await.unwrap();
+        device.log.assert_closes(3).await;
         assert_eq!(device.log.lock().unwrap().commands, [Command::Play as i32]);
         waited
     };
@@ -1314,7 +1434,7 @@ async fn rate_not_listed_without_commands() {
         .unwrap();
     let mut np = client.now_playing();
     let state = np.wait_for(|n| n.app.is_some());
-    tokio::time::timeout(Duration::from_secs(2), state)
+    tokio::time::timeout(WAIT_LIMIT, state)
         .await
         .unwrap()
         .unwrap();
@@ -1325,6 +1445,7 @@ async fn rate_not_listed_without_commands() {
         "{err}"
     );
     client.close().await.unwrap();
+    device.log.assert_closes(3).await;
     assert_eq!(device.log.lock().unwrap().commands, []);
 }
 
@@ -1357,6 +1478,8 @@ async fn commands_come_late() {
     stopped.unwrap();
     skip_tv.close().await.unwrap();
     stop_tv.close().await.unwrap();
+    skip_device.log.assert_closes(3).await;
+    stop_device.log.assert_closes(3).await;
     let log = skip_device.log.lock().unwrap();
     assert_eq!(
         log.commands,
@@ -1421,8 +1544,9 @@ async fn apple_tv_falls_back_to_mrp() {
     tv.clone().close().await.unwrap();
     assert!(tv.closed().await.is_none());
     assert!(!tv.is_connected());
-    // `set_volume` has no answer, and TEARDOWN comes on another connection.
-    device.log.wait(|l| l.volume.is_some() && l.teardown).await;
+    // The device counts each close after the end of its stream, so it has
+    // handled all data, also `set_volume`, which has no answer.
+    device.log.assert_closes(3).await;
 
     let log = device.log.lock().unwrap();
     assert_eq!(log.buttons[0], (1, 0x89, true));
@@ -1451,7 +1575,9 @@ async fn apple_tv_fails_when_nothing_connects() {
         companion: Some(addr),
         airplay: Some(addr),
     };
-    let err = AppleTv::connect(&endpoints, &credentials(), &ClientOptions::default())
+    // Windows tries a refused connect again for about 2 s. The limit of
+    // `options` is well above that.
+    let err = AppleTv::connect(&endpoints, &credentials(), &options())
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Io(_)));
@@ -1531,6 +1657,8 @@ async fn hold_released_when_canceled() {
         device.log.lock().unwrap().buttons,
         [(0x0c, 0x40, true), (0x0c, 0x40, false)]
     );
+    drop(client);
+    device.log.assert_closes(3).await;
 }
 
 /// Connect and pairing with a time limit of zero fail before they connect.
@@ -1568,8 +1696,8 @@ async fn zero_time_limits_are_refused() {
         Err(other) => panic!("{other}"),
         Ok(_) => panic!("paired"),
     }
-    // A wait for a connect that must not come. A connect made by the calls
-    // above is done before they return, so a short wait finds it.
+    // Own limit: a connect that must not come. A connect by the
+    // calls above is done before they return, so this finds it.
     let accepted = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
     assert!(accepted.is_err(), "connected");
 }
@@ -1586,6 +1714,7 @@ async fn device_id_is_sent() {
             .await
             .unwrap();
         client.close().await.unwrap();
+        device.log.assert_closes(3).await;
         let ids = device.log.lock().unwrap().device_ids.clone();
         let [ids] = ids.try_into().unwrap();
         ids
@@ -1604,4 +1733,70 @@ async fn device_id_is_sent() {
     // Locally administered, unicast.
     assert_eq!(parsed.0[0] & 0x03, 0x02);
     assert_eq!(connect(&options).await, (id.clone(), id));
+}
+
+/// Connects a client to `device`.
+async fn connect_to(device: &Device) -> Client {
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap()
+}
+
+/// `close` ends the session and closes the control, event and data
+/// connections gracefully.
+#[tokio::test]
+async fn close_is_graceful() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    assert!(device.log.lock().unwrap().teardown);
+}
+
+/// Dropping the last clone ends the session and closes the connections
+/// gracefully, as `close` does. Data that was queued before is sent first.
+#[tokio::test]
+async fn drop_of_last_clone_is_graceful() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    let clone = client.clone();
+    drop(client);
+    clone.button(Button::Menu, true).await.unwrap();
+    clone.button(Button::Menu, false).await.unwrap();
+    drop(clone);
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    assert!(log.teardown);
+    assert_eq!(log.buttons.len(), 2);
+}
+
+/// A `Siri` holds a clone: the connection stays open until it is finished.
+/// Then the drop of its clone closes gracefully.
+#[tokio::test]
+async fn drop_after_siri_is_graceful() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    let mut siri = client.start_siri().await.unwrap();
+    drop(client);
+    siri.send(&b"one"[..]).await.unwrap();
+    siri.finish().await.unwrap();
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    assert!(log.teardown);
+    assert_eq!(log.voice, [(0.0, 3)]);
+    assert_eq!(log.buttons, [(0x0c, 0x04, true), (0x0c, 0x04, false)]);
+}
+
+/// The fake sees a socket that is dropped without a graceful close, and a
+/// `Fake` with such a close panics when it is dropped.
+#[tokio::test]
+async fn a_dropped_socket_is_a_plain_close_for_the_fake() {
+    let Device { port, log } = start_device().await;
+    let socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    drop(socket);
+    log.wait(|l| l.closes.plain == 1).await;
+    assert_eq!(log.graceful(), 0);
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(log)));
+    assert!(dropped.is_err(), "the fake did not see the plain close");
 }

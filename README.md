@@ -197,6 +197,11 @@ async fn control() -> Result<(), Box<dyn std::error::Error>> {
   one closed. After either returns, close all and connect again, or call
   `connect_missing`. `connect_missing` also adds a protocol that did not
   connect (`Error::NotConnected`).
+- Dropping the last clone closes the connections in the background, within
+  1 s, while the runtime runs. Clones of the clients from `companion()` and
+  `mrp()`, handles from `connect_missing` and a `Siri` keep the connection of
+  their protocol open too. Call `close` to wait for the close, for example at
+  the end of `main`.
 
 ### Now playing
 
@@ -251,7 +256,7 @@ Siri and then Back (`Key::Menu`) twice removed the Siri layer.
 | `mrp`            | yes     | MRP over AirPlay 2                                           |
 | `discovery`      | yes     | mDNS scan                                                    |
 | `opus`           | no      | Siri input as PCM (turns on `mrp`)                           |
-| `sensitive-logs` | no      | Full messages in trace logs. They can contain personal data. |
+| `sensitive-logs` | no      | Full messages in logs. They can contain personal data.       |
 
 `AppleTv` needs `companion` and `mrp`. Small build for ARM boards:
 
@@ -301,7 +306,8 @@ Errors are returned. Some are also logged at `debug`, for example a failed
 connect step.
 
 Credentials, keys, PINs, text, account data and audio are not logged. Feature
-`sensitive-logs` adds full messages at `trace`.
+`sensitive-logs` adds full messages at `trace`, and the fields of MRP
+messages sent and received during Siri at `debug`.
 
 ```sh
 RUST_LOG=ratv=debug cargo run --example remote -- tv.credentials play

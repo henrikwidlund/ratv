@@ -591,7 +591,7 @@ mod tests {
     /// Waits for a change, so a missing change fails the test and does not
     /// hang it.
     async fn changed(rx: &mut watch::Receiver<NowPlaying>) -> Result<(), watch::error::RecvError> {
-        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+        tokio::time::timeout(crate::WAIT_LIMIT, rx.changed())
             .await
             .expect("no change")
     }
@@ -602,7 +602,7 @@ mod tests {
         rx: &mut watch::Receiver<T>,
         f: impl FnMut(&T) -> bool + Send,
     ) -> Result<(), watch::error::RecvError> {
-        tokio::time::timeout(Duration::from_secs(2), rx.wait_for(f))
+        tokio::time::timeout(crate::WAIT_LIMIT, rx.wait_for(f))
             .await
             .expect("no value")
             .map(drop)

@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+#[cfg(feature = "sensitive-logs")]
+use ratv_mrp::Fields;
 pub use ratv_mrp::hid::Button;
 pub use ratv_mrp::proto::{AudioFormat, Command, LanguageOption};
 pub use ratv_mrp::proto::{
@@ -40,11 +42,10 @@ pub use ratv_mrp::{
     skip_interval, subtitle_state,
 };
 use ratv_mrp::{
-    Fields, NowPlayingState, Payload, VolumeState, encode, encode_type, frames, messages, proto,
+    NowPlayingState, Payload, VolumeState, encode, encode_type, frames, messages, proto,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, broadcast, oneshot, watch};
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{Instrument, Span};
 
@@ -56,7 +57,7 @@ use ratv_hap::pair_setup::{self, ClientIdentity, NeedPin};
 use tokio::net::TcpStream;
 
 use crate::airplay::{self, Connections, Identity, READ_CHUNK};
-use crate::link::{Batches, CloseGuard, Link, LinkTx, Queued};
+use crate::link::{self, Batches, CloseGuard, Link, LinkTx, Queued};
 use crate::{Argument, Credentials, Error, log, mac, rng, tcp};
 pub use crate::{ClientOptions, MacAddress, PairOptions};
 
@@ -221,7 +222,10 @@ impl Siri {
             self.client.send(&msg).await?;
             let elapsed = self.begin.elapsed();
             if self.sample == 0 {
+                #[cfg(feature = "sensitive-logs")]
                 tracing::debug!(parent: &self.client.inner.span, ?elapsed, audio = len, fields = %VoiceFields(&msg), "first voice packet");
+                #[cfg(not(feature = "sensitive-logs"))]
+                tracing::debug!(parent: &self.client.inner.span, ?elapsed, audio = len, "first voice packet");
             }
             self.sent = Some((self.sent.map_or(elapsed, |s| s.0), elapsed));
             self.bytes += len;
@@ -257,8 +261,10 @@ fn type_name(kind: i32) -> &'static str {
 }
 
 /// Logs a message received while Siri is active, to find messages that tvOS sends for voice input.
-/// Shows the payload fields; bytes that are not text or messages are shown as length only.
+/// With the feature `sensitive-logs`, shows the payload fields; bytes that are
+/// not text or messages are shown as length only.
 fn log_siri_message(env: &Envelope, elapsed: Duration) {
+    #[cfg(feature = "sensitive-logs")]
     tracing::debug!(
         kind = env.kind(),
         name = type_name(env.kind()),
@@ -267,14 +273,24 @@ fn log_siri_message(env: &Envelope, elapsed: Duration) {
         fields = %env.payload_bytes().map_or(Fields(&[]), |b| Fields(b)),
         "received during Siri"
     );
+    #[cfg(not(feature = "sensitive-logs"))]
+    tracing::debug!(
+        kind = env.kind(),
+        name = type_name(env.kind()),
+        ?elapsed,
+        error = ?env.error(),
+        "received during Siri"
+    );
 }
 
 /// Shows the fields of a payload, for logs. Encodes only when shown.
 ///
 /// Do not use `tracing::enabled!` to skip the work: it is false when the
 /// events go to the `log` crate.
+#[cfg(feature = "sensitive-logs")]
 struct PayloadFields<'a, P>(&'a P);
 
+#[cfg(feature = "sensitive-logs")]
 impl<P: Payload> core::fmt::Display for PayloadFields<'_, P> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         Fields(&self.0.encode_to_vec()).fmt(f)
@@ -282,8 +298,10 @@ impl<P: Payload> core::fmt::Display for PayloadFields<'_, P> {
 }
 
 /// Shows the fields of a voice packet without the audio, for logs.
+#[cfg(feature = "sensitive-logs")]
 struct VoiceFields<'a>(&'a proto::SendVoiceInputMessage);
 
+#[cfg(feature = "sensitive-logs")]
 impl core::fmt::Display for VoiceFields<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut msg = self.0.clone();
@@ -416,10 +434,12 @@ impl PairLink {
 /// Connected MRP session.
 ///
 /// A background task owns the three AirPlay connections. Clones share the
-/// session. Dropping the last clone stops it; [`Client::close`] also ends the
-/// session on the device. The task also stops when the device disconnects or
-/// does not answer feedback requests. A [`Siri`] holds a clone, so
-/// dropping the other clones does not stop the connection.
+/// session. When the last clone is dropped, the task ends the session on the
+/// device and closes the connections as [`Client::close`] does, in the
+/// background, within 1 s, while the runtime runs. `close` waits for the
+/// close. The task also stops when the device disconnects or does not answer
+/// feedback requests. A [`Siri`] holds a clone, so dropping the other clones
+/// does not stop the connection.
 #[derive(Debug, Clone)]
 pub struct Client {
     inner: Arc<Inner>,
@@ -440,7 +460,6 @@ struct Inner {
     output_uid: Option<String>,
     next_id: AtomicU32,
     timeout: Duration,
-    task: JoinHandle<()>,
     /// Voice input device id, registered on first use of Siri.
     voice_device: tokio::sync::OnceCell<i32>,
     /// When the session was set up.
@@ -450,8 +469,13 @@ struct Inner {
 }
 
 impl Drop for Inner {
+    /// Tells the task to end the session and close the connections. The task
+    /// is not aborted, so that it can close them cleanly, which takes up to
+    /// [`link::CLOSE_LIMIT`].
     fn drop(&mut self) {
-        self.task.abort();
+        self.shared.outbox().dropped = true;
+        self.shared.wake.notify_one();
+        self.shared.dropped.notify_one();
     }
 }
 
@@ -460,6 +484,8 @@ impl Drop for Inner {
 struct Shared {
     outbox: Mutex<Outbox>,
     wake: Notify,
+    /// Notified when the last client is dropped, see [`link::run_until_dropped`].
+    dropped: Notify,
     /// True while a [`Siri`] exists.
     siri_active: AtomicBool,
     /// When the active [`Siri`] began.
@@ -476,6 +502,8 @@ struct Outbox {
     pending: Vec<(u32, oneshot::Sender<Envelope>)>,
     /// Set by `close`.
     close: Option<oneshot::Sender<()>>,
+    /// Set when the last client is dropped. The task then closes as for `close`.
+    dropped: bool,
 }
 
 impl Outbox {
@@ -582,13 +610,10 @@ impl Client {
         let device = match device {
             Ok(d) => d,
             Err(err) => {
-                airplay::teardown(
-                    &mut conns.control,
-                    &mut conns.channel,
-                    &mut conns.session,
-                    None,
-                )
-                .await;
+                // A device that does not answer would only delay the new try.
+                if !err.is_stall() {
+                    conns.teardown().await;
+                }
                 return Err(err);
             }
         };
@@ -626,7 +651,7 @@ impl Client {
         let (link_tx, link) = Link::new();
         let (messages, _) = broadcast::channel(MESSAGE_CAPACITY);
         state.publish();
-        let task = tokio::spawn(
+        tokio::spawn(
             run(conns, shared.clone(), link_tx, messages.clone(), state).instrument(span.clone()),
         );
         tracing::debug!("connected");
@@ -644,7 +669,6 @@ impl Client {
             #[cfg(feature = "companion")]
             connected_at: Instant::now(),
             timeout: options.timeout,
-            task,
             span,
         };
         Ok(Self {
@@ -740,7 +764,10 @@ impl Client {
         if P::TYPE != proto::SendVoiceInputMessage::TYPE
             && let Some(elapsed) = self.inner.shared.siri_elapsed()
         {
+            #[cfg(feature = "sensitive-logs")]
             tracing::debug!(parent: &self.inner.span, kind = P::TYPE, name = type_name(P::TYPE), ?elapsed, fields = %PayloadFields(msg), "sent during Siri");
+            #[cfg(not(feature = "sensitive-logs"))]
+            tracing::debug!(parent: &self.inner.span, kind = P::TYPE, name = type_name(P::TYPE), ?elapsed, "sent during Siri");
         }
         let queued = {
             let mut out = self.inner.shared.outbox();
@@ -1375,6 +1402,17 @@ async fn run(
     shared: Arc<Shared>,
     link: LinkTx,
     messages: broadcast::Sender<Envelope>,
+    state: State,
+) {
+    let session = run_session(conns, &shared, link, messages, state);
+    link::run_until_dropped(session, &shared.dropped).await;
+}
+
+async fn run_session(
+    mut conns: Connections,
+    shared: &Shared,
+    link: LinkTx,
+    messages: broadcast::Sender<Envelope>,
     mut state: State,
 ) {
     // Waiting requests fail and `close` returns at once. A local, so it is
@@ -1385,7 +1423,9 @@ async fn run(
         out.pending.clear();
         out.close = None;
     });
-    guard.reason = match run_inner(conns, &shared, &messages, &mut state).await {
+    let result = run_inner(&mut conns, shared, &messages, &mut state).await;
+    let clean = result.is_ok();
+    guard.reason = match result {
         Ok(()) => {
             tracing::debug!("connection closed");
             None
@@ -1395,6 +1435,14 @@ async fn run(
             Some(Arc::new(err))
         }
     };
+    // Before the close below, so `closed` returns before it starts. The test
+    // `closed_without_feedback_answer` needs this.
+    drop(guard);
+    if !clean {
+        // Receivers see the close also while the close below waits.
+        drop((messages, state));
+        conns.close().await;
+    }
 }
 
 /// Reads the control data that tokio has seen as ready, without waiting
@@ -1432,21 +1480,14 @@ fn feedback_timer(start: Instant) -> tokio::time::Interval {
     timer
 }
 
+/// Runs the session. A clean end sends TEARDOWN and closes the connections.
+/// After an error, the caller closes them.
 async fn run_inner(
-    conns: Connections,
+    conns: &mut Connections,
     shared: &Shared,
     messages: &broadcast::Sender<Envelope>,
     state: &mut State,
 ) -> Result<(), Error> {
-    let Connections {
-        mut control,
-        mut channel,
-        mut session,
-        mut events,
-        mut event_channel,
-        mut data,
-        mut stream,
-    } = conns;
     let mut details = BytesMut::new();
     let mut received = Vec::new();
     let mut feedback = feedback_timer(Instant::now() + FEEDBACK_INTERVAL);
@@ -1462,29 +1503,29 @@ async fn run_inner(
                 Some("details"),
                 &mut details,
             );
-            stream.send(&details);
+            conns.stream.send(&details);
         }
         // A new connection gets no item for a paused player in the background.
         // Also asked later, when the active player has no item.
         if state.item_missing() {
             details.clear();
             encode(&messages::playback_queue_item(), Some("item"), &mut details);
-            stream.send(&details);
+            conns.stream.send(&details);
         }
-        if stream.has_transmit() {
-            tcp::write_all(&mut data, &stream.take_transmit()).await?;
+        if conns.stream.has_transmit() {
+            tcp::write_all(&mut conns.data, &conns.stream.take_transmit()).await?;
         }
         tokio::select! {
-            n = control.read_buf(channel.receive_buffer(READ_CHUNK)) => {
+            n = conns.control.read_buf(conns.channel.receive_buffer(READ_CHUNK)) => {
                 if n? == 0 {
                     return Err(Error::Disconnected);
                 }
                 unanswered = None;
-                control_replies(&mut channel)?;
+                control_replies(&mut conns.channel)?;
             }
             _ = feedback.tick() => {
                 // After a long write, replies can wait unread.
-                if read_waiting(&control, &mut channel)? {
+                if read_waiting(&conns.control, &mut conns.channel)? {
                     unanswered = None;
                 }
                 if unanswered.is_some_and(|t| t.elapsed() > FEEDBACK_TIMEOUT) {
@@ -1492,22 +1533,22 @@ async fn run_inner(
                     return Err(Error::NoAnswer("feedback"));
                 }
                 tracing::trace!("feedback");
-                session.feedback(&mut channel);
+                conns.session.feedback(&mut conns.channel);
                 unanswered.get_or_insert_with(Instant::now);
-                airplay::flush(&mut control, &mut channel).await?;
+                airplay::flush(&mut conns.control, &mut conns.channel).await?;
             }
-            n = events.read_buf(event_channel.receive_buffer(READ_CHUNK)) => {
+            n = conns.events.read_buf(conns.event_channel.receive_buffer(READ_CHUNK)) => {
                 if n? == 0 {
                     return Err(Error::Disconnected);
                 }
-                airplay::acknowledge_events(&mut events, &mut event_channel).await?;
+                airplay::acknowledge_events(&mut conns.events, &mut conns.event_channel).await?;
             }
-            n = data.read_buf(stream.receive_buffer(READ_CHUNK)) => {
+            n = conns.data.read_buf(conns.stream.receive_buffer(READ_CHUNK)) => {
                 if n? == 0 {
                     return Err(Error::Disconnected);
                 }
                 let siri = shared.siri_elapsed();
-                while let Some(bytes) = stream.poll()? {
+                while let Some(bytes) = conns.stream.poll()? {
                     for env in frames(bytes) {
                         let env = env?;
                         if let Some(elapsed) = siri {
@@ -1527,20 +1568,21 @@ async fn run_inner(
                 }
             }
             () = shared.wake.notified() => {
-                let (chunk, close) = {
+                let (chunk, close, dropped) = {
                     let mut out = shared.outbox();
                     out.batches.take();
-                    (out.buf.split(), out.close.take())
+                    (out.buf.split(), out.close.take(), out.dropped)
                 };
                 // Sent before TEARDOWN, so a release queued before `close` arrives.
-                stream.send(&chunk);
-                if let Some(done) = close {
-                    if stream.has_transmit() {
-                        tcp::write_all(&mut data, &stream.take_transmit()).await?;
+                conns.stream.send(&chunk);
+                if close.is_some() || dropped {
+                    if conns.stream.has_transmit() {
+                        tcp::write_all(&mut conns.data, &conns.stream.take_transmit()).await?;
                     }
-                    airplay::teardown(&mut control, &mut channel, &mut session, Some(&mut data))
-                        .await;
-                    let _ = done.send(());
+                    conns.teardown().await;
+                    if let Some(done) = close {
+                        let _ = done.send(());
+                    }
                     return Ok(());
                 }
             },
@@ -1578,6 +1620,7 @@ mod tests {
         timer.tick().await;
         tokio::time::advance(Duration::from_secs(10)).await;
         timer.tick().await;
+        // Own limit: a tick that must not come.
         let next = tokio::time::timeout(Duration::from_millis(1), timer.tick()).await;
         assert!(next.is_err());
     }

@@ -57,9 +57,10 @@ flowchart LR
   `Error::QueueFull`. These skip the limit: the releases that `press`,
   `hold`, `swipe` and `tap` send, also when their future is dropped (MRP
   `double_tap` uses `press`); the release that Companion `double_tap` sends
-  when its future is dropped; the Siri release; the screensaver key up; and
-  the Companion reply to `_siriEndpoint`. Releases sent with `button` or
-  `touch` do not skip it.
+  when its future is dropped; the Siri release; the screensaver key up; the
+  Companion session stop request of `close` and of the drop of the last
+  clone; and the Companion reply to `_siriEndpoint`. Releases sent with
+  `button` or `touch` do not skip it.
 - A request that is still in the outbox at its time limit is removed and
   fails with `Error::SendTimeout`.
 - Device data goes to the callers through `watch` channels (now playing,
@@ -81,7 +82,7 @@ stateDiagram-v2
     Open --> Closed: close
     Open --> Closed: device disconnects, read or write error
     Open --> Closed: no answer
-    Open --> Closed: last clone dropped [task aborted]
+    Open --> Closed: last clone dropped [clean close, at most 1 s]
     Closed --> [*]
 ```
 
@@ -108,17 +109,34 @@ stateDiagram-v2
   without an answer, the task ends with `Error::NoAnswer`.
 - When the task ends, waiting requests fail at once, the value receivers
   close, and `closed` returns the reason. This also happens when the task
-  panics or is aborted.
+  panics or is dropped.
+- When the last clone of a client is dropped, the task closes as for
+  `close`, in the background, while the runtime runs. It does not wait for
+  the answer to the Companion session stop request. A task that still runs
+  after 1 s (`CLOSE_LIMIT` in `crates/ratv/src/link.rs`) is dropped, which
+  drops the sockets without a clean close.
 - `close` on Companion sends a session stop request and waits for the
-  answer (at most `timeout`), then sends the rest of the outbox. Then it
+  answer (at most `timeout`). A stop request that is not sent within
+  `timeout` is queued again without a wait for the answer. Then `close`
+  sends the rest of the outbox. Then it
   shuts down the write side and reads until the device closes (at most
-  1 s), before `close` returns. When the Companion task ends for another
-  reason, it does the same after `closed` returns the reason.
+  1 s), before `close` returns. When the Companion task ends with an
+  error, it shuts down and reads in the same way after `closed` returns
+  the reason.
 - `close` on MRP sends the rest of the outbox, then TEARDOWN. Then it
-  shuts down the write side of the control and data connections and reads
-  until the device closes them. A socket closed with unread data sends a
-  reset, and the device can lose data that it has not read yet. TEARDOWN
-  and the close take at most 1 s.
+  shuts down the write side of the control, event and data connections at
+  the same time and reads until the device closes them. A socket closed
+  with unread data sends a reset, and the device can lose data that it has
+  not read yet. TEARDOWN and the close take at most 1 s.
+- When the MRP task ends with an error, it closes the open connections in
+  the same way, but without TEARDOWN, after `closed` returns the reason.
+  This takes at most 1 s.
+- A connect that fails before the task starts closes the open connections
+  in the same way, in at most 1 s, before it returns. MRP sends TEARDOWN
+  first if pair verify is done. When a step stalls, the connections are
+  dropped at once, so that the new try does not wait. A Companion connect
+  that fails after the task started drops the client, as above; the close
+  runs in the task, so the new try does not wait for it.
 - A `Siri` holds a client clone, so the connection stays open while it
   exists.
 

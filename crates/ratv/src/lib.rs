@@ -85,6 +85,14 @@ pub use options::{ClientOptions, PairOptions};
 #[cfg(all(feature = "companion", feature = "mrp"))]
 pub use siri::Siri;
 
+/// Time after which a unit test that waits for something that must come
+/// fails. Long, so that slow machines pass too. A wait that works ends when
+/// the thing comes. The same as `WAIT_LIMIT` of the integration tests, see
+/// `tests/support/watched.rs`. The test `tests/wait_limit.rs` checks this.
+#[cfg(test)]
+#[allow(dead_code, reason = "the tests of some features do not wait")]
+const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Checks a volume and limits it to 0.0 to 1.0. -0.0 becomes 0.0.
 #[cfg(any(feature = "companion", feature = "mrp"))]
 const fn volume_level(volume: f32) -> Result<f32, Error> {

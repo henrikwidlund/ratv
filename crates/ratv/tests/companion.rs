@@ -80,8 +80,11 @@ async fn pairing_timeout_names_step() {
         read_frame(&mut device, &mut conn).await.unwrap();
         read_frame(&mut device, &mut conn).await;
     });
-    let err = companion::pair_stream(client, &PairOptions::default())
+    let options = PairOptions::default();
+    let pair = companion::pair_stream(client, &options);
+    let err = tokio::time::timeout(WAIT_LIMIT, pair)
         .await
+        .unwrap()
         .unwrap_err();
     assert_eq!(err.to_string(), "pair-setup M2: timed out");
 }
@@ -110,7 +113,7 @@ async fn session_commands() {
     use companion::MediaControl::{Play, SetVolume, SkipBy};
 
     let (creds, controller) = pair().await;
-    let log = Arc::<Watched<Log>>::default();
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     let device = tokio::spawn(device_session(device_io, controller, log.clone()));
 
@@ -195,6 +198,7 @@ async fn session_commands() {
     // that was sent.
     assert!(log.lock().unwrap().client_closed);
     device.await.unwrap();
+    log.assert_closes(1).await;
     let log = log.lock().unwrap();
     assert_eq!(&log.hid[..4], &[(6, 1), (6, 2), (11, 1), (11, 2)]);
     assert_eq!(log.hid.len(), 10);
@@ -236,11 +240,12 @@ impl ratv_companion::message::Outgoing for Silent {
 #[tokio::test]
 async fn request_timeout() {
     let (creds, controller) = pair().await;
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
-    tokio::spawn(device_session(device_io, controller, Arc::default()));
+    tokio::spawn(device_session(device_io, controller, log.clone()));
     let mut opts = ClientOptions::default();
     opts.timeout = Duration::from_millis(100);
-    opts.connect_timeout = Some(Duration::from_secs(2));
+    opts.connect_timeout = Some(WAIT_LIMIT);
     let client = companion::Client::connect_stream(client_io, &creds, &opts)
         .await
         .unwrap();
@@ -248,20 +253,22 @@ async fn request_timeout() {
     assert!(matches!(err, Error::NoAnswer("silent")), "{err}");
     assert!(client.is_connected());
     let _ = client.request(&Silent).await;
-    let reason = tokio::time::timeout(Duration::from_secs(1), client.closed())
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
         .await
         .unwrap();
     assert!(
         matches!(reason.as_deref(), Some(Error::NoAnswer("requests"))),
         "{reason:?}"
     );
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
 async fn disconnect_fails_pending_requests() {
     let (creds, controller) = pair().await;
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
-    let device = tokio::spawn(device_session(device_io, controller, Arc::default()));
+    let device = tokio::spawn(device_session(device_io, controller, log.clone()));
     let client = companion::Client::connect_stream(client_io, &creds, &options())
         .await
         .unwrap();
@@ -270,18 +277,20 @@ async fn disconnect_fails_pending_requests() {
     let err = client.press(HidCommand::Up).await.unwrap_err();
     // `Closed` if the client saw the end before the press.
     assert!(matches!(err, Error::Disconnected | Error::Closed), "{err}");
-    let reason = tokio::time::timeout(Duration::from_secs(1), client.closed())
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
         .await
         .unwrap();
     assert!(reason.is_some());
     assert!(!client.is_connected());
+    log.no_close_check("the fake device is stopped, so it sees no close");
 }
 
 #[tokio::test]
 async fn clones_share_session() {
     let (creds, controller) = pair().await;
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
-    tokio::spawn(device_session(device_io, controller, Arc::default()));
+    tokio::spawn(device_session(device_io, controller, log.clone()));
     let client = companion::Client::connect_stream(client_io, &creds, &options())
         .await
         .unwrap();
@@ -298,6 +307,7 @@ async fn clones_share_session() {
     assert!(matches!(err, Error::Closed), "{err}");
     assert!(err.is_not_sent());
     client.close().await.unwrap();
+    log.assert_closes(1).await;
 }
 
 /// Stream whose writes wait while it is blocked, or fail.
@@ -355,17 +365,15 @@ type Blocked = Arc<Watched<(bool, Option<std::task::Waker>, bool)>>;
 
 /// Connects through a [`Gate`] with a timeout of 100 ms. Silent timeouts
 /// never close the connection.
-async fn connect_gated() -> (companion::Client, Arc<Watched<Log>>, Blocked) {
+async fn connect_gated() -> (companion::Client, Fake, Blocked) {
     // With the default of 2, two silent timeouts would close the connection.
     connect_gated_with(0).await
 }
 
 /// Connects through a [`Gate`] with a timeout of 100 ms.
-async fn connect_gated_with(
-    max_silent_timeouts: u32,
-) -> (companion::Client, Arc<Watched<Log>>, Blocked) {
+async fn connect_gated_with(max_silent_timeouts: u32) -> (companion::Client, Fake, Blocked) {
     let (creds, controller) = pair().await;
-    let log = Arc::<Watched<Log>>::default();
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let blocked = Blocked::default();
@@ -375,7 +383,7 @@ async fn connect_gated_with(
     };
     let mut opts = options();
     opts.timeout = Duration::from_millis(100);
-    opts.connect_timeout = Some(Duration::from_secs(2));
+    opts.connect_timeout = Some(WAIT_LIMIT);
     opts.max_silent_timeouts = max_silent_timeouts;
     let client = companion::Client::connect_stream(gate, &creds, &opts)
         .await
@@ -442,13 +450,15 @@ async fn request_not_written_is_not_sent() {
         .unwrap();
     let hid = log.lock().unwrap().hid.clone();
     assert_eq!(hid, [(6, 1), (1, 1)]);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// A request that is still in the outbox when the connection closes was not
 /// sent.
 #[tokio::test]
 async fn request_queued_at_close_is_not_sent() {
-    let (client, _log, blocked) = connect_gated().await;
+    let (client, log, blocked) = connect_gated().await;
     block_writes(&client, &blocked).await;
     // `biased` polls the request first, and its first poll queues it.
     let request = client.request(&Silent);
@@ -460,6 +470,8 @@ async fn request_queued_at_close_is_not_sent() {
     assert!(matches!(err, Error::Closed), "{err}");
     assert!(err.is_not_sent());
     assert!(!client.is_connected());
+    // Only writes fail, so the task still closes gracefully.
+    log.assert_closes(1).await;
 }
 
 /// Pauses the clock, for a test on an in-memory stream only. The paused
@@ -481,12 +493,15 @@ async fn hold_release_not_written_is_sent_later() {
         log.wait(|l| !l.hid.is_empty()).await;
         block_writes(&client, &blocked).await;
     };
-    let (result, ()) = tokio::join!(hold, block);
+    let both = async { tokio::join!(hold, block) };
+    let (result, ()) = tokio::time::timeout(WAIT_LIMIT, both).await.unwrap();
     let err = result.unwrap_err();
     assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
     unblock_writes(&blocked);
     settle(&client).await;
     assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// A Siri release that was not sent in time is sent by the drop.
@@ -506,6 +521,8 @@ async fn siri_release_not_written_is_sent_later() {
     unblock_writes(&blocked);
     settle(&client).await;
     assert_eq!(log.lock().unwrap().siri, ["start", "1+2+3", "stop"]);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// Requests that were not sent in time do not count as silent timeouts, so
@@ -522,13 +539,16 @@ async fn removed_requests_do_not_close() {
         let err = client.request(&Silent).await.unwrap_err();
         assert!(matches!(err, Error::SendTimeout("silent")), "{err}");
     };
-    let (result, ()) = tokio::join!(hold, other);
+    let both = async { tokio::join!(hold, other) };
+    let (result, ()) = tokio::time::timeout(WAIT_LIMIT, both).await.unwrap();
     let err = result.unwrap_err();
     assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
     unblock_writes(&blocked);
     settle(&client).await;
     assert!(client.is_connected());
     assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// A press or Siri start that was not sent in time sends no release.
@@ -548,6 +568,8 @@ async fn press_not_written_sends_no_release() {
     assert!(matches!(err, Error::SendTimeout("_siriStart")), "{err}");
     unblock_writes(&blocked);
     settle(&client).await;
+    drop(client);
+    log.assert_closes(1).await;
     let log = log.lock().unwrap();
     assert!(log.hid.is_empty(), "{:?}", log.hid);
     assert!(log.siri.is_empty(), "{:?}", log.siri);
@@ -570,8 +592,8 @@ impl ratv_companion::message::Outgoing for Filler {
 async fn release_queued_when_outbox_full() {
     let (client, log, blocked) = connect_gated().await;
     pause_clock();
-    let hold = client.hold(HidCommand::Select, Duration::from_millis(50));
-    tokio::pin!(hold);
+    // Boxed, so that its borrow of `client` ends when it is awaited.
+    let mut hold = Box::pin(client.hold(HidCommand::Select, Duration::from_millis(50)));
     // Sends the press. The hold is not polled again here after the device
     // has read the press.
     tokio::select! {
@@ -600,7 +622,10 @@ async fn release_queued_when_outbox_full() {
         .unwrap_err();
     assert!(matches!(err, Error::QueueFull), "{err}");
     // The release request is removed, then the guard queues it again.
-    let err = hold.await.unwrap_err();
+    let err = tokio::time::timeout(WAIT_LIMIT, hold)
+        .await
+        .unwrap()
+        .unwrap_err();
     assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
     unblock_writes(&blocked);
     // Not `settle`: its request does not fit while the outbox is full.
@@ -608,9 +633,12 @@ async fn release_queued_when_outbox_full() {
     // The press that did not fit would come before the release.
     assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
     assert_eq!(log.lock().unwrap().touches, []);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
-/// `close` ends also when the stop request was not sent in time.
+/// `close` ends also when the stop request was not sent in time, and the stop
+/// request is sent when the device reads again.
 #[tokio::test]
 async fn close_with_stop_not_written() {
     let (client, log, blocked) = connect_gated().await;
@@ -620,23 +648,50 @@ async fn close_with_stop_not_written() {
         let client = client.clone();
         async move { client.close().await }
     });
-    // Unblocks after the stop request was removed (100 ms limit), so the
-    // task then sees `close` and an empty outbox.
+    // Unblocks after the stop request was removed (100 ms limit) and
+    // queued again, so the task then sees `close` and the stop request.
     tokio::time::sleep(Duration::from_millis(500)).await;
     unblock_writes(&blocked);
-    tokio::time::timeout(Duration::from_secs(2), close)
+    tokio::time::timeout(WAIT_LIMIT, close)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     assert!(!client.is_connected());
-    assert!(!log.lock().unwrap().session_stopped);
+    log.assert_closes(1).await;
+    assert!(log.lock().unwrap().session_stopped);
+}
+
+/// `close` sends the stop request also when the outbox is full.
+#[tokio::test]
+async fn close_with_full_outbox_stops_session() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    block_writes(&client, &blocked).await;
+    let mut queued = 0;
+    let err = loop {
+        match client.send_event(&Filler(256 * 1024)).await {
+            Ok(()) => queued += 1,
+            Err(err) => break err,
+        }
+        assert!(queued < 8, "outbox not full");
+    };
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    // `biased` polls `close` first, and its first poll queues the stop
+    // request.
+    let unblock = async {
+        unblock_writes(&blocked);
+    };
+    let (result, ()) = tokio::join!(biased; client.close(), unblock);
+    result.unwrap();
+    log.assert_closes(1).await;
+    assert!(log.lock().unwrap().session_stopped);
 }
 
 /// A close after a silent timeout, while the write waits, is a clean close.
 #[tokio::test]
 async fn close_while_stalled() {
-    let (client, _log, blocked) = connect_gated_with(1).await;
+    let (client, log, blocked) = connect_gated_with(1).await;
     blocked.lock().unwrap().0 = true;
     // Taken by the task, so it counts as a silent timeout.
     let err = client.request(&Silent).await.unwrap_err();
@@ -649,13 +704,14 @@ async fn close_while_stalled() {
     // The stop request (100 ms limit) must end before the write does.
     tokio::time::sleep(Duration::from_millis(500)).await;
     unblock_writes(&blocked);
-    tokio::time::timeout(Duration::from_secs(2), close)
+    tokio::time::timeout(WAIT_LIMIT, close)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     let reason = client.closed().await;
     assert!(reason.is_none(), "{reason:?}");
+    log.assert_closes(1).await;
 }
 
 /// A stop request without an answer is a clean close.
@@ -663,22 +719,23 @@ async fn close_while_stalled() {
 async fn close_without_stop_reply() {
     let (client, log, _blocked) = connect_gated_with(1).await;
     log.lock().unwrap().no_stop_reply = true;
-    tokio::time::timeout(Duration::from_secs(2), client.close())
+    tokio::time::timeout(WAIT_LIMIT, client.close())
         .await
         .unwrap()
         .unwrap();
     assert!(log.lock().unwrap().session_stopped);
     let reason = client.closed().await;
     assert!(reason.is_none(), "{reason:?}");
+    log.assert_closes(1).await;
 }
 
 /// Event receivers close with the connection, also ones made after it.
 #[tokio::test]
 async fn events_close_with_connection() {
-    let (client, _log) = connect().await;
+    let (client, log) = connect().await;
     let mut before = client.events();
     client.close().await.unwrap();
-    let err = tokio::time::timeout(Duration::from_secs(1), before.recv())
+    let err = tokio::time::timeout(WAIT_LIMIT, before.recv())
         .await
         .unwrap()
         .unwrap_err();
@@ -687,8 +744,9 @@ async fn events_close_with_connection() {
         tokio::sync::broadcast::error::RecvError::Closed
     ));
     let mut after = client.events();
-    let after = tokio::time::timeout(Duration::from_secs(1), after.recv()).await;
+    let after = tokio::time::timeout(WAIT_LIMIT, after.recv()).await;
     assert!(after.unwrap().is_err());
+    log.assert_closes(1).await;
 }
 
 /// A close dropped while the stop request waits still closes.
@@ -704,51 +762,56 @@ async fn close_dropped_still_closes() {
         () = log.wait(|l| l.session_stopped) => {}
         result = client.close() => panic!("close ended: {result:?}"),
     }
-    tokio::time::timeout(Duration::from_secs(1), client.closed())
+    tokio::time::timeout(WAIT_LIMIT, client.closed())
         .await
         .unwrap();
     assert!(!client.is_connected());
+    log.assert_closes(1).await;
 }
 
 /// With `max_silent_timeouts` 1, the first timeout without data closes.
 #[tokio::test]
 async fn one_silent_timeout_closes() {
     let (creds, controller) = pair().await;
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
-    tokio::spawn(device_session(device_io, controller, Arc::default()));
+    tokio::spawn(device_session(device_io, controller, log.clone()));
     let mut opts = options();
     opts.timeout = Duration::from_millis(100);
-    opts.connect_timeout = Some(Duration::from_secs(2));
+    opts.connect_timeout = Some(WAIT_LIMIT);
     opts.max_silent_timeouts = 1;
     let client = companion::Client::connect_stream(client_io, &creds, &opts)
         .await
         .unwrap();
     let err = client.request(&Silent).await.unwrap_err();
     assert!(matches!(err, Error::NoAnswer("silent")), "{err}");
-    let reason = tokio::time::timeout(Duration::from_secs(1), client.closed())
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
         .await
         .unwrap();
     assert!(
         matches!(reason.as_deref(), Some(Error::NoAnswer("requests"))),
         "{reason:?}"
     );
+    log.assert_closes(1).await;
 }
 
 /// Requests that time out at the same time count as one silent timeout.
 #[tokio::test]
 async fn overlapping_silent_timeouts_count_once() {
     let (creds, controller) = pair().await;
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
-    tokio::spawn(device_session(device_io, controller, Arc::default()));
+    tokio::spawn(device_session(device_io, controller, log.clone()));
     let mut opts = options();
     opts.timeout = Duration::from_millis(100);
-    opts.connect_timeout = Some(Duration::from_secs(2));
+    opts.connect_timeout = Some(WAIT_LIMIT);
     opts.max_silent_timeouts = 2;
     let client = companion::Client::connect_stream(client_io, &creds, &opts)
         .await
         .unwrap();
     pause_clock();
-    let (a, b) = tokio::join!(client.request(&Silent), client.request(&Silent));
+    let both = async { tokio::join!(client.request(&Silent), client.request(&Silent)) };
+    let (a, b) = tokio::time::timeout(WAIT_LIMIT, both).await.unwrap();
     for err in [a.unwrap_err(), b.unwrap_err()] {
         assert!(matches!(err, Error::NoAnswer("silent")), "{err}");
     }
@@ -757,32 +820,40 @@ async fn overlapping_silent_timeouts_count_once() {
     // sleep ends.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(client.is_connected());
-    let err = client.request(&Silent).await.unwrap_err();
+    let err = tokio::time::timeout(WAIT_LIMIT, client.request(&Silent))
+        .await
+        .unwrap()
+        .unwrap_err();
     assert!(matches!(err, Error::NoAnswer("silent")), "{err}");
-    let reason = tokio::time::timeout(Duration::from_secs(1), client.closed())
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
         .await
         .unwrap();
     assert!(
         matches!(reason.as_deref(), Some(Error::NoAnswer("requests"))),
         "{reason:?}"
     );
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
 async fn zero_silent_timeouts_keep_connection() {
     let (creds, controller) = pair().await;
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
-    tokio::spawn(device_session(device_io, controller, Arc::default()));
+    tokio::spawn(device_session(device_io, controller, log.clone()));
     let mut opts = options();
     opts.timeout = Duration::from_millis(50);
-    opts.connect_timeout = Some(Duration::from_secs(2));
+    opts.connect_timeout = Some(WAIT_LIMIT);
     opts.max_silent_timeouts = 0;
     let client = companion::Client::connect_stream(client_io, &creds, &opts)
         .await
         .unwrap();
     pause_clock();
     for _ in 0..3 {
-        let err = client.request(&Silent).await.unwrap_err();
+        let err = tokio::time::timeout(WAIT_LIMIT, client.request(&Silent))
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(matches!(err, Error::NoAnswer("silent")), "{err}");
     }
     // A wait for a close that must not come. The paused clock moves only
@@ -791,6 +862,8 @@ async fn zero_silent_timeouts_keep_connection() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(client.is_connected());
     client.press(HidCommand::Up).await.unwrap();
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
@@ -803,8 +876,11 @@ async fn verify_with_unknown_credentials_fails() {
         creds.accessory_id().to_vec(),
         creds.client_id().to_vec(),
     );
+    // Pair-verify fails, so no session starts and no close check is needed.
+    // The fake closes first here; the MRP fake waits for the client close.
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
-    tokio::spawn(device_session(device_io, controller, Arc::default()));
+    tokio::spawn(device_session(device_io, controller, log.clone()));
     let err = companion::Client::connect_stream(client_io, &creds, &options())
         .await
         .unwrap_err();
@@ -825,8 +901,11 @@ async fn verify_with_other_device_fails() {
         b"58:55:CA:00:00:03".to_vec(),
         creds.client_id().to_vec(),
     );
+    // Pair-verify fails, so no session starts and no close check is needed.
+    // The fake closes first here; the MRP fake waits for the client close.
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
-    tokio::spawn(device_session(device_io, controller, Arc::default()));
+    tokio::spawn(device_session(device_io, controller, log.clone()));
     let err = companion::Client::connect_stream(client_io, &creds, &options())
         .await
         .unwrap_err();
@@ -847,12 +926,14 @@ async fn count_connects<T>(listener: TcpListener, client: impl Future<Output = T
             result = &mut client => break result,
         }
     };
-    // A wait for a connect that must not come. Each attempt of the client
-    // connects before the client gives up on it, and no attempt starts after
-    // the client returns, so a short wait finds a late one.
-    while let Ok(Ok((s, _))) =
-        tokio::time::timeout(Duration::from_millis(50), listener.accept()).await
-    {
+    loop {
+        // Own limit: a connect that must not come. Each attempt connects
+        // before the client gives up on it, and none starts after the client
+        // returns.
+        let accepted = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+        let Ok(Ok((s, _))) = accepted else {
+            break;
+        };
         open.push(s);
     }
     (result, open.len())
@@ -880,21 +961,27 @@ async fn stalled_connect_starts_again() {
     let (creds, controller) = pair().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        // The first connection gets no answer.
-        let (_silent, _) = listener.accept().await.unwrap();
-        let (tcp, _) = listener.accept().await.unwrap();
-        serve(tcp, controller, Arc::default()).await;
+    let log = Fake::default();
+    tokio::spawn({
+        let log = log.clone();
+        async move {
+            // The first connection gets no answer.
+            let (_silent, _) = listener.accept().await.unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            device_session(tcp, controller, log).await;
+        }
     });
     let mut options = options();
     options.stall_timeout = Some(Duration::from_millis(200));
     let start = Instant::now();
-    companion::Client::connect(addr, &creds, &options)
+    let client = companion::Client::connect(addr, &creds, &options)
         .await
         .unwrap();
     let elapsed = start.elapsed();
     assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
@@ -915,7 +1002,7 @@ async fn stalled_connect_starts_again_only_once() {
 #[tokio::test]
 async fn hold_released_when_canceled() {
     let (creds, controller) = pair().await;
-    let log = Arc::<Watched<Log>>::default();
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let client = companion::Client::connect_stream(client_io, &creds, &options())
@@ -930,6 +1017,8 @@ async fn hold_released_when_canceled() {
         result = hold => panic!("hold ended: {result:?}"),
     }
     assert_released(&log).await;
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// A hold dropped in its sleep sends the release.
@@ -938,14 +1027,13 @@ async fn hold_released_when_canceled_in_sleep() {
     let (client, log) = connect().await;
     pause_clock();
     let hold = client.hold(HidCommand::Select, Duration::from_secs(10));
-    // The paused clock moves only when all tasks wait, so the answer to the
-    // press is handled first, and the hold is dropped in its sleep.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), hold)
-            .await
-            .is_err()
-    );
+    // Own limit: the paused clock moves only when all tasks wait, so the
+    // press is answered first, and the hold is dropped in its sleep.
+    let result = tokio::time::timeout(Duration::from_millis(100), hold).await;
+    assert!(result.is_err());
     assert_released(&log).await;
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// Waits for a press and its release from a dropped hold.
@@ -960,7 +1048,7 @@ async fn assert_released(log: &Watched<Log>) {
 #[tokio::test]
 async fn double_tap_sends_two_clicks() {
     let (creds, controller) = pair().await;
-    let log = Arc::<Watched<Log>>::default();
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let client = companion::Client::connect_stream(client_io, &creds, &options())
@@ -969,12 +1057,14 @@ async fn double_tap_sends_two_clicks() {
     client.double_tap(HidCommand::Home).await.unwrap();
     let hid = log.lock().unwrap().hid.clone();
     assert_eq!(hid, [(7, 1), (7, 2), (7, 1), (7, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
 async fn too_large_message_fails_and_connection_stays() {
     let (creds, controller) = pair().await;
-    let log = Arc::<Watched<Log>>::default();
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let client = companion::Client::connect_stream(client_io, &creds, &options())
@@ -997,12 +1087,14 @@ async fn too_large_message_fails_and_connection_stays() {
     assert_eq!(client.text().await.unwrap().as_deref(), Some("hel"));
     client.double_tap(HidCommand::Home).await.unwrap();
     assert_eq!(log.lock().unwrap().hid.len(), 4);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
 async fn swipe_lifted_when_canceled() {
     let (creds, controller) = pair().await;
-    let log = Arc::<Watched<Log>>::default();
+    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let client = companion::Client::connect_stream(client_io, &creds, &options())
@@ -1027,6 +1119,8 @@ async fn swipe_lifted_when_canceled() {
         panic!("{touches:?}");
     };
     assert_eq!((up.0, up.1), (last.0, last.1), "{touches:?}");
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// A swipe whose move does not fit in the outbox lifts the finger at the
@@ -1034,8 +1128,8 @@ async fn swipe_lifted_when_canceled() {
 #[tokio::test]
 async fn swipe_lifted_when_move_not_queued() {
     let (client, log, blocked) = connect_gated().await;
-    let swipe = client.swipe((0.5, 0.5), (0.5, 0.1), Duration::from_secs(10));
-    tokio::pin!(swipe);
+    // Boxed, so that its borrow of `client` ends when it is awaited.
+    let mut swipe = Box::pin(client.swipe((0.5, 0.5), (0.5, 0.1), Duration::from_secs(10)));
     // Sends the press. The swipe is not polled again here after the device
     // has read the press.
     tokio::select! {
@@ -1049,7 +1143,7 @@ async fn swipe_lifted_when_move_not_queued() {
         queued += 1;
         assert!(queued < 8, "outbox not full");
     }
-    let err = tokio::time::timeout(Duration::from_secs(2), swipe)
+    let err = tokio::time::timeout(WAIT_LIMIT, swipe)
         .await
         .unwrap()
         .unwrap_err();
@@ -1062,15 +1156,17 @@ async fn swipe_lifted_when_move_not_queued() {
         panic!("{touches:?}");
     };
     assert_eq!((up.0, up.1), (last.0, last.1), "{touches:?}");
+    drop(client);
+    log.assert_closes(1).await;
 }
 
-async fn connect() -> (companion::Client, Arc<Watched<Log>>) {
+async fn connect() -> (companion::Client, Fake) {
     connect_with(Log::default()).await
 }
 
-async fn connect_with(log: Log) -> (companion::Client, Arc<Watched<Log>>) {
+async fn connect_with(log: Log) -> (companion::Client, Fake) {
     let (creds, controller) = pair().await;
-    let log = Arc::new(Watched::from(log));
+    let log = Fake::new(log);
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let client = companion::Client::connect_stream(client_io, &creds, &options())
@@ -1081,7 +1177,10 @@ async fn connect_with(log: Log) -> (companion::Client, Arc<Watched<Log>>) {
 
 /// Time of `turn_on` after a sleep that started at `start`.
 async fn turn_on_after(client: &companion::Client, start: tokio::time::Instant) -> Duration {
-    client.turn_on().await.unwrap();
+    tokio::time::timeout(WAIT_LIMIT, client.turn_on())
+        .await
+        .unwrap()
+        .unwrap();
     start.elapsed()
 }
 
@@ -1098,6 +1197,8 @@ async fn turn_on_waits_after_turn_off() {
     let start = tokio::time::Instant::now();
     let took = turn_on_after(&client, start).await;
     assert!(took < Duration::from_secs(1), "{took:?}");
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// A sleep from another remote, seen as an event, also delays `turn_on`.
@@ -1109,13 +1210,16 @@ async fn turn_on_waits_after_asleep_event() {
     // Before the event, so the wait is at least 6 s from here.
     let start = tokio::time::Instant::now();
     settle(&client).await;
+    let event = tokio::time::timeout(WAIT_LIMIT, events.recv()).await;
     assert!(matches!(
-        events.recv().await.unwrap(),
+        event.unwrap().unwrap(),
         Event::SystemStatus(AttentionState::Asleep)
     ));
     let took = turn_on_after(&client, start).await;
     assert!(took >= Duration::from_secs(6), "{took:?}");
     assert_eq!(log.lock().unwrap().hid.last(), Some(&(13, 2)));
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// Waits until the device has read all messages that were sent before.
@@ -1142,6 +1246,8 @@ async fn siri() {
     // Dropping releases Siri too.
     drop(client.start_siri(&options).await.unwrap());
     settle(&client).await;
+    drop(client);
+    log.assert_closes(1).await;
 
     let log = log.lock().unwrap();
     assert_eq!(
@@ -1161,28 +1267,34 @@ async fn siri() {
 
 #[tokio::test]
 async fn state_read_when_connecting() {
-    let (client, _) = connect().await;
+    let (client, log) = connect().await;
     assert_eq!(client.siri_enabled(), Some(true));
     assert_eq!(client.guide_supported(), Some(true));
     assert_eq!(client.media_controls(), Some(MediaControlFlags(0x103)));
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
 async fn now_playing_read_when_connecting() {
-    let (client, _) = connect().await;
+    let (client, log) = connect().await;
     let np = client.now_playing().borrow().clone();
     assert_eq!(np.title.as_deref(), Some("Nocturne"));
     assert_eq!(np.state, Some(companion::PlaybackState::Playing));
     assert_eq!(np.artwork.as_deref(), Some(&b"jpeg"[..]));
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// The power state is read when connecting, and each power state event
 /// updates it. The last value stays after the close.
 #[tokio::test]
 async fn power_state_read_when_connecting() {
-    let (client, _) = connect().await;
+    let (client, log) = connect().await;
     assert_eq!(client.last_power_state(), AttentionState::Awake);
-    let (client, _) = connect_with(Log {
+    drop(client);
+    log.assert_closes(1).await;
+    let (client, log) = connect_with(Log {
         attention: Some(2),
         ..Log::default()
     })
@@ -1194,39 +1306,46 @@ async fn power_state_read_when_connecting() {
     assert_eq!(client.last_power_state(), AttentionState::Awake);
     client.close().await.unwrap();
     assert_eq!(client.last_power_state(), AttentionState::Awake);
+    log.assert_closes(1).await;
 }
 
 /// A power state event that comes before the answer to the connect fetch
 /// is kept.
 #[tokio::test]
 async fn power_state_event_before_fetch_answer_is_kept() {
-    let (client, _) = connect_with(Log {
+    let (client, log) = connect_with(Log {
         status_event: Some(1),
         ..Log::default()
     })
     .await;
     assert_eq!(client.last_power_state(), AttentionState::Asleep);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// An unknown power state from an event that comes before the answer to the
 /// connect fetch is kept too.
 #[tokio::test]
 async fn unknown_power_state_event_before_fetch_answer_is_kept() {
-    let (client, _) = connect_with(Log {
+    let (client, log) = connect_with(Log {
         status_event: Some(0),
         ..Log::default()
     })
     .await;
     assert_eq!(client.last_power_state(), AttentionState::Unknown);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// An answer to `power_state` does not replace a state from an event.
 #[tokio::test]
 async fn power_state_answer_does_not_replace_event() {
-    let (client, _) = connect().await;
+    let (client, log) = connect().await;
     client.request(&SendSystemStatus(2)).await.unwrap();
     assert_eq!(client.power_state().await.unwrap(), AttentionState::Awake);
     assert_eq!(client.last_power_state(), AttentionState::Screensaver);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// An optional request that gets no answer does not start the connect again.
@@ -1235,34 +1354,56 @@ async fn connect_without_optional_answer() {
     let (creds, controller) = pair().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let log = Arc::new(Watched::from(Log {
+    let log = Fake::new(Log {
         no_now_playing: true,
         ..Log::default()
-    }));
+    });
+    let device_log = log.clone();
     let accepted = Arc::new(AtomicUsize::new(0));
     let count = accepted.clone();
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
             count.fetch_add(1, Ordering::Relaxed);
-            tokio::spawn(serve(tcp, controller.clone(), log.clone()));
+            tokio::spawn(device_session(tcp, controller.clone(), device_log.clone()));
         }
     });
-    let mut opts = options();
-    opts.stall_timeout = Some(Duration::from_millis(300));
-    let client = companion::Client::connect(addr, &creds, &opts)
+    let client = companion::Client::connect(addr, &creds, &no_now_playing_options())
         .await
         .unwrap();
     assert!(client.is_connected());
     assert_eq!(client.now_playing().borrow().title, None);
     assert_eq!(accepted.load(Ordering::Relaxed), 1);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A connect that fails after the session started stops the session.
+#[tokio::test]
+async fn failed_connect_stops_session() {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(Log {
+        fail_system_info: true,
+        ..Log::default()
+    });
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let err = companion::Client::connect_stream(client_io, &creds, &options())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Companion(ratv_companion::Error::Device { .. })),
+        "{err}"
+    );
+    log.assert_closes(1).await;
+    assert!(log.lock().unwrap().session_stopped);
 }
 
 /// After a now playing event that cannot be read, the first one that can be
 /// read counts as a change, also when it is empty.
 #[tokio::test]
 async fn first_now_playing_event_is_a_change() {
-    let (client, _log) = connect_with(Log {
+    let (client, log) = connect_with(Log {
         late_now_playing: true,
         ..Log::default()
     })
@@ -1272,13 +1413,15 @@ async fn first_now_playing_event_is_a_change() {
     client.accounts().await.unwrap();
     assert!(rx.has_changed().unwrap());
     assert_eq!(*rx.borrow_and_update(), companion::NowPlaying::default());
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// The screen event that answers the connect fetch is not sent to `events`,
 /// also when it comes after connect. The next one is.
 #[tokio::test]
 async fn late_screen_fetch_answer_not_sent() {
-    let (client, _log) = connect_with(Log {
+    let (client, log) = connect_with(Log {
         late_screen: true,
         ..Log::default()
     })
@@ -1294,12 +1437,14 @@ async fn late_screen_fetch_answer_not_sent() {
         }
     }
     assert_eq!(screens, [false]);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// A `Siri` kept over a close gives `Closed`, not `SiriActive`.
 #[tokio::test]
 async fn siri_kept_over_close() {
-    let (client, _log) = connect().await;
+    let (client, log) = connect().await;
     let kept = client
         .start_siri(&companion::SiriOptions::default())
         .await
@@ -1314,6 +1459,7 @@ async fn siri_kept_over_close() {
     let mut kept = kept;
     let err = kept.send(&[1, 2, 3]).await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
@@ -1338,6 +1484,7 @@ async fn siri_off_fails_before_start() {
         .err()
         .unwrap();
     assert!(matches!(err, Error::Closed), "{err}");
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
@@ -1349,7 +1496,7 @@ async fn siri_status_event_updates_state() {
             empty(e);
         }
     }
-    let (client, _) = connect().await;
+    let (client, log) = connect().await;
     let mut events = client.events();
     client.request(&TurnSiriOff).await.unwrap();
     assert_eq!(
@@ -1361,6 +1508,8 @@ async fn siri_status_event_updates_state() {
         client.start_siri(&companion::SiriOptions::default()).await,
         Err(Error::SiriDisabled)
     ));
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
@@ -1372,7 +1521,7 @@ async fn media_control_event_updates_state() {
             empty(e);
         }
     }
-    let (client, _) = connect().await;
+    let (client, log) = connect().await;
     let mut events = client.events();
     client.request(&ClosePlayer).await.unwrap();
     assert_eq!(
@@ -1387,6 +1536,7 @@ async fn media_control_event_updates_state() {
     assert_eq!(client.media_controls(), Some(MediaControlFlags(0)));
     client.close().await.unwrap();
     assert_eq!(client.media_controls(), Some(MediaControlFlags(0)));
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
@@ -1429,6 +1579,8 @@ async fn siri_endpoint() {
     siri.finish().await.unwrap();
     settle(&client).await;
     assert_eq!(log.lock().unwrap().siri[3..], ["start", "1", "stop"]);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// An endpoint before any audio is most likely from an earlier session, so
@@ -1458,6 +1610,8 @@ async fn siri_endpoint_before_audio() {
         log.lock().unwrap().siri,
         ["start", "endpoint reply", "stop"]
     );
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// Dropping Siri after the device stopped recording sends no release either.
@@ -1485,6 +1639,8 @@ async fn siri_dropped_after_endpoint() {
         log.lock().unwrap().siri,
         ["start", "99+1+1+1+1", "endpoint reply"]
     );
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// Device volumes outside 0.0 to 1.0 are limited; a value too large for f32
@@ -1509,6 +1665,8 @@ async fn volume_limited() {
         ),
         "{err}"
     );
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 /// After the device stopped recording, sending and `finish` are not errors,
@@ -1547,6 +1705,7 @@ async fn siri_ended_then_closed() {
     // No release is sent, so a closed connection is not an error.
     siri.finish().await.unwrap();
     assert!(!log.lock().unwrap().siri.iter().any(|s| s == "stop"));
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
@@ -1559,6 +1718,8 @@ async fn siri_without_audio() {
     assert!(matches!(siri.finish().await, Err(Error::SiriNoAudio)));
     settle(&client).await;
     assert_eq!(log.lock().unwrap().siri, ["start", "stop"]);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
@@ -1570,11 +1731,13 @@ async fn siri_ptt_flags() {
     siri.send(&[1, 2]).await.unwrap();
     siri.finish().await.unwrap();
     assert_eq!(log.lock().unwrap().siri_ptt, [Some(1); 2]);
+    drop(client);
+    log.assert_closes(1).await;
 }
 
 #[tokio::test]
 async fn siri_packet_too_large() {
-    let (client, _log) = connect().await;
+    let (client, log) = connect().await;
     let mut siri = client
         .start_siri(&companion::SiriOptions::default())
         .await
@@ -1584,6 +1747,8 @@ async fn siri_packet_too_large() {
         matches!(err, Error::InvalidArgument(Argument::PacketSize)),
         "{err}"
     );
+    drop((siri, client));
+    log.assert_closes(1).await;
 }
 
 #[cfg(feature = "opus")]
@@ -1598,6 +1763,8 @@ async fn siri_pcm() {
     siri.push_pcm(&[100; 100]).await.unwrap();
     siri.push_pcm(&[-100; 600]).await.unwrap();
     siri.finish().await.unwrap();
+    drop(client);
+    log.assert_closes(1).await;
     let log = log.lock().unwrap();
     assert_eq!(log.siri.len(), 3);
     assert_eq!(log.siri[1].split('+').count(), 3);
@@ -1611,11 +1778,11 @@ async fn apple_tv_siri_uses_companion() {
     let (creds, controller) = pair().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let log = Arc::<Watched<Log>>::default();
+    let log = Fake::default();
     let device_log = log.clone();
     tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
-        serve(tcp, controller, device_log).await;
+        device_session(tcp, controller, device_log).await;
     });
     let endpoints = Endpoints {
         companion: Some(addr),
@@ -1663,6 +1830,7 @@ async fn apple_tv_siri_uses_companion() {
     assert_eq!(tv.siri_enabled(), None);
     assert_eq!(tv.guide_supported(), None);
     assert_eq!(tv.media_controls(), None);
+    log.assert_closes(1).await;
 }
 
 /// Without now playing data, the wait ends when the only protocol closes.
@@ -1672,15 +1840,15 @@ async fn apple_tv_now_playing_wait_ends_on_close() {
     use ratv::{AppleTv, Endpoints};
 
     let (creds, controller) = pair().await;
-    let log = Arc::new(Watched::from(Log {
+    let log = Fake::new(Log {
         no_now_playing: true,
         ..Log::default()
-    }));
+    });
     let endpoints = Endpoints {
-        companion: Some(listen(controller, log).await),
+        companion: Some(listen(controller, log.clone()).await),
         airplay: None,
     };
-    let tv = AppleTv::connect(&endpoints, &creds, &options())
+    let tv = AppleTv::connect(&endpoints, &creds, &no_now_playing_options())
         .await
         .unwrap();
     assert!(!tv.now_playing_known());
@@ -1688,12 +1856,21 @@ async fn apple_tv_now_playing_wait_ends_on_close() {
         tv.close().await.unwrap();
     };
     let wait = tokio::time::timeout(
-        Duration::from_secs(2),
+        WAIT_LIMIT,
         tv.wait_now_playing_known(Duration::from_secs(30)),
     );
     // `biased` polls `wait` first, so it waits before the close starts.
     let (known, ()) = tokio::join!(biased; wait, close);
     assert!(!known.unwrap());
+    log.assert_closes(1).await;
+}
+
+/// Options for a device that does not answer the now playing fetch. The
+/// connect skips the fetch after the stall limit, so it is short.
+fn no_now_playing_options() -> ClientOptions {
+    let mut options = options();
+    options.stall_timeout = Some(Duration::from_millis(300));
+    options
 }
 
 /// Without now playing data, the wait ends at the limit and the protocol stays open.
@@ -1703,20 +1880,21 @@ async fn apple_tv_now_playing_wait_ends_at_limit() {
     use ratv::{AppleTv, Endpoints, Protocol};
 
     let (creds, controller) = pair().await;
-    let log = Arc::new(Watched::from(Log {
+    let log = Fake::new(Log {
         no_now_playing: true,
         ..Log::default()
-    }));
+    });
     let endpoints = Endpoints {
-        companion: Some(listen(controller, log).await),
+        companion: Some(listen(controller, log.clone()).await),
         airplay: None,
     };
-    let tv = AppleTv::connect(&endpoints, &creds, &options())
+    let tv = AppleTv::connect(&endpoints, &creds, &no_now_playing_options())
         .await
         .unwrap();
     assert!(!tv.wait_now_playing_known(Duration::from_millis(50)).await);
     assert!(tv.is_open(Protocol::Companion));
     tv.close().await.unwrap();
+    log.assert_closes(1).await;
 }
 
 /// The wait ends when the first now playing event that can be read comes.
@@ -1728,13 +1906,13 @@ async fn apple_tv_now_playing_wait_ends_on_data() {
     // An empty first event makes the value known too.
     for title in [None, Some("Nocturne")] {
         let (creds, controller) = pair().await;
-        let log = Arc::new(Watched::from(Log {
+        let log = Fake::new(Log {
             late_now_playing: true,
             late_title: title.is_some(),
             ..Log::default()
-        }));
+        });
         let endpoints = Endpoints {
-            companion: Some(listen(controller, log).await),
+            companion: Some(listen(controller, log.clone()).await),
             airplay: None,
         };
         let tv = AppleTv::connect(&endpoints, &creds, &options())
@@ -1743,15 +1921,13 @@ async fn apple_tv_now_playing_wait_ends_on_data() {
         assert!(!tv.now_playing_known());
         let np = tv.now_playing();
         assert_eq!(np.borrow().title, None);
-        let (known, accounts) = tokio::join!(
-            tv.wait_now_playing_known(Duration::from_secs(2)),
-            tv.accounts()
-        );
+        let (known, accounts) = tokio::join!(tv.wait_now_playing_known(WAIT_LIMIT), tv.accounts());
         accounts.unwrap();
         assert!(known);
         // The merged value holds the data once it is known.
         assert_eq!(np.borrow().title.as_deref(), title);
         tv.close().await.unwrap();
+        log.assert_closes(1).await;
     }
 }
 
@@ -1761,7 +1937,7 @@ async fn apple_tv_now_playing_wait_ends_on_data() {
 async fn apple_tv_from_companion_client() {
     use ratv::{AppleTv, Protocol};
 
-    let (client, _log) = connect().await;
+    let (client, log) = connect().await;
     let tv = AppleTv::from_clients(Some(client), None, &options()).unwrap();
     assert!(tv.is_open(Protocol::Companion));
     assert!(!tv.is_open(Protocol::Mrp));
@@ -1771,12 +1947,13 @@ async fn apple_tv_from_companion_client() {
     let np = tv.now_playing();
     assert_eq!(np.borrow().title.as_deref(), Some("Nocturne"));
     tv.close().await.unwrap();
+    log.assert_closes(1).await;
 }
 
 /// Companion-only handle on a fake device with these settings. Waits until
 /// the merged now playing holds the device data.
 #[cfg(feature = "mrp")]
-async fn apple_tv_with(log: Log) -> (ratv::AppleTv, Arc<Watched<Log>>) {
+async fn apple_tv_with(log: Log) -> (ratv::AppleTv, Fake) {
     let (client, log) = connect_with(log).await;
     let tv = ratv::AppleTv::from_clients(Some(client), None, &options()).unwrap();
     assert!(tv.wait_now_playing_known(WAIT_LIMIT).await);
@@ -1806,6 +1983,7 @@ async fn play_pause_in_screensaver_resumes_paused() {
     assert_eq!(tv.last_power_state(), AttentionState::Awake);
     tv.play_pause().await.unwrap();
     tv.close().await.unwrap();
+    log.assert_closes(1).await;
     assert_sent(&log, &[(5, 1), (5, 2), (14, 1), (14, 2)], &[1]);
 }
 
@@ -1827,6 +2005,7 @@ async fn play_pause_dropped_before_menu_answer_keeps_screensaver() {
     }
     assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
     tv.close().await.unwrap();
+    log.assert_closes(1).await;
     // The release comes from the drop guard of the key press.
     assert_sent(&log, &[(5, 1), (5, 2)], &[]);
 }
@@ -1846,6 +2025,7 @@ async fn play_pause_in_screensaver_while_playing_only_wakes() {
     );
     tv.play_pause().await.unwrap();
     tv.close().await.unwrap();
+    log.assert_closes(1).await;
     assert_sent(&log, &[(5, 1), (5, 2)], &[]);
 }
 
@@ -1862,6 +2042,7 @@ async fn play_pause_in_screensaver_keeps_newer_state() {
     tv.play_pause().await.unwrap();
     assert_eq!(tv.last_power_state(), AttentionState::Asleep);
     tv.close().await.unwrap();
+    log.assert_closes(1).await;
     assert_sent(&log, &[(5, 1), (5, 2)], &[]);
 }
 
@@ -1881,6 +2062,7 @@ async fn power_state_answer_stored_when_connect_fetch_failed() {
     assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
     tv.play_pause().await.unwrap();
     tv.close().await.unwrap();
+    log.assert_closes(1).await;
     assert_sent(&log, &[(5, 1), (5, 2)], &[]);
 }
 
@@ -1901,6 +2083,7 @@ async fn unknown_fetch_answer_is_not_stored() {
     assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
     tv.play_pause().await.unwrap();
     tv.close().await.unwrap();
+    log.assert_closes(1).await;
     assert_sent(&log, &[(5, 1), (5, 2)], &[]);
 }
 
@@ -1918,6 +2101,7 @@ async fn play_pause_menu_error_keeps_newer_state() {
     assert!(tv.play_pause().await.is_err());
     assert_eq!(tv.last_power_state(), AttentionState::Idle);
     tv.close().await.unwrap();
+    log.assert_closes(1).await;
     assert_sent(&log, &[(5, 1), (5, 2)], &[]);
 }
 
@@ -1939,6 +2123,7 @@ async fn play_pause_menu_error_keeps_screensaver() {
     );
     assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
     tv.close().await.unwrap();
+    log.assert_closes(1).await;
     assert_sent(&log, &[(5, 1), (5, 2)], &[]);
 }
 
@@ -1956,6 +2141,7 @@ async fn play_pause_at_same_time_wakes_once() {
     a.unwrap();
     b.unwrap();
     tv.close().await.unwrap();
+    log.assert_closes(1).await;
     let (mut hid, media) = {
         let log = log.lock().unwrap();
         (log.hid.clone(), log.media.clone())
@@ -1981,6 +2167,7 @@ async fn play_pause_after_screensaver_event() {
     assert_eq!(tv.last_power_state(), AttentionState::Screensaver);
     tv.play_pause().await.unwrap();
     tv.close().await.unwrap();
+    log.assert_closes(1).await;
     assert_sent(&log, &[(14, 1), (14, 2), (5, 1), (5, 2)], &[]);
     assert_eq!(tv.last_power_state(), AttentionState::Unknown);
 }
@@ -1993,9 +2180,9 @@ async fn apple_tv_connects_missing_companion() {
     use ratv::{AppleTv, Endpoints, Protocol};
 
     let (creds, controller) = pair().await;
-    let log = Arc::<Watched<Log>>::default();
+    let log = Fake::default();
     let endpoints = Endpoints {
-        companion: Some(listen(controller, log).await),
+        companion: Some(listen(controller, log.clone()).await),
         airplay: None,
     };
     let tv = AppleTv::connect(&endpoints, &creds, &options())
@@ -2018,6 +2205,8 @@ async fn apple_tv_connects_missing_companion() {
     assert_eq!(np.title.as_deref(), Some("Nocturne"));
     new.turn_on().await.unwrap();
     new.close().await.unwrap();
+    // The first connection and the new one.
+    log.assert_closes(2).await;
 }
 
 /// Options with each time limit that is refused, and the argument it names.
@@ -2092,8 +2281,8 @@ async fn zero_time_limits_are_refused() {
     );
     assert_nothing_sent(device_io).await;
 
-    // A wait for a connect that must not come. A connect made by the calls
-    // above is done before they return, so a short wait finds it.
+    // Own limit: a connect that must not come. A connect by the
+    // calls above is done before they return, so this finds it.
     let accepted = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
     assert!(accepted.is_err(), "connected");
 }
@@ -2104,13 +2293,14 @@ async fn zero_time_limits_are_refused() {
 async fn device_id_is_sent() {
     let (creds, controller) = pair().await;
     let connect = async |options: &ClientOptions| {
-        let log = Arc::<Watched<Log>>::default();
+        let log = Fake::default();
         let (client_io, device_io) = tokio::io::duplex(8192);
         tokio::spawn(device_session(device_io, controller.clone(), log.clone()));
         let client = companion::Client::connect_stream(client_io, &creds, options)
             .await
             .unwrap();
         client.close().await.unwrap();
+        log.assert_closes(1).await;
         log.lock().unwrap().system_ids.clone().unwrap()
     };
     let mut options = options();
@@ -2127,4 +2317,74 @@ async fn device_id_is_sent() {
     // Locally administered, unicast.
     assert_eq!(mac.0[0] & 0x03, 0x02);
     assert_eq!(connect(&options).await, (id.clone(), id));
+}
+
+/// `close` stops the session and closes the connection gracefully.
+#[tokio::test]
+async fn close_is_graceful() {
+    let (client, log) = connect().await;
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert!(log.lock().unwrap().session_stopped);
+}
+
+/// Dropping the last clone stops the session and closes the connection
+/// gracefully, as `close` does. A message that was queued before is sent
+/// first.
+#[tokio::test]
+async fn drop_of_last_clone_is_graceful() {
+    let (client, log) = connect().await;
+    let clone = client.clone();
+    drop(client);
+    clone.press(HidCommand::Up).await.unwrap();
+    // Only queued: the device does not answer the screensaver key.
+    clone.press(HidCommand::Screensaver).await.unwrap();
+    drop(clone);
+    log.assert_closes(1).await;
+    let log = log.lock().unwrap();
+    assert!(log.session_stopped);
+    assert_eq!(log.hid, [(1, 1), (1, 2), (11, 1), (11, 2)]);
+}
+
+/// A `Siri` holds a clone: the connection stays open until it is finished.
+/// Then the drop of its clone closes gracefully.
+#[tokio::test]
+async fn drop_after_siri_is_graceful() {
+    let (client, log) = connect().await;
+    let options = companion::SiriOptions::default();
+    let mut siri = client.start_siri(&options).await.unwrap();
+    drop(client);
+    siri.send(&[0; 4]).await.unwrap();
+    siri.finish().await.unwrap();
+    log.assert_closes(1).await;
+    let log = log.lock().unwrap();
+    assert!(log.session_stopped);
+    assert_eq!(log.siri, ["start", "4", "stop"]);
+}
+
+/// A `Fake` panics when it is dropped after a client session started on it,
+/// and the test did not check the closes.
+#[tokio::test]
+#[should_panic(expected = "did not check the closes")]
+async fn a_fake_without_close_check_panics() {
+    let (client, log) = connect().await;
+    drop(client);
+    drop(log);
+}
+
+/// The fake sees a stream that is dropped as a plain close, and a `Fake`
+/// with a plain close panics when it is dropped, unless the test allows it.
+#[tokio::test]
+async fn a_dropped_stream_is_a_plain_close_for_the_fake() {
+    let (mut device, client) = tokio::io::duplex(64);
+    drop(client);
+    assert!(!client_waits_for_close(&mut device).await);
+    let log = Fake::default();
+    log.lock().unwrap().closes.add(false);
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(log)));
+    assert!(dropped.is_err(), "the fake did not see the plain close");
+    let log = Fake::default();
+    log.lock().unwrap().closes.add(false);
+    log.allow_plain_close();
+    drop(log);
 }

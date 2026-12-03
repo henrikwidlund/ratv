@@ -76,6 +76,8 @@ struct Log {
     /// Commands that fail with handler status 404, without a command list.
     /// Checked before `late_commands`.
     not_supported: Vec<i32>,
+    /// How the client closed the control, event and data connections.
+    closes: ClientCloses,
 }
 
 fn credentials() -> Credentials {
@@ -106,10 +108,12 @@ async fn try_read_msg(s: &mut TcpStream, ch: &mut Channel) -> std::io::Result<Op
     }
 }
 
+/// Sends a reply. A write error is ignored: the client closed, and the next
+/// read sees it.
 async fn reply(s: &mut TcpStream, ch: &mut Channel, req: &Message, body: &[u8]) {
     let cseq = req.cseq().map_or_default(|c| c.to_string());
     ch.send_response(req.protocol(), 200, "OK", &[("CSeq", &cseq)], body);
-    s.write_all(&ch.take_transmit()).await.unwrap();
+    let _ = s.write_all(&ch.take_transmit()).await;
 }
 
 /// Encodes a framed `ProtocolMessage` with a payload and header fields.
@@ -146,6 +150,8 @@ enum Fault {
     DataPort,
     /// `DEVICE_INFO` gets no answer.
     DeviceInfo,
+    /// RECORD and the data stream SETUP get no answer.
+    Record,
     /// The data stream closes after the connect handshake.
     DropData,
     /// Feedback requests get no answer.
@@ -154,7 +160,7 @@ enum Fault {
 
 struct Device {
     port: u16,
-    log: Arc<Watched<Log>>,
+    log: Fake,
 }
 
 async fn start_device() -> Device {
@@ -164,13 +170,23 @@ async fn start_device() -> Device {
 async fn start_faulty_device(fault: Fault) -> Device {
     let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = control.local_addr().unwrap().port();
-    let log = Arc::<Watched<Log>>::default();
-    tokio::spawn(run_device(control, log.clone(), fault));
+    let log = Fake::default();
+    tokio::spawn(serve(control, vec![(log.clone(), fault)]));
     Device { port, log }
 }
 
-async fn run_device(listener: TcpListener, log: Arc<Watched<Log>>, fault: Fault) {
-    let (mut s, _) = listener.accept().await.unwrap();
+/// Accepts a control connection on `listener` for each entry of `devices`,
+/// and runs the fake device with that log and fault on it in its own task.
+/// So a new connection is served while an earlier session still runs.
+async fn serve(listener: TcpListener, devices: Vec<(Arc<Watched<Log>>, Fault)>) {
+    for (log, fault) in devices {
+        let (s, _) = listener.accept().await.unwrap();
+        tokio::spawn(run_device(s, log, fault));
+    }
+}
+
+/// Runs the fake device on the control connection `s`.
+async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
     let mut ch = Channel::new();
     let controller_ltpk = SigningKey::from_bytes(&CLIENT_SEED)
         .verifying_key()
@@ -196,6 +212,7 @@ async fn run_device(listener: TcpListener, log: Arc<Watched<Log>>, fault: Fault)
                 if let Some(sec) = verify.shared_secret() {
                     secret = Some(sec.clone());
                     ch.enable_encryption(keys::control(sec, Side::Device));
+                    log.lock().unwrap().closes.started = true;
                 }
             }
             ("SETUP", _) => {
@@ -233,11 +250,9 @@ async fn run_device(listener: TcpListener, log: Arc<Watched<Log>>, fault: Fault)
                     .encode();
                     match fault {
                         Fault::DataPort => drop(listener),
+                        Fault::Record => continue,
                         Fault::DeviceInfo => {
-                            tokio::spawn(async move {
-                                let (mut s, _) = listener.accept().await.unwrap();
-                                while s.read(&mut [0; 256]).await.is_ok_and(|n| n > 0) {}
-                            });
+                            tokio::spawn(silent_data_stream(listener, log.clone()));
                         }
                         Fault::None | Fault::DropData | Fault::NoFeedback => {
                             let drop = matches!(fault, Fault::DropData);
@@ -247,7 +262,11 @@ async fn run_device(listener: TcpListener, log: Arc<Watched<Log>>, fault: Fault)
                     reply(&mut s, &mut ch, &req, &resp).await;
                 }
             }
-            ("RECORD", _) => reply(&mut s, &mut ch, &req, b"").await,
+            ("RECORD", _) => {
+                if !matches!(fault, Fault::Record) {
+                    reply(&mut s, &mut ch, &req, b"").await;
+                }
+            }
             ("POST", "/feedback") => {
                 log.lock().unwrap().feedback += 1;
                 if !matches!(fault, Fault::NoFeedback) {
@@ -263,6 +282,20 @@ async fn run_device(listener: TcpListener, log: Arc<Watched<Log>>, fault: Fault)
     };
     // Set before the drop of `s`, so the client sees it once it reads the end.
     log.lock().unwrap().control_eof = eof;
+    count_close(&mut s, eof, &log).await;
+}
+
+/// A data stream that reads and drops all, and sends nothing.
+async fn silent_data_stream(listener: TcpListener, log: Arc<Watched<Log>>) {
+    let (mut s, _) = listener.accept().await.unwrap();
+    let eof = loop {
+        match s.read(&mut [0; 256]).await {
+            Ok(0) => break true,
+            Ok(_) => {}
+            Err(_) => break false,
+        }
+    };
+    count_close(&mut s, eof, &log).await;
 }
 
 /// Sends one request right after it connects, before RECORD is answered.
@@ -271,12 +304,18 @@ async fn event_channel(listener: TcpListener, secret: SharedSecret, log: Arc<Wat
     let mut ch = Channel::new();
     ch.enable_encryption(keys::events(&secret, Side::Device));
     ch.send_request("POST", "/command", "RTSP/1.0", &[("CSeq", "7")], b"x");
-    s.write_all(&ch.take_transmit()).await.unwrap();
-    while let Some(m) = read_msg(&mut s, &mut ch).await {
+    // A write error is ignored: the client closed, and the read below sees it.
+    let _ = s.write_all(&ch.take_transmit()).await;
+    let eof = loop {
+        let m = match try_read_msg(&mut s, &mut ch).await {
+            Ok(Some(m)) => m,
+            end => break end.is_ok(),
+        };
         assert_eq!(m.status(), Some(200));
         assert_eq!(m.cseq(), Some(7));
         log.lock().unwrap().event_acks += 1;
-    }
+    };
+    count_close(&mut s, eof, &log).await;
 }
 
 /// With `drop`, closes after the answer to `CLIENT_UPDATES_CONFIG`.
@@ -299,15 +338,19 @@ async fn data_stream(
             let out = log.lock().unwrap().push_now.take();
             if let Some(out) = out {
                 ds.send(&out);
-                s.write_all(&ds.take_transmit()).await.unwrap();
+                // A write error is ignored: the client closed, and the next
+                // read sees it.
+                let _ = s.write_all(&ds.take_transmit()).await;
             }
             continue;
         };
-        // Windows reports a closed connection as a reset.
+        // A reset: the client closed without a graceful close.
         let Ok(n) = read else {
+            count_close(&mut s, false, &log).await;
             return;
         };
         if n == 0 {
+            count_close(&mut s, true, &log).await;
             return;
         }
         let (mut close, mut command) = (false, false);
@@ -326,7 +369,9 @@ async fn data_stream(
             ds.send(&out);
         }
         if ds.has_transmit() {
-            s.write_all(&ds.take_transmit()).await.unwrap();
+            // A write error is ignored: the client closed, and the next read
+            // sees it.
+            let _ = s.write_all(&ds.take_transmit()).await;
         }
         if close {
             close_gracefully(s).await;
@@ -698,7 +743,8 @@ fn handle_volume(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> O
 
 fn options() -> ClientOptions {
     let mut options = ClientOptions::default();
-    options.timeout = Duration::from_secs(2);
+    // Not reached when the fake answers.
+    options.timeout = WAIT_LIMIT;
     options
 }
 

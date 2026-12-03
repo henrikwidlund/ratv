@@ -1,5 +1,7 @@
 //! Checks that logs are in the `session` span of their connection, pairing or
 //! `AppleTv` connect, and that they do not hold the PIN or the credentials.
+//! Also checks that they hold personal data only with the feature
+//! `sensitive-logs`. CI runs this file with and without the feature.
 //!
 //! One test in its own binary: no other test thread can register a log
 //! callsite while the capture starts, which could turn it off.
@@ -73,12 +75,152 @@ mod mrp_device {
                 }
             }
 
+            /// Panics unless each of `data` is in the logs if `shown`, and
+            /// not in the logs if not `shown`. Checks the text as whole
+            /// words, and its bytes as a list of numbers, as binary data is
+            /// logged.
+            fn assert_in_logs(logs: &LogBuffer, data: &[&str], shown: bool) {
+                let text = logs.text();
+                for item in data {
+                    let bytes = format!("{:?}", item.as_bytes());
+                    // Without the brackets, so it is also found inside a longer list.
+                    let bytes = &bytes[1..bytes.len() - 1];
+                    let found = in_words(&text, item) || in_byte_list(&text, bytes);
+                    assert_eq!(found, shown, "{item:?} in logs: {found}\n{text}");
+                }
+            }
+
+            /// True if `text` has `item` as whole words: the chars before
+            /// and after it are not letters or digits, so "Ben" is not
+            /// found in "Bench". In a byte string, as `b"KStray frame"`, the
+            /// bytes next to it can be letters, so there each match counts.
+            fn in_words(text: &str, item: &str) -> bool {
+                text.match_indices(item).any(|(i, _)| {
+                    let (head, tail) = (&text[..i], &text[i + item.len()..]);
+                    let before = head.chars().next_back();
+                    let after = tail.chars().next();
+                    let whole = !before.is_some_and(char::is_alphanumeric)
+                        && !after.is_some_and(char::is_alphanumeric);
+                    whole || in_byte_string(head, tail)
+                })
+            }
+
+            /// True if `head` ends inside a byte string `b"..."` that `tail`
+            /// closes on the same line.
+            fn in_byte_string(head: &str, tail: &str) -> bool {
+                let line = &head[head.rfind('\n').map_or(0, |n| n + 1)..];
+                line.rfind("b\"")
+                    .is_some_and(|start| !line[start + 2..].contains('"'))
+                    && tail.lines().next().is_some_and(|l| l.contains('"'))
+            }
+
+            /// True if `text` has `bytes` (numbers split by ", ") as whole
+            /// numbers in a byte list, so "66, 101" is not found in "166, 101".
+            fn in_byte_list(text: &str, bytes: &str) -> bool {
+                text.match_indices(bytes).any(|(i, _)| {
+                    let before = text[..i].ends_with(['[', ' ']);
+                    let after = text[i + bytes.len()..].starts_with([']', ',']);
+                    before && after
+                })
+            }
+
             #[tokio::test]
-            async fn logs_are_in_session_span() {
+            async fn logs_are_in_session_span_and_show_personal_data_only_with_feature() {
                 companion_logs().await;
                 mrp_logs().await;
                 apple_tv_logs().await;
                 warn_keeps_span_at_info().await;
+                personal_data_logs().await;
+            }
+
+            /// Titles, account names, text input, data that the client cannot
+            /// read and messages sent during Siri are in the logs only with
+            /// the feature `sensitive-logs`. Without the feature, the device
+            /// name is not in the logs either.
+            async fn personal_data_logs() {
+                let (logs, _guard) = LogBuffer::capture();
+                let (creds, controller) = companion_fake::pair().await;
+                let log = companion_fake::Fake::default();
+                let addr = companion_fake::listen(controller, log.clone()).await;
+                let client = companion::Client::connect(addr, &creds, &companion_fake::options())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    client.now_playing().borrow().title.as_deref(),
+                    Some("Nocturne")
+                );
+                let accounts = client.accounts().await.unwrap();
+                assert_eq!(accounts[0].name, "Anna");
+                client.set_text("Quiet words").await.unwrap();
+                assert_eq!(client.text().await.unwrap().as_deref(), Some("Quiet words"));
+                // Text input data that the client cannot read.
+                log.lock().unwrap().text_data = Some(b"Hidden field".to_vec());
+                client.text().await.unwrap_err();
+                // A frame that is no message comes before the answer.
+                log.lock().unwrap().invalid_payload = Some("Stray frame".into());
+                client.press(HidCommand::Select).await.unwrap();
+                client.close().await.unwrap();
+                log.assert_closes(1).await;
+
+                let device = mrp_fake::start_device().await;
+                let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+                let mrp_creds = mrp_fake::credentials();
+                let client = mrp::Client::connect(addr, &mrp_creds, &mrp_fake::options())
+                    .await
+                    .unwrap();
+                assert_eq!(client.device_info().name, "Fake TV");
+                let mut np = client.now_playing();
+                tokio::time::timeout(mrp_fake::WAIT_LIMIT, np.wait_for(|n| n.title.is_some()))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(np.borrow().title.as_deref(), Some("Song"));
+                let siri = client.start_siri().await.unwrap();
+                let answer = mrp_fake::proto::TextInputMessage {
+                    text: Some("Siri answer".into()),
+                    ..Default::default()
+                };
+                // Sent by the device after it reads the next message.
+                device.log.lock().unwrap().push = Some(mrp_fake::mrp(&answer, None, 0));
+                let text = mrp_fake::proto::TextInputMessage {
+                    text: Some("Siri note".into()),
+                    ..Default::default()
+                };
+                client.send(&text).await.unwrap();
+                // The reply comes after the pushed message, so that message is logged.
+                client.command(mrp::Command::Pause).await.unwrap();
+                drop(siri);
+                client.close().await.unwrap();
+                device.log.assert_closes(3).await;
+
+                assert_no_secrets(&logs, &[&creds, &mrp_creds]);
+                assert_in_logs(
+                    &logs,
+                    &[
+                        "Nocturne",
+                        "Anna",
+                        "Ben",
+                        "Quiet words",
+                        "Hidden field",
+                        "Stray frame",
+                        "Song",
+                        "Siri note",
+                        "Siri answer",
+                    ],
+                    cfg!(feature = "sensitive-logs"),
+                );
+                // Logged without its fields when the feature is off.
+                assert!(logs.text().contains("sent during Siri"), "{}", logs.text());
+                assert!(
+                    logs.text().contains("received during Siri"),
+                    "{}",
+                    logs.text()
+                );
+                // Without the feature, nothing logs the device name. Full
+                // messages with the feature can show it.
+                if !cfg!(feature = "sensitive-logs") {
+                    assert_in_logs(&logs, &["Fake TV"], false);
+                }
             }
 
             /// With the filter at `info`, a `warn` line is still in its
@@ -113,7 +255,8 @@ mod mrp_device {
             async fn companion_logs() {
                 let (logs, _guard) = LogBuffer::capture();
                 let (creds, controller) = companion_fake::pair().await;
-                let addr = companion_fake::listen(controller, Arc::default()).await;
+                let log = companion_fake::Fake::default();
+                let addr = companion_fake::listen(controller, log.clone()).await;
                 let client = companion::Client::connect(addr, &creds, &companion_fake::options())
                     .await
                     .unwrap();
@@ -124,6 +267,7 @@ mod mrp_device {
                 siri.finish().await.unwrap();
                 drop(client.start_siri(&siri_options).await.unwrap());
                 client.close().await.unwrap();
+                log.assert_closes(1).await;
                 assert_no_secrets(&logs, &[&creds]);
 
                 let pairing = logs.span_of("waiting for PIN");
@@ -183,6 +327,7 @@ mod mrp_device {
                 siri.finish().await.unwrap();
                 drop(client.start_siri().await.unwrap());
                 client.close().await.unwrap();
+                device.log.assert_closes(3).await;
                 assert_no_secrets(&logs, &[&paired, &creds]);
 
                 let pairing = logs.span_of("waiting for PIN");
@@ -232,7 +377,8 @@ mod mrp_device {
                         .to_bytes(),
                     metadata: None,
                 };
-                let comp_addr = companion_fake::listen(controller, Arc::default()).await;
+                let comp_log = companion_fake::Fake::default();
+                let comp_addr = companion_fake::listen(controller, comp_log.clone()).await;
                 let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let closed_addr = closed.local_addr().unwrap();
                 drop(closed);
@@ -256,6 +402,8 @@ mod mrp_device {
                     .unwrap()
                     .unwrap();
                 tv.close().await.unwrap();
+                comp_log.assert_closes(1).await;
+                device.log.assert_closes(3).await;
                 assert_no_secrets(&logs, &[&credentials]);
 
                 let first_span = logs.span_of("one protocol failed to connect");

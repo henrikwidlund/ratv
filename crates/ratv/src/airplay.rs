@@ -8,7 +8,7 @@ use ratv_airplay::datastream::DataStream;
 use ratv_airplay::http::Message;
 use ratv_airplay::keys::{self, Side};
 use ratv_airplay::rtsp::{self, ClientInfo, DataStreamSetup, Session};
-use ratv_hap::{Credentials, pair_verify};
+use ratv_hap::{Credentials, SharedSecret, pair_verify};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
@@ -16,6 +16,7 @@ use crate::{Error, rng, tcp};
 
 pub(crate) const READ_CHUNK: usize = 4096;
 /// Time for [`teardown`]: send TEARDOWN, then close the connections cleanly.
+/// Also the time for [`close`].
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// `addr` with another port. Keeps the IPv6 zone, unlike `SocketAddr::new`.
@@ -45,6 +46,9 @@ pub(crate) struct Connections {
 }
 
 /// Connects, runs pair-verify and sets up the event and data connections.
+/// If a step after pair-verify fails, sends TEARDOWN and closes the
+/// connections with [`teardown`]; for pair-verify, see [`verify`]. After a
+/// stall ([`Error::is_stall`]), the connections are dropped at once.
 pub(crate) async fn connect(
     addr: SocketAddr,
     credentials: &Credentials,
@@ -53,25 +57,13 @@ pub(crate) async fn connect(
 ) -> Result<Connections, Error> {
     let mut control = tcp::connect(addr, timeout).await?;
     let mut channel = Channel::new();
-    let mut session = Session::new(
-        control.local_addr()?.ip(),
-        rng::u32(),
-        rng::u64(),
-        rng::u32(),
-    );
-
-    let mut rng = rng::os();
-    let (m1, state) = pair_verify::start(credentials, &mut rng);
-    session.pair_verify(&mut channel, &m1);
-    let m2 = ok(tokio::time::timeout(timeout, exchange(&mut control, &mut channel)).await??)?;
-    let (m3, state) = state.handle_m2(&m2.body())?;
-    session.pair_verify(&mut channel, &m3);
-    let m4 = ok(tokio::time::timeout(timeout, exchange(&mut control, &mut channel)).await??)?;
-    let secret = state.handle_m4(&m4.body())?;
+    let (mut session, secret) = verify(&mut control, &mut channel, credentials, timeout).await?;
     channel.enable_encryption(keys::control(&secret, Side::Client));
     tracing::debug!("pair-verify done");
 
     // Borrows end with the block, so TEARDOWN can be sent if a step fails.
+    // The events connection is kept outside, so it can be closed then too.
+    let mut events_slot = None;
     let streams = async {
         let session_uuid = rng::uuid();
         session.setup_events(
@@ -92,7 +84,7 @@ pub(crate) async fn connect(
         let event_port = rtsp::event_port(&resp)?;
         tracing::debug!(event_port, "event SETUP done");
 
-        let mut events = tcp::connect(with_port(addr, event_port), timeout).await?;
+        let events = events_slot.insert(tcp::connect(with_port(addr, event_port), timeout).await?);
         let mut event_channel = Channel::new();
         event_channel.enable_encryption(keys::events(&secret, Side::Client));
 
@@ -111,10 +103,10 @@ pub(crate) async fn connect(
         );
         let (record, resp) = tokio::time::timeout(timeout, async {
             let record =
-                exchange_with_events(&mut control, &mut channel, &mut events, &mut event_channel)
+                exchange_with_events(&mut control, &mut channel, events, &mut event_channel)
                     .await?;
             let setup =
-                exchange_with_events(&mut control, &mut channel, &mut events, &mut event_channel)
+                exchange_with_events(&mut control, &mut channel, events, &mut event_channel)
                     .await?;
             Ok::<_, Error>((record, setup))
         })
@@ -128,17 +120,28 @@ pub(crate) async fn connect(
             keys::data_stream(&secret, seed, Side::Client),
             0x1_0000_0000 | u64::from(rng::u32()),
         );
-        Ok::<_, Error>((events, event_channel, data, stream))
+        Ok::<_, Error>((event_channel, data, stream))
     }
     .await;
-    let (events, event_channel, data, stream) = match streams {
+    let (event_channel, data, stream) = match streams {
         Ok(s) => s,
         Err(err) => {
             tracing::debug!(%err, "setup failed");
-            teardown(&mut control, &mut channel, &mut session, None).await;
+            // A device that does not answer would only delay the new try.
+            if !err.is_stall() {
+                teardown(
+                    &mut control,
+                    &mut channel,
+                    &mut session,
+                    events_slot.as_mut(),
+                    None,
+                )
+                .await;
+            }
             return Err(err);
         }
     };
+    let events = events_slot.expect("set when the setup worked");
     Ok(Connections {
         control,
         channel,
@@ -150,19 +153,81 @@ pub(crate) async fn connect(
     })
 }
 
+/// Runs pair-verify on `control`. Returns the session and the shared secret.
+/// On an error that is not a stall ([`Error::is_stall`]), closes `control`
+/// with [`close`].
+async fn verify(
+    control: &mut TcpStream,
+    channel: &mut Channel,
+    credentials: &Credentials,
+    timeout: Duration,
+) -> Result<(Session, SharedSecret), Error> {
+    let result: Result<_, Error> = async {
+        let mut session = Session::new(
+            control.local_addr()?.ip(),
+            rng::u32(),
+            rng::u64(),
+            rng::u32(),
+        );
+        let mut rng = rng::os();
+        let (m1, state) = pair_verify::start(credentials, &mut rng);
+        session.pair_verify(channel, &m1);
+        let m2 = ok(tokio::time::timeout(timeout, exchange(control, channel)).await??)?;
+        let (m3, state) = state.handle_m2(&m2.body())?;
+        session.pair_verify(channel, &m3);
+        let m4 = ok(tokio::time::timeout(timeout, exchange(control, channel)).await??)?;
+        let secret = state.handle_m4(&m4.body())?;
+        Ok((session, secret))
+    }
+    .await;
+    if let Err(err) = &result {
+        tracing::debug!(%err, "pair-verify failed");
+        // A device that does not answer would only delay the new try.
+        if !err.is_stall() {
+            close(control, None, None).await;
+        }
+    }
+    result
+}
+
+impl Connections {
+    /// [`teardown`] with the events and data connections.
+    pub(crate) async fn teardown(&mut self) {
+        teardown(
+            &mut self.control,
+            &mut self.channel,
+            &mut self.session,
+            Some(&mut self.events),
+            Some(&mut self.data),
+        )
+        .await;
+    }
+
+    /// [`close`] with all connections, without TEARDOWN.
+    pub(crate) async fn close(&mut self) {
+        close(
+            &mut self.control,
+            Some(&mut self.events),
+            Some(&mut self.data),
+        )
+        .await;
+    }
+}
+
 fn ok(resp: Message) -> Result<Message, Error> {
     rtsp::check(&resp)?;
     Ok(resp)
 }
 
 /// Sends TEARDOWN so the device ends the session, then closes `control`, and
-/// `data` if given, with [`tcp::close_gracefully`], so the device reads all
-/// sent data. The response is read and dropped. All of it takes at most
-/// [`TEARDOWN_TIMEOUT`]. Errors are ignored.
-pub(crate) async fn teardown(
+/// `events` and `data` if given, with [`tcp::close_gracefully`], so the
+/// device reads all sent data. The response is read and dropped. All of it
+/// takes at most [`TEARDOWN_TIMEOUT`]. Errors are ignored.
+async fn teardown(
     control: &mut TcpStream,
     channel: &mut Channel,
     session: &mut Session,
+    events: Option<&mut TcpStream>,
     data: Option<&mut TcpStream>,
 ) {
     tracing::debug!("TEARDOWN");
@@ -170,15 +235,42 @@ pub(crate) async fn teardown(
     let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, async {
         // The reads below also stop on an error.
         let _ = flush(control, channel).await;
-        // After the flush, so the data stream closes after TEARDOWN is sent.
-        match data {
-            Some(data) => {
-                tokio::join!(tcp::close_gracefully(control), tcp::close_gracefully(data));
-            }
-            None => tcp::close_gracefully(control).await,
-        }
+        // After the flush, so the other connections close after TEARDOWN is sent.
+        close_all(control, events, data).await;
     })
     .await;
+}
+
+/// Closes `control`, and `events` and `data` if given, with
+/// [`tcp::close_gracefully`], without TEARDOWN, so the device reads all sent
+/// data. Takes at most [`TEARDOWN_TIMEOUT`].
+async fn close(
+    control: &mut TcpStream,
+    events: Option<&mut TcpStream>,
+    data: Option<&mut TcpStream>,
+) {
+    let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, close_all(control, events, data)).await;
+}
+
+/// Closes `control`, and `events` and `data` if given, at the same time with
+/// [`tcp::close_gracefully`]. Has no time limit.
+async fn close_all(
+    control: &mut TcpStream,
+    events: Option<&mut TcpStream>,
+    data: Option<&mut TcpStream>,
+) {
+    tokio::join!(
+        tcp::close_gracefully(control),
+        close_if_open(events),
+        close_if_open(data)
+    );
+}
+
+/// [`tcp::close_gracefully`] for a connection that may not be open.
+async fn close_if_open(stream: Option<&mut TcpStream>) {
+    if let Some(stream) = stream {
+        tcp::close_gracefully(stream).await;
+    }
 }
 
 /// Writes all queued bytes of a channel.

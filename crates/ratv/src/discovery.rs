@@ -342,7 +342,7 @@ mod tests {
             seen += 1;
             d.identifier() == Some("ABC")
         });
-        let devices = tokio::time::timeout(Duration::from_secs(5), scan)
+        let devices = tokio::time::timeout(crate::WAIT_LIMIT, scan)
             .await
             .expect("scan_until did not stop")
             .unwrap();

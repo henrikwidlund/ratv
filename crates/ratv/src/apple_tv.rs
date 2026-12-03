@@ -281,7 +281,13 @@ impl Scrubs {
 /// | Siri | Companion, else MRP |
 ///
 /// Clones share the connections. If one protocol closes, calls that the
-/// other protocol supports use the other one.
+/// other protocol supports use the other one. Dropping the last clone closes
+/// the connections in the background, within 1 s, while the runtime runs; see
+/// [`companion::Client`] and [`mrp::Client`]. Clones of the clients from
+/// [`companion`](Self::companion) and [`mrp`](Self::mrp), handles from
+/// [`connect_missing`](Self::connect_missing) and a [`Siri`] keep the
+/// connection of their protocol open too. Call [`close`](Self::close) to wait
+/// for the close.
 ///
 /// Playback calls check [`NowPlaying::commands`]. If the app does not list a
 /// command, they use another way to do the same, for example a key press.

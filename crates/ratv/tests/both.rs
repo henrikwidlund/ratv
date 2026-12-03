@@ -14,8 +14,6 @@ mod mrp_device {
         include!("support/companion_device.rs");
 
         mod tests {
-            use std::sync::Arc;
-
             use ed25519_dalek::SigningKey;
             use ratv::mrp::Command;
             use ratv::{AppleTv, Endpoints};
@@ -30,7 +28,7 @@ mod mrp_device {
             /// MRP and Companion devices that accept the same credentials.
             async fn connect(
                 configure: impl FnOnce(&mut mrp::Log),
-            ) -> (Arc<MrpLog>, Arc<CompanionLog>, AppleTv) {
+            ) -> (mrp::Fake, companion::Fake, AppleTv) {
                 connect_with(configure, &mrp::options()).await
             }
 
@@ -52,7 +50,7 @@ mod mrp_device {
             async fn connect_with(
                 configure: impl FnOnce(&mut mrp::Log),
                 options: &ratv::ClientOptions,
-            ) -> (Arc<MrpLog>, Arc<CompanionLog>, AppleTv) {
+            ) -> (mrp::Fake, companion::Fake, AppleTv) {
                 let device = mrp::start_device().await;
                 configure(&mut device.log.lock().unwrap());
                 let controller = PairedController {
@@ -62,7 +60,7 @@ mod mrp_device {
                         .to_bytes(),
                     metadata: None,
                 };
-                let comp_log = Arc::<CompanionLog>::default();
+                let comp_log = companion::Fake::default();
                 let comp_addr = listen(controller, comp_log.clone()).await;
                 let endpoints = Endpoints {
                     companion: Some(comp_addr),
@@ -91,7 +89,7 @@ mod mrp_device {
                     companion: Some(addr),
                     airplay: Some(addr),
                 };
-                let (_, _, tv) = connect(|_| {}).await;
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
                 let credentials = mrp::credentials();
                 let cases: [(Change, Argument); 3] = [
                     (|o| o.timeout = Duration::ZERO, Argument::Timeout),
@@ -130,17 +128,17 @@ mod mrp_device {
                     Err(Error::InvalidArgument(Argument::Timeout)) => {}
                     other => panic!("{other:?}"),
                 }
-                // A wait for a connect that must not come. A connect made by
-                // the calls above is done before they return, so a short
-                // wait finds it.
-                let accepted =
-                    tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+                let accept = listener.accept();
+                // Own limit: a connect that must not come. A connect by the
+                // calls above is done before they return, so this finds it.
+                let accepted = tokio::time::timeout(Duration::from_millis(50), accept).await;
                 assert!(accepted.is_err(), "connected");
                 // Valid options with all protocols open give `None`.
                 let options = mrp::options();
                 let none = tv.connect_missing(&endpoints, &credentials, &options).await;
                 assert!(none.unwrap().is_none());
                 tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
             }
 
             /// The command list comes with the 404 answer to `BeginRewind`. It
@@ -153,6 +151,7 @@ mod mrp_device {
                 // The skip was done, so the end sends nothing.
                 tv.end_rewind().await.unwrap();
                 tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
                 assert_eq!(
                     mrp_log.lock().unwrap().commands,
                     [Command::BeginRewind as i32, Command::SkipBackward as i32]
@@ -168,13 +167,13 @@ mod mrp_device {
 
                 use ratv::Protocol;
 
-                let (_mrp_log, _comp_log, tv) = connect(|_| {}).await;
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
                 tv.mrp().unwrap().close().await.unwrap();
                 assert!(tv.closed().await.is_none());
-                // A wait for an end that must not come. The closed MRP would
+                let end = tv.closed_protocol();
+                // Own limit: an end that must not come. The closed MRP would
                 // end it at once, so a short wait finds it.
-                let waited =
-                    tokio::time::timeout(Duration::from_millis(100), tv.closed_protocol()).await;
+                let waited = tokio::time::timeout(Duration::from_millis(100), end).await;
                 assert!(waited.is_err());
                 let close = async {
                     tv.companion().unwrap().close().await.unwrap();
@@ -185,6 +184,7 @@ mod mrp_device {
                 let (protocol, reason) = closed.unwrap();
                 assert_eq!(protocol, Protocol::Companion);
                 assert!(reason.is_none(), "{reason:?}");
+                assert_graceful(&mrp_log, &comp_log).await;
             }
 
             /// In the screensaver, `play_pause` presses Menu, then waits for
@@ -241,6 +241,7 @@ mod mrp_device {
                 let (result, ()) = tokio::join!(biased; tv.play_pause(), release);
                 result.unwrap();
                 tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
                 // The app lists neither Play nor TogglePlayPause, so `play`
                 // presses the play/pause key.
                 let hid = [(5, 1), (5, 2), (14, 1), (14, 2)];
@@ -268,6 +269,7 @@ mod mrp_device {
                 assert_eq!(client.last_power_state(), AttentionState::Screensaver);
                 tv.play_pause().await.unwrap();
                 tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
                 // The app does not list `TogglePlayPause`, so the playing
                 // item gets `Pause`.
                 assert_sent(&mrp_log, &comp_log, &[Command::Pause], &[], &[]);
@@ -297,12 +299,36 @@ mod mrp_device {
                 tv.begin_fast_forward().await.unwrap();
                 tv.end_fast_forward().await.unwrap();
                 tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
                 assert_eq!(mrp_log.lock().unwrap().commands, refused.map(|c| c as i32));
                 let comp_log = comp_log.lock().unwrap();
                 // Play, Pause, FastForwardBegin, FastForwardEnd.
                 assert_eq!(comp_log.media, [1, 2, 8, 9]);
                 // The play/pause key: down and up.
                 assert_eq!(comp_log.hid, [(14, 1), (14, 2)]);
+            }
+
+            /// `close` and a drop of the last clone end the sessions and
+            /// close all connections gracefully.
+            #[tokio::test]
+            async fn close_and_drop_are_graceful() {
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                drop(tv);
+                assert_graceful(&mrp_log, &comp_log).await;
+            }
+
+            /// Waits until the client has ended both sessions and closed all
+            /// connections gracefully. Use it in each test that closes or
+            /// drops an `AppleTv`.
+            async fn assert_graceful(mrp_log: &mrp::Fake, comp_log: &companion::Fake) {
+                mrp_log.assert_closes(3).await;
+                comp_log.assert_closes(1).await;
+                assert!(mrp_log.lock().unwrap().teardown);
+                assert!(comp_log.lock().unwrap().session_stopped);
             }
         }
     }

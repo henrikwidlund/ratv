@@ -64,7 +64,17 @@ First release, version 0.1.0.
 - Logs with `tracing` when feature `companion`, `mrp` or `discovery` is on,
   with a `session` span (level `error`) for each connection and pairing, and
   for `AppleTv::connect` and `connect_missing`. Lines at `warn` and `info`
-  keep the span fields.
+  keep the span fields. Titles, account names, text input and the fields
+  of MRP messages sent and received during Siri are in the logs only with
+  feature `sensitive-logs`.
+- Dropping the last clone of `companion::Client` or `mrp::Client` ends the
+  session on the device and closes the connections cleanly, in the
+  background, within 1 s, while the runtime runs. After a connection error
+  or a failed connect, the open connections are also closed cleanly,
+  within 1 s. A connect step that gets no answer drops its connections at
+  once, or closes them in the background, so the next try does not wait.
+  `companion::Client::close` sends the session stop also when the send
+  queue is full.
 - `ClientOptions::device_id` is a `MacAddress`. `MacAddress` parses
   `AA:BB:CC:DD:EE:FF` and `aa-bb-cc-dd-ee-ff` and shows upper case with `:`.
   Other text gives `Error::InvalidArgument(Argument::MacAddress)`.

@@ -14,10 +14,15 @@ use ratv_companion::message::{Message, MessageType};
 use ratv_companion::{Connection, FrameType, pairing};
 use ratv_hap::accessory::{PairSetupServer, PairVerifyServer, PairedController};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 include!("close.rs");
 include!("watched.rs");
+
+/// A stream of the fake device: in memory or TCP.
+trait DeviceIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> DeviceIo for T {}
 
 // Same as the fake MRP device, so one set of credentials works for both.
 const DEVICE_ID: &[u8] = b"58:55:CA:00:00:02";
@@ -90,11 +95,21 @@ struct Log {
     attention_once: Option<i64>,
     /// `_i` and `_pubID` of the last `_systemInfo` request.
     system_ids: Option<(String, String)>,
+    /// Answers `_systemInfo` with an error.
+    fail_system_info: bool,
     /// `state` in the answer to `FetchAttentionState`: 3 (awake) when `None`.
     attention: Option<i64>,
     /// The now playing event that answers `FetchCurrentNowPlayingInfoEvent`
     /// says paused.
     paused: bool,
+    /// `_tiD` in the answer to `_tiStart`, if set. Else the archive of the
+    /// focused text field.
+    text_data: Option<Vec<u8>>,
+    /// Sent before the device handles the next message, as an OPACK string
+    /// that is no message. Taken when sent.
+    invalid_payload: Option<String>,
+    /// How the client closed its sessions.
+    closes: ClientCloses,
 }
 
 /// Value of an integer key in an OPACK dictionary.
@@ -173,20 +188,24 @@ fn apply_text_operation(data: &[u8], text: &mut String) {
     }
 }
 
-async fn read_frame(s: &mut DuplexStream, conn: &mut Connection) -> Option<ratv_companion::Frame> {
+/// The next frame. `None` at the end of the stream, or after a read error
+/// such as a reset.
+async fn read_frame(s: &mut impl DeviceIo, conn: &mut Connection) -> Option<ratv_companion::Frame> {
     loop {
         if let Some(f) = conn.poll_frame().unwrap() {
             return Some(f);
         }
-        if s.read_buf(conn.receive_buffer(4096)).await.unwrap() == 0 {
+        if s.read_buf(conn.receive_buffer(4096)).await.unwrap_or(0) == 0 {
             return None;
         }
     }
 }
 
-async fn send(s: &mut DuplexStream, conn: &mut Connection, ty: FrameType, payload: &[u8]) {
+/// Sends a frame. A write error is ignored: the client closed, and the next
+/// read sees it.
+async fn send(s: &mut impl DeviceIo, conn: &mut Connection, ty: FrameType, payload: &[u8]) {
     conn.send(ty, payload);
-    s.write_all(&conn.take_transmit()).await.unwrap();
+    let _ = s.write_all(&conn.take_transmit()).await;
 }
 
 fn pair_reply(tlv: &[u8]) -> Vec<u8> {
@@ -401,13 +420,16 @@ fn empty(e: &mut Encoder<'_>) {
     e.dict(0, |_| {});
 }
 
-/// Fake device side of a session: pair-verify, then answers requests.
+/// Fake device side of a session: pair-verify, then answers requests. Counts
+/// the close of the client in [`Log::closes`].
 #[allow(clippy::too_many_lines)]
-async fn device_session(mut s: DuplexStream, controller: PairedController, log: Arc<Watched<Log>>) {
+async fn device_session(mut s: impl DeviceIo, controller: PairedController, log: Arc<Watched<Log>>) {
     let mut conn = Connection::new();
     if !device_pair_verify(&mut s, &mut conn, controller).await {
+        close_gracefully(s).await;
         return;
     }
+    log.lock().unwrap().closes.started = true;
 
     // A real device ends the session when another app is launched.
     let mut session_gone = false;
@@ -426,6 +448,12 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
             let ev = system_status_event(state);
             send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
         }
+        let invalid = log.lock().unwrap().invalid_payload.take();
+        if let Some(text) = invalid {
+            let mut payload = Vec::new();
+            Encoder::new(&mut payload).str(&text);
+            send(&mut s, &mut conn, FrameType::E_OPACK, &payload).await;
+        }
         // Sent after the reply.
         let mut after_reply = None;
         let reply = match id.as_str() {
@@ -442,6 +470,9 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                     });
                 });
                 Some(ev)
+            }
+            "_systemInfo" if log.lock().unwrap().fail_system_info => {
+                Some(error_response(xid, -6714, "Not ready"))
             }
             "_systemInfo" => Some(system_info(&log, &msg, xid, &id)),
             "_tiStop" | "_touchStart" => Some(response(xid, &id, empty)),
@@ -536,7 +567,8 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
                 }
             }
             "_tiStart" => {
-                let archive = text_field_archive(&text);
+                let data = log.lock().unwrap().text_data.clone();
+                let archive = data.unwrap_or_else(|| text_field_archive(&text));
                 Some(response(xid, &id, |e| {
                     e.dict(1, |e| {
                         e.str("_tiD").data(&archive);
@@ -650,12 +682,14 @@ async fn device_session(mut s: DuplexStream, controller: PairedController, log: 
         }
     }
     log.lock().unwrap().client_closed = true;
+    // `read_frame` gives `None` also after a read error. Then the probe fails.
+    count_close(&mut s, true, &log).await;
 }
 
 /// Fake device side of pair-verify. Enables encryption on `conn` and returns
 /// true when verification succeeds.
 async fn device_pair_verify(
-    s: &mut DuplexStream,
+    s: &mut impl DeviceIo,
     conn: &mut Connection,
     controller: PairedController,
 ) -> bool {
@@ -704,7 +738,7 @@ fn system_info(log: &Watched<Log>, msg: &Message<'_>, xid: u32, id: &str) -> Vec
 /// and can send a `SystemStatus` event first. Sets `after_reply` to the event
 /// to send after the answer.
 async fn hid_command(
-    s: &mut DuplexStream,
+    s: &mut impl DeviceIo,
     conn: &mut Connection,
     log: &Watched<Log>,
     msg: &Message<'_>,
@@ -770,7 +804,7 @@ fn media_control(log: &Watched<Log>, msg: &Message<'_>, xid: u32, id: &str) -> V
 
 /// Answer to `FetchUserAccountsEvent`. Sends the late events first.
 async fn user_accounts(
-    s: &mut DuplexStream,
+    s: &mut impl DeviceIo,
     conn: &mut Connection,
     log: &Watched<Log>,
     xid: u32,
@@ -815,7 +849,8 @@ async fn pair() -> (Credentials, PairedController) {
 
 fn options() -> ClientOptions {
     let mut options = ClientOptions::default();
-    options.timeout = Duration::from_secs(2);
+    // Not reached when the fake answers.
+    options.timeout = WAIT_LIMIT;
     options
 }
 
@@ -826,17 +861,8 @@ async fn listen(controller: PairedController, log: Arc<Watched<Log>>) -> std::ne
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            tokio::spawn(serve(tcp, controller.clone(), log.clone()));
+            tokio::spawn(device_session(tcp, controller.clone(), log.clone()));
         }
     });
     addr
-}
-
-/// Runs a device session on a TCP connection. Closes it with
-/// [`close_gracefully`] when the copy ends.
-async fn serve(mut tcp: TcpStream, controller: PairedController, log: Arc<Watched<Log>>) {
-    let (mut client_io, device_io) = tokio::io::duplex(8192);
-    tokio::spawn(device_session(device_io, controller, log));
-    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut client_io).await;
-    close_gracefully(tcp).await;
 }

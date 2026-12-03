@@ -117,7 +117,7 @@ mod tests {
     async fn sets_keepalive() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let stream = connect(addr, Duration::from_secs(1)).await.unwrap();
+        let stream = connect(addr, crate::WAIT_LIMIT).await.unwrap();
         let socket = SockRef::from(&stream);
         assert!(socket.keepalive().unwrap());
         assert!(stream.nodelay().unwrap());
@@ -132,5 +132,67 @@ mod tests {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         assert_eq!(socket.tcp_user_timeout().unwrap(), Some(USER_TIMEOUT));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_all_times_out_when_the_device_does_not_read() {
+        let (mut client, _device) = tokio::io::duplex(4);
+        let start = tokio::time::Instant::now();
+        // Own limit: stops the test if `write_all` has no time limit.
+        let error = tokio::time::timeout(WRITE_TIMEOUT * 2, write_all(&mut client, b"hello world"))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error, Error::Timeout), "{error:?}");
+        assert_eq!(start.elapsed(), WRITE_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn write_all_writes_all_bytes() {
+        let (mut client, mut device) = tokio::io::duplex(4);
+        let read = tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            device.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        });
+        write_all(&mut client, b"hello world").await.unwrap();
+        drop(client);
+        assert_eq!(read.await.unwrap(), b"hello world");
+    }
+
+    #[tokio::test]
+    async fn close_reads_until_the_device_closes() {
+        let (mut client, mut device) = tokio::io::duplex(64);
+        let device = tokio::spawn(async move {
+            // More data than the buffer holds: the write ends only if the
+            // client reads.
+            #[expect(clippy::disallowed_methods, reason = "fake device")]
+            device.write_all(&[b'x'; 200]).await.unwrap();
+            let mut bytes = Vec::new();
+            // Ends when the client shuts down its write side.
+            device.read_to_end(&mut bytes).await.unwrap();
+        });
+        tokio::time::timeout(crate::WAIT_LIMIT, close_gracefully(&mut client))
+            .await
+            .unwrap();
+        tokio::time::timeout(crate::WAIT_LIMIT, device)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// `close_gracefully` has no time limit of its own.
+    #[tokio::test(start_paused = true)]
+    async fn close_waits_until_the_caller_stops_it() {
+        let (mut client, mut device) = tokio::io::duplex(64);
+        let start = tokio::time::Instant::now();
+        let limit = Duration::from_secs(1);
+        // Own limit: a close that must not end, and the time that the test checks.
+        let result = tokio::time::timeout(limit, close_gracefully(&mut client)).await;
+        assert!(result.is_err(), "close ended before the device closed");
+        assert_eq!(start.elapsed(), limit);
+        // The write side is shut down.
+        let read = tokio::time::timeout(crate::WAIT_LIMIT, device.read(&mut [0; 8])).await;
+        assert_eq!(read.unwrap().unwrap(), 0);
     }
 }

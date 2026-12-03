@@ -33,7 +33,8 @@ mrp = [
 ]
 # Siri voice input from PCM.
 opus = ["mrp", "ratv-mrp/opus"]
-# Logs full messages at trace level. They can contain personal data,
+# Logs full messages at trace level, and the fields of MRP messages sent
+# and received during Siri at debug level. They can contain personal data,
 # for example text input and account names.
 sensitive-logs = []
 

@@ -1,10 +1,29 @@
 //! Connection state, shared by a client and its background task.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::Error;
+
+/// Time that the background task has to end the session and close the
+/// connections after the last client is dropped.
+pub(crate) const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+
+/// Runs `task`, the work of a background task. After `dropped` is notified
+/// with `notify_one`, `task` has at most [`CLOSE_LIMIT`] more to end. Then it
+/// is dropped, which drops its connections without a clean close.
+pub(crate) async fn run_until_dropped(task: impl Future<Output = ()>, dropped: &Notify) {
+    let mut task = std::pin::pin!(task);
+    tokio::select! {
+        biased;
+        () = &mut task => {}
+        () = dropped.notified() => {
+            let _ = tokio::time::timeout(CLOSE_LIMIT, task).await;
+        }
+    }
+}
 
 /// Why a connection closed. `None` after `close` or when the client was dropped.
 pub(crate) type Reason = Option<Arc<Error>>;
@@ -20,7 +39,7 @@ impl LinkTx {
 }
 
 /// Closes the link and runs `cleanup` when dropped. This also happens when
-/// the background task panics or is aborted.
+/// the background task panics or is dropped.
 pub(crate) struct CloseGuard<F: FnMut()> {
     link: LinkTx,
     /// Reason given to the link. `None` until the task sets it.
@@ -216,6 +235,53 @@ mod tests {
             let expected: Vec<u8> = model.iter().flat_map(|(_, m)| m).copied().collect();
             assert_eq!(buf, expected);
         }
+    }
+
+    #[test]
+    fn close_limit_is_one_second() {
+        // The docs of `companion::Client` and `mrp::Client` say one second.
+        assert_eq!(CLOSE_LIMIT, Duration::from_secs(1));
+    }
+
+    /// A task that ends within the limit after the drop runs to its end.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_can_end_within_the_close_limit() {
+        let dropped = Notify::new();
+        let done = Cell::new(false);
+        let task = async {
+            dropped.notify_one();
+            tokio::time::sleep(CLOSE_LIMIT / 2).await;
+            done.set(true);
+        };
+        run_until_dropped(task, &dropped).await;
+        assert!(done.get());
+    }
+
+    /// A task that does not end is dropped at the limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_is_dropped_at_the_close_limit() {
+        let dropped = Notify::new();
+        // A drop before the task runs is seen too.
+        dropped.notify_one();
+        let start = tokio::time::Instant::now();
+        let run = run_until_dropped(std::future::pending(), &dropped);
+        // Own limit: stops the test if the task has no limit.
+        let result = tokio::time::timeout(CLOSE_LIMIT * 2, run).await;
+        assert!(result.is_ok(), "the task was not dropped");
+        assert_eq!(start.elapsed(), CLOSE_LIMIT);
+    }
+
+    /// Without a drop, the task has no limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_without_a_drop_has_no_limit() {
+        let dropped = Notify::new();
+        let done = Cell::new(false);
+        let task = async {
+            tokio::time::sleep(CLOSE_LIMIT * 10).await;
+            done.set(true);
+        };
+        run_until_dropped(task, &dropped).await;
+        assert!(done.get());
     }
 
     #[tokio::test]

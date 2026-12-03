@@ -2,9 +2,16 @@
 // Included with `include!` by the fake devices, which import `Duration` and
 // `Mutex`.
 
-/// Time after which a wait for a change fails. Long, so that slow machines
-/// pass too. A wait that works ends at the change, not at this time.
-const WAIT_LIMIT: Duration = Duration::from_secs(10);
+/// Time after which a wait for something that must come fails. Long, so
+/// that slow machines pass too. A wait that works ends when the thing comes,
+/// not at this time. Each wait for something that must come uses this limit.
+/// Each other limit in a `timeout`, `timeout_at` or `wait_within` has a
+/// `// Own limit: <reason>` comment on its line or in the comment lines right
+/// above it.
+/// A wait for something that must not come keeps a short limit. The test
+/// `wait_limit.rs` checks this, and that `WAIT_LIMIT` in `src/lib.rs` is the
+/// same.
+const WAIT_LIMIT: Duration = Duration::from_secs(15);
 
 /// A value that a fake device and a test share. A write through
 /// [`lock`](Self::lock) wakes all tasks in [`until`](Self::until), so a test
@@ -97,6 +104,7 @@ impl<T: std::fmt::Debug> Watched<T> {
 
     /// Waits until `done` is true for the value. Fails after `limit`.
     async fn wait_within(&self, limit: Duration, done: impl Fn(&T) -> bool) {
+        // Own limit: the limit of the caller.
         let result = tokio::time::timeout(limit, self.until(done)).await;
         assert!(
             result.is_ok(),

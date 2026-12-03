@@ -14,15 +14,14 @@ use ratv_companion::message::{
 use ratv_companion::now_playing::{FetchNowPlaying, NowPlaying};
 use ratv_companion::text_input::{self, TextInputCommand, TextSession};
 use ratv_companion::{Connection, FrameType};
-use ratv_hap::{Credentials, pair_verify};
+use ratv_hap::{Credentials, SharedSecret, pair_verify};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{Notify, broadcast, oneshot, watch};
-use tokio::task::JoinHandle;
 use tracing::{Instrument, Span};
 
 use super::io::{Step, flush, pairing_step};
 use crate::ClientOptions;
-use crate::link::{Batches, CloseGuard, Link, LinkTx, Queued};
+use crate::link::{self, Batches, CloseGuard, Link, LinkTx, Queued};
 use crate::{Argument, Error, log, mac, rng, tcp, touch};
 
 const EVENT_CAPACITY: usize = 32;
@@ -33,9 +32,10 @@ const NP_KNOWN: u8 = 1;
 /// Value of `Shared::now_playing_known`: a now playing event came that could
 /// not be read. A later fetch answer then does not make the value known.
 const NP_UNREADABLE: u8 = 2;
-/// Time for the clean close of the stream when the connection ends
-/// ([`tcp::close_gracefully`]). A stream from [`Client::connect_stream`]
-/// could otherwise keep the task alive while a client exists.
+/// Time for the clean close of the stream when the connection ends or
+/// pair-verify fails ([`tcp::close_gracefully`]). A stream from
+/// [`Client::connect_stream`] could otherwise keep the task alive while a
+/// client exists.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// tvOS 27 ignores a Wake that comes less than about 5 s after the device
@@ -45,7 +45,8 @@ const WAKE_AFTER_SLEEP: Duration = Duration::from_secs(6);
 /// outbox can be larger than this by one message. These skip it: the button
 /// releases of `press` (also the screensaver key up) and `hold`, the finger
 /// lifts of `swipe` and `tap`, the releases from the drop guards of these and
-/// of `double_tap`, the Siri stop and the `_siriEndpoint` reply. Releases sent
+/// of `double_tap`, the Siri stop, the `_siriEndpoint` reply, and the session
+/// stop of `close` and of the drop of the last clone. Releases sent
 /// with the public `button` and `touch`, also the ones `double_tap` sends, do
 /// not.
 const MAX_OUTBOX: usize = 1 << 20;
@@ -57,6 +58,11 @@ const MAX_OUTBOX: usize = 1 << 20;
 /// dropped, after [`close`](Self::close), when the device disconnects, or after
 /// silent timeouts ([`ClientOptions::max_silent_timeouts`]). A [`Siri`](super::Siri) holds a
 /// clone, so dropping the other clones does not stop the connection.
+///
+/// When the last clone is dropped, the task stops the session and closes the
+/// connection as `close` does, in the background, within 1 s, while the
+/// runtime runs. It does not wait for the answer to the stop request.
+/// `close` waits for the close.
 #[derive(Debug, Clone)]
 pub struct Client {
     inner: Arc<Inner>,
@@ -79,13 +85,31 @@ struct Inner {
     touch_base: Instant,
     /// True while a [`Siri`](super::Siri) exists.
     siri_active: AtomicBool,
-    task: JoinHandle<()>,
     span: Span,
 }
 
 impl Drop for Inner {
+    /// Tells the task to stop the session and close the connection. The task
+    /// is not aborted, so that it can close it cleanly, which takes up to
+    /// [`link::CLOSE_LIMIT`]. No stop request is sent without a session, or
+    /// when [`Client::close`] already queued one.
     fn drop(&mut self) {
-        self.task.abort();
+        let session_id = *self.session_id.get_mut();
+        {
+            let mut out = self.shared.outbox();
+            // After the end of the task, nothing reads the outbox.
+            if self.link.is_open() {
+                if session_id != 0 && !out.close {
+                    let next = self.xid.get_mut();
+                    let xid = *next;
+                    *next = xid.wrapping_add(1);
+                    let _ = out.push(&SessionStop { session_id }, xid, true);
+                }
+                out.close = true;
+            }
+        }
+        self.shared.wake.notify_one();
+        self.shared.dropped.notify_one();
     }
 }
 
@@ -105,6 +129,8 @@ struct SilentTimeouts {
 struct Shared {
     outbox: Mutex<Outbox>,
     wake: Notify,
+    /// Notified when the last client is dropped, see [`link::run_until_dropped`].
+    dropped: Notify,
     /// Number of reads with data, to see if the device sends anything.
     reads: AtomicU64,
     /// Last [`Event::ScreenChanged`], see [`to_flag`].
@@ -189,7 +215,7 @@ struct Outbox {
     batches: Batches,
     /// Requests that wait for a response, by xid.
     pending: Vec<(u32, oneshot::Sender<Reply>)>,
-    /// Set by `close`.
+    /// Set by `close`, and when the last client is dropped.
     close: bool,
     /// Set when requests time out and nothing is received.
     stalled: bool,
@@ -362,13 +388,7 @@ impl Client {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let mut conn = Connection::new();
-        let mut buf = Vec::with_capacity(256);
-        let mut rng = rng::os();
-        let (m1, state) = pair_verify::start(credentials, &mut rng);
-        let m2 = pairing_step(&mut stream, &mut conn, Step::VerifyM1, &m1, &mut buf, step).await?;
-        let (m3, state) = state.handle_m2(&m2)?;
-        let m4 = pairing_step(&mut stream, &mut conn, Step::VerifyM3, &m3, &mut buf, step).await?;
-        let secret = state.handle_m4(&m4)?;
+        let secret = verify(&mut stream, &mut conn, credentials, step).await?;
         conn.enable_encryption(&secret);
         tracing::debug!("pair-verify done");
 
@@ -376,7 +396,7 @@ impl Client {
         let (link_tx, link) = Link::new();
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (np_tx, now_playing) = watch::channel(NowPlaying::default());
-        let task = tokio::spawn(
+        tokio::spawn(
             run(stream, conn, shared.clone(), link_tx, events.clone(), np_tx)
                 .instrument(span.clone()),
         );
@@ -393,7 +413,6 @@ impl Client {
                 session_id: AtomicU64::new(0),
                 touch_base: Instant::now(),
                 siri_active: AtomicBool::new(false),
-                task,
                 span,
             }),
         };
@@ -441,6 +460,12 @@ impl Client {
             // The device then sends what plays as an event.
             within(step, client.request_with(&FetchNowPlaying, None)),
         );
+        // Before the other replies, so a later error still stops the session.
+        let device = message::session_start_response(&Message::decode(&session?)?)?;
+        client.inner.session_id.store(
+            message::combined_session_id(device, ours),
+            Ordering::Relaxed,
+        );
         // The Siri state is optional, so a reply that cannot be read only leaves it unknown.
         let siri = Message::decode(&info?)
             .ok()
@@ -449,11 +474,6 @@ impl Client {
         // An `Event::SiriStatus` may have come first. It is newer.
         let flag = &shared.siri_enabled;
         let _ = flag.compare_exchange(0, to_flag(siri), Ordering::Relaxed, Ordering::Relaxed);
-        let device = message::session_start_response(&Message::decode(&session?)?)?;
-        client.inner.session_id.store(
-            message::combined_session_id(device, ours),
-            Ordering::Relaxed,
-        );
         // If the device sent the now playing event, it came before this reply.
         shared.fetches_answered(playing.is_ok(), actions.is_ok());
         shared.power_answered(power);
@@ -1134,7 +1154,9 @@ impl Client {
     ///
     /// When the device does not read, this can take about the timeout plus
     /// one or two 10 s write limits plus 1 s. Calls on other clones while
-    /// this runs can return `Ok` but not be sent.
+    /// this runs can return `Ok` but not be sent. A stop request that is not
+    /// sent within the timeout is queued again, and is sent if the device
+    /// reads before the close.
     pub async fn close(&self) -> Result<(), Error> {
         if !self.inner.link.is_open() {
             return Ok(());
@@ -1144,13 +1166,20 @@ impl Client {
         };
         // Closes also when this future is dropped while the stop request waits.
         let close = CloseOnDrop(&self.inner.shared);
+        // A release, so a full outbox does not keep the stop request out.
         let result = match self
-            .send_request(&stop, Some(self.inner.timeout), false, false)
+            .send_request(&stop, Some(self.inner.timeout), true, false)
             .await
         {
             // Closed while waiting, or the device does not answer.
             Ok(_) | Err(Error::Disconnected | Error::NoAnswer(_)) => Ok(()),
-            // Closed since the check above, or the device does not read.
+            // Not sent in time, so it was removed. Queued again without a wait
+            // for the reply, so it is sent if the device reads later.
+            Err(Error::SendTimeout(_)) => {
+                let _ = self.queue_event(&stop, true);
+                Ok(())
+            }
+            // Closed since the check above.
             Err(err) if err.is_not_sent() => Ok(()),
             Err(Error::Companion(err @ ratv_companion::Error::Device { .. })) => {
                 tracing::debug!(parent: &self.inner.span, %err, "session already stopped by device");
@@ -1240,10 +1269,56 @@ impl Drop for Touching<'_> {
     }
 }
 
+/// Runs pair-verify on `stream`. Returns the shared secret. On an error that
+/// is not a stall ([`Error::is_stall`]), closes `stream` with
+/// [`tcp::close_gracefully`], in at most [`SHUTDOWN_TIMEOUT`].
+async fn verify<S>(
+    stream: &mut S,
+    conn: &mut Connection,
+    credentials: &Credentials,
+    step: Duration,
+) -> Result<SharedSecret, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let result: Result<_, Error> = async {
+        let mut buf = Vec::with_capacity(256);
+        let mut rng = rng::os();
+        let (m1, state) = pair_verify::start(credentials, &mut rng);
+        let m2 = pairing_step(stream, conn, Step::VerifyM1, &m1, &mut buf, step).await?;
+        let (m3, state) = state.handle_m2(&m2)?;
+        let m4 = pairing_step(stream, conn, Step::VerifyM3, &m3, &mut buf, step).await?;
+        Ok(state.handle_m4(&m4)?)
+    }
+    .await;
+    if let Err(err) = &result {
+        tracing::debug!(%err, "pair-verify failed");
+        // A device that does not answer would only delay the new try.
+        if !err.is_stall() {
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, tcp::close_gracefully(stream)).await;
+        }
+    }
+    result
+}
+
 async fn run<S>(
+    stream: S,
+    conn: Connection,
+    shared: Arc<Shared>,
+    link: LinkTx,
+    events: broadcast::Sender<Event>,
+    now_playing: watch::Sender<NowPlaying>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let session = run_session(stream, conn, &shared, link, events, now_playing);
+    link::run_until_dropped(session, &shared.dropped).await;
+}
+
+async fn run_session<S>(
     mut stream: S,
     mut conn: Connection,
-    shared: Arc<Shared>,
+    shared: &Shared,
     link: LinkTx,
     events: broadcast::Sender<Event>,
     now_playing: watch::Sender<NowPlaying>,
@@ -1286,7 +1361,7 @@ async fn run<S>(
                     }
                     shared.reads.fetch_add(1, Ordering::Relaxed);
                     while let Some(frame) = conn.poll_frame()? {
-                        dispatch(frame.ty, frame.payload, &shared, &events, &now_playing);
+                        dispatch(frame.ty, frame.payload, shared, &events, &now_playing);
                     }
                 }
             }
@@ -1295,8 +1370,7 @@ async fn run<S>(
     .await;
     let clean = result.is_ok();
     if clean {
-        // Before the link closes, so `close` returns after the device read
-        // all, and a client drop right after `close` cannot abort the close.
+        // Before the link closes, so `close` returns after the device read all.
         let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, tcp::close_gracefully(&mut stream)).await;
     }
     guard.reason = match result {
@@ -1309,6 +1383,7 @@ async fn run<S>(
             Some(Arc::new(err))
         }
     };
+    // Before the close below, so `closed` returns before it starts.
     drop(guard);
     // Receivers see the close also while the close below waits.
     drop((now_playing, events));
