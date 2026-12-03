@@ -262,6 +262,22 @@ const fn address_rank(a: Address) -> u8 {
     }
 }
 
+/// Longest follow-up query in bytes. Keeps the query in one UDP packet.
+const MAX_QUERY_LEN: usize = 1200;
+
+/// Adds a question for a missing record.
+fn add_question(q: &mut dns::Query, name: &str, ty: RecordType) {
+    // The instance label can contain dots, so it is written as one label.
+    match ServiceKind::split(name) {
+        Some((kind, label)) if ty != RecordType::A => {
+            q.instance_question(label, kind.service_name(), ty);
+        }
+        _ => {
+            q.question(name, ty);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Instance {
     // Name as received; map keys are lower case.
@@ -365,24 +381,32 @@ impl Collector {
         }
     }
 
-    /// Builds a query for SRV/TXT/A records that are still missing, if any.
-    #[must_use]
-    pub fn follow_up_query(&self) -> Option<Vec<u8>> {
-        let mut q = dns::Query::new();
-        let mut any = false;
-        for (name, ty) in self.missing() {
-            // The instance label can contain dots, so it is written as one label.
-            match ServiceKind::split(name) {
-                Some((kind, label)) if ty != RecordType::A => {
-                    q.instance_question(label, kind.service_name(), ty);
-                }
-                _ => {
-                    q.question(name, ty);
+    /// Builds the queries for all SRV/TXT/A records that are still missing.
+    /// Gives nothing when no record is missing. Each query is at most 1200
+    /// bytes, except a query with one question that is longer than that.
+    pub fn follow_up_queries(&self) -> impl Iterator<Item = Vec<u8>> + '_ {
+        let mut missing = self.missing();
+        // A query with the one question that did not fit in the query before.
+        let mut carry: Option<dns::Query> = None;
+        std::iter::from_fn(move || {
+            let mut q = if let Some(q) = carry.take() {
+                q
+            } else {
+                let (name, ty) = missing.next()?;
+                let mut q = dns::Query::new();
+                add_question(&mut q, name, ty);
+                q
+            };
+            for (name, ty) in missing.by_ref() {
+                let len = q.len();
+                add_question(&mut q, name, ty);
+                if q.len() > MAX_QUERY_LEN {
+                    carry = Some(q.split_last(len));
+                    break;
                 }
             }
-            any = true;
-        }
-        any.then(|| q.finish())
+            Some(q.finish())
+        })
     }
 
     /// True when at least one service was found and no records are missing.
@@ -521,7 +545,7 @@ mod tests {
     fn groups_services_by_host() {
         let mut c = Collector::new();
         c.add(&full_response(), None).unwrap();
-        assert!(c.follow_up_query().is_none());
+        assert!(c.follow_up_queries().next().is_none());
         let devices = c.devices();
         assert_eq!(devices.len(), 1);
         let d = &devices[0];
@@ -706,17 +730,17 @@ mod tests {
         let mut info = Response::new();
         info.txt("Living Room._device-info._tcp.local", &["model=J105aAP"]);
         c.add(&info.finish(), None).unwrap();
-        assert!(c.follow_up_query().is_none());
+        assert!(c.follow_up_queries().next().is_none());
         c.add(&r.finish(), None).unwrap();
         assert_eq!(c.devices(), []);
         assert!(!c.is_complete());
-        let q = c.follow_up_query().unwrap();
+        let q = c.follow_up_queries().next().unwrap();
         assert_eq!(q[4..6], [0, 2]);
 
         let mut r = Response::new();
         r.srv(AP, 7000, HOST).txt(AP, &[]);
         c.add(&r.finish(), None).unwrap();
-        let q = c.follow_up_query().unwrap();
+        let q = c.follow_up_queries().next().unwrap();
         assert_eq!(q[4..6], [0, 1]);
         assert_eq!(c.devices()[0].addresses.len(), 0);
         assert_eq!(c.complete_devices(), []);
@@ -725,9 +749,64 @@ mod tests {
         let mut r = Response::new();
         r.a(HOST, Ipv4Addr::new(10, 0, 0, 2));
         c.add(&r.finish(), None).unwrap();
-        assert!(c.follow_up_query().is_none());
+        assert!(c.follow_up_queries().next().is_none());
         assert!(c.is_complete());
         assert_eq!(c.complete_devices(), c.devices());
+    }
+
+    #[test]
+    fn follow_up_queries_fit_one_packet_each() {
+        let questions = |q: &[u8]| usize::from(u16::from_be_bytes([q[4], q[5]]));
+        let collector = |instances: usize| {
+            let mut c = Collector::new();
+            // 100 PTR records per response keep each response small.
+            for start in (0..instances).step_by(100) {
+                let mut r = Response::new();
+                for i in start..instances.min(start + 100) {
+                    r.ptr(
+                        "_airplay._tcp.local",
+                        &format!("Room {i:05}._airplay._tcp.local"),
+                    );
+                }
+                c.add(&r.finish(), None).unwrap();
+            }
+            c
+        };
+        // Header, then per question: label `Room 00000` (11 bytes), service
+        // name (21 bytes), type and class (4 bytes).
+        let question_len = 11 + 21 + 4;
+        let fit = (MAX_QUERY_LEN - 12) / question_len;
+
+        // SRV and TXT are missing for each instance. The large case has
+        // more missing records than a `u16` question count can hold.
+        for instances in [100, 40_000] {
+            let c = collector(instances);
+            let missing = instances * 2;
+            assert_eq!(c.missing().count(), missing);
+            let mut asked = std::collections::HashSet::new();
+            let mut queries = 0;
+            for q in c.follow_up_queries() {
+                queries += 1;
+                assert!(q.len() <= MAX_QUERY_LEN);
+                assert_eq!(q.len(), 12 + questions(&q) * question_len);
+                assert_eq!(dns::parse(&q).unwrap(), []);
+                for question in q[12..].chunks(question_len) {
+                    assert!(asked.insert(question.to_vec()));
+                }
+            }
+            // Each missing record is asked for once, and only the last
+            // query has room left.
+            assert_eq!(asked.len(), missing);
+            assert_eq!(queries, missing.div_ceil(fit));
+        }
+
+        // A small case gives one query with all questions.
+        let c = collector(3);
+        let queries: Vec<_> = c.follow_up_queries().collect();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(questions(&queries[0]), 6);
+        assert_eq!(c.missing().count(), 6);
+        assert_eq!(dns::parse(&queries[0]).unwrap(), []);
     }
 
     #[test]
@@ -737,7 +816,7 @@ mod tests {
         r.ptr("_airplay._tcp.local", instance);
         let mut c = Collector::new();
         c.add(&r.finish(), None).unwrap();
-        let q = c.follow_up_query().unwrap();
+        let q = c.follow_up_queries().next().unwrap();
         assert_eq!(q[4..6], [0, 2]);
         let name = b"\x06apt. 3\x08_airplay\x04_tcp\x05local\x00";
         let mut want = Vec::new();
@@ -752,7 +831,7 @@ mod tests {
         let mut r = Response::new();
         r.srv(instance, 7000, HOST).txt(instance, &[]);
         c.add(&r.finish(), None).unwrap();
-        let q = c.follow_up_query().unwrap();
+        let q = c.follow_up_queries().next().unwrap();
         assert_eq!(q[4..6], [0, 1]);
         let mut want = Vec::new();
         dns::write_name(&mut want, &HOST.to_ascii_lowercase());
@@ -770,7 +849,7 @@ mod tests {
             .record(HOST, RecordType::A, 0, &[10, 0, 0, 9]);
         let mut c = Collector::new();
         c.add(&r.finish(), None).unwrap();
-        assert!(c.follow_up_query().is_none());
+        assert!(c.follow_up_queries().next().is_none());
         assert!(!c.is_complete());
         assert_eq!(c.devices(), []);
 
@@ -787,7 +866,7 @@ mod tests {
         c.add(&r.finish(), None).unwrap();
         assert!(!c.is_complete());
         // SRV and TXT are still missing.
-        let q = c.follow_up_query().unwrap();
+        let q = c.follow_up_queries().next().unwrap();
         assert_eq!(q[4..6], [0, 2]);
 
         // The same records with a TTL above 0 are used.
@@ -850,7 +929,7 @@ mod tests {
         c.add(&msg, Some("0.0.0.0:5353".parse().unwrap())).unwrap();
         // No address is known yet, so A is still asked for (one question).
         assert!(!c.is_complete());
-        assert_eq!(c.follow_up_query().unwrap()[4..6], [0, 1]);
+        assert_eq!(c.follow_up_queries().next().unwrap()[4..6], [0, 1]);
         assert_eq!(c.complete_devices(), []);
         assert_eq!(c.devices()[0].addresses, []);
 

@@ -138,15 +138,22 @@ async fn run(
         }
         if now >= next_send {
             // Ask again for anything still missing, otherwise repeat the first query.
-            let follow = collector.follow_up_query();
-            let msg = follow.as_deref().unwrap_or(&initial);
-            for &target in &options.targets {
-                match socket.send_to(msg, send_addr(options.bind, target)).await {
-                    Ok(_) => sent = true,
-                    Err(err) => {
-                        tracing::debug!(%err, %target, "mDNS send failed");
-                        send_err = Some(err);
+            let mut queries = collector.follow_up_queries();
+            let mut follow = queries.next();
+            loop {
+                let msg = follow.as_deref().unwrap_or(&initial);
+                for &target in &options.targets {
+                    match socket.send_to(msg, send_addr(options.bind, target)).await {
+                        Ok(_) => sent = true,
+                        Err(err) => {
+                            tracing::debug!(%err, %target, "mDNS send failed");
+                            send_err = Some(err);
+                        }
                     }
+                }
+                follow = queries.next();
+                if follow.is_none() {
+                    break;
                 }
             }
             next_send = now + RESEND_INTERVAL;
@@ -309,6 +316,51 @@ mod tests {
             devices[0].service(ServiceKind::Companion).unwrap().port,
             49153
         );
+    }
+
+    /// Missing records that need several queries are all asked for in one
+    /// round.
+    #[tokio::test]
+    async fn follow_up_sends_all_queries() {
+        const INSTANCES: usize = 40;
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = responder.local_addr().unwrap();
+        let asked = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (_, from) = responder.recv_from(&mut buf).await.unwrap();
+            let mut r = Response::new();
+            for i in 0..INSTANCES {
+                r.ptr(
+                    "_companion-link._tcp.local",
+                    &format!("Room {i:02}._companion-link._tcp.local"),
+                );
+            }
+            responder.send_to(&r.finish(), from).await.unwrap();
+            // SRV and TXT are missing for each instance.
+            let mut queries = 0;
+            let mut questions = 0;
+            while questions < INSTANCES * 2 {
+                let (n, _) = responder.recv_from(&mut buf).await.unwrap();
+                assert!(n <= 1200);
+                queries += 1;
+                questions += usize::from(u16::from_be_bytes([buf[4], buf[5]]));
+            }
+            (queries, questions)
+        });
+        // Shorter than the resend interval: the scan sends one follow-up round.
+        let options = ScanOptions {
+            timeout: Duration::from_millis(800),
+            targets: vec![addr],
+            bind: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..ScanOptions::default()
+        };
+        assert_eq!(scan(&options).await.unwrap(), []);
+        let (queries, questions) = tokio::time::timeout(crate::WAIT_LIMIT, asked)
+            .await
+            .expect("not all follow-up queries came")
+            .unwrap();
+        assert_eq!(questions, INSTANCES * 2);
+        assert_eq!(queries, 3);
     }
 
     #[tokio::test]

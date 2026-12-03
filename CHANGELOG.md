@@ -112,6 +112,8 @@ First release, version 0.1.0.
 - A unicast scan waits up to 100 ms after an answer before it asks for
   missing records.
 - Discovery asks for the records of an instance name that has a dot.
+- Discovery asks for all missing records in each round, in queries of at
+  most 1200 bytes each.
 - `ratv_hap::SharedSecret::derive` returns the key as `Zeroizing<[u8; 32]>`.
 - `ratv_companion::Connection::send` panics if the payload is longer than
   `MAX_MESSAGE_LEN`. The `ratv` clients check the size first and give

@@ -86,9 +86,13 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         let _ = c.is_complete();
-        // A follow-up query has questions only, and each label fits.
-        if let Some(q) = c.follow_up_query() {
+        // Each follow-up query has questions only, and each label fits.
+        for q in c.follow_up_queries() {
             assert!(matches!(dns::parse(&q).as_deref(), Ok([])));
+            // Each follow-up query has at least one question.
+            assert!(q[4..6] != [0, 0]);
+            // Same value as `MAX_QUERY_LEN` in crates/ratv-discovery/src/collector.rs.
+            assert!(q.len() <= 1200);
         }
         // A complete device always has an address.
         assert!(c.complete_devices().iter().all(|d| !d.addresses.is_empty()));

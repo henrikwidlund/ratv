@@ -74,6 +74,23 @@ impl Query {
         self.end_question(ty)
     }
 
+    /// Length of the message in bytes.
+    pub(crate) const fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Moves the last question to a new query. `len` is the message length
+    /// before that question was added. The new query gets the capacity of
+    /// this one, so it has room for as many questions.
+    pub(crate) fn split_last(&mut self, len: usize) -> Self {
+        let mut buf = Vec::with_capacity(self.buf.capacity());
+        buf.resize(HEADER_LEN, 0);
+        buf.extend_from_slice(&self.buf[len..]);
+        self.buf.truncate(len);
+        self.count -= 1;
+        Self { buf, count: 1 }
+    }
+
     fn end_question(&mut self, ty: RecordType) -> &mut Self {
         self.buf.extend_from_slice(&ty.0.to_be_bytes());
         self.buf.extend_from_slice(&1u16.to_be_bytes());
@@ -344,6 +361,23 @@ mod tests {
             &msg[12..],
             b"\x06Apt. 3\x08_airplay\x04_tcp\x05local\x00\x00\x21\x00\x01"
         );
+    }
+
+    #[test]
+    fn split_last_moves_one_question() {
+        let questions = |q: &[u8]| u16::from_be_bytes([q[4], q[5]]);
+        let mut q = Query::new();
+        q.question("a.local", RecordType::SRV);
+        let len = q.len();
+        q.question("b.local", RecordType::A);
+        let last = q.split_last(len).finish();
+        let first = q.finish();
+        assert_eq!(questions(&first), 1);
+        assert_eq!(first[12..], *b"\x01a\x05local\x00\x00\x21\x00\x01");
+        assert_eq!(questions(&last), 1);
+        assert_eq!(last[12..], *b"\x01b\x05local\x00\x00\x01\x00\x01");
+        assert_eq!(parse(&first).unwrap(), []);
+        assert_eq!(parse(&last).unwrap(), []);
     }
 
     #[test]
