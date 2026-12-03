@@ -20,6 +20,10 @@ pub enum Argument {
     ConnectTimeout,
     /// `ClientOptions::stall_timeout` is zero.
     StallTimeout,
+    /// `ClientOptions::write_timeout` is zero.
+    WriteTimeout,
+    /// `PairOptions::name` has a control character.
+    Name,
     /// Text that is not a MAC address, see `MacAddress`.
     MacAddress,
 }
@@ -39,6 +43,8 @@ impl Argument {
             Self::Timeout => "timeout",
             Self::ConnectTimeout => "connect timeout",
             Self::StallTimeout => "stall timeout",
+            Self::WriteTimeout => "write timeout",
+            Self::Name => "name",
             Self::MacAddress => "MAC address",
         }
     }
@@ -265,7 +271,8 @@ impl From<tokio::time::error::Elapsed> for Error {
 impl Error {
     /// The cause of a failed pairing step, also of nested steps. Other
     /// errors give `self`. `is_closed`, `is_refused`, `is_network_down`,
-    /// `is_timeout`, `is_transient`, `is_auth` and `is_other_device` use it,
+    /// `is_timeout`, `is_not_reading`, `is_transient`, `is_auth` and
+    /// `is_other_device` use it,
     /// so a pairing step gives the answer of its cause. It does not follow
     /// `source()` of other errors.
     #[must_use]
@@ -323,6 +330,16 @@ impl Error {
             Self::Io(e) => e.kind() == std::io::ErrorKind::TimedOut,
             _ => false,
         }
+    }
+
+    /// True if the device does not read what is sent: [`Error::SendTimeout`]
+    /// or [`Error::QueueFull`], also as the cause of a failed pairing step.
+    /// The connection can still be open. A write that hits
+    /// `ClientOptions::write_timeout` closes the connection with
+    /// [`Error::Timeout`], which is not included.
+    #[must_use]
+    pub const fn is_not_reading(&self) -> bool {
+        matches!(self.root_cause(), Self::SendTimeout(_) | Self::QueueFull)
     }
 
     /// True if the network or the route to the device is down
@@ -453,6 +470,9 @@ impl Error {
     /// True if a Companion message was too large. From a call on an open
     /// connection: our message, for example a very long text or URL. Nothing was
     /// sent and the connection stays open. From `closed`: a frame from the device.
+    /// From Companion pairing: a name, model or client id that is too long; the
+    /// pairing ends. From Companion connect, after pair-verify: a frame from the
+    /// device.
     #[must_use]
     pub const fn is_too_large(&self) -> bool {
         match self {
@@ -659,6 +679,8 @@ mod tests {
             (Argument::Timeout, "invalid timeout"),
             (Argument::ConnectTimeout, "invalid connect timeout"),
             (Argument::StallTimeout, "invalid stall timeout"),
+            (Argument::WriteTimeout, "invalid write timeout"),
+            (Argument::Name, "invalid name"),
             (Argument::MacAddress, "invalid MAC address"),
         ];
         for (argument, text) in texts {
@@ -737,7 +759,9 @@ mod tests {
 
         type Check = fn(&Error) -> bool;
         let io = |kind| Error::Io(std::io::Error::from(kind));
-        let checks: [(Check, Error); 7] = [
+        let checks: [(Check, Error); 9] = [
+            (Error::is_not_reading, Error::SendTimeout("x")),
+            (Error::is_not_reading, Error::QueueFull),
             (Error::is_closed, Error::Disconnected),
             (Error::is_refused, io(ErrorKind::ConnectionRefused)),
             (Error::is_network_down, io(ErrorKind::NetworkDown)),
@@ -799,6 +823,24 @@ mod tests {
             assert!(step(io(std::io::ErrorKind::ConnectionRefused)).is_refused());
             assert!(!step(io(std::io::ErrorKind::TimedOut)).is_refused());
         }
+    }
+
+    #[test]
+    fn is_not_reading() {
+        for e in [Error::SendTimeout("x"), Error::QueueFull] {
+            assert!(e.is_not_reading(), "{e}");
+        }
+        for e in [
+            Error::Timeout,
+            Error::NoAnswer("x"),
+            Error::Closed,
+            Error::Disconnected,
+            Error::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        ] {
+            assert!(!e.is_not_reading(), "{e}");
+        }
+        #[cfg(feature = "companion")]
+        assert!(!step(Error::Timeout).is_not_reading());
     }
 
     #[test]

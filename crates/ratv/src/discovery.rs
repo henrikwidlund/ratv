@@ -26,6 +26,10 @@ use crate::Error;
 
 const RESEND_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Wait after an answer before a query for missing records, if no query is
+/// due sooner.
+const FOLLOW_UP_GAP: Duration = Duration::from_millis(100);
+
 /// Options for [`scan`].
 ///
 /// Start from `ScanOptions::default()` and change the fields you need.
@@ -221,7 +225,7 @@ fn send_addr(bind: SocketAddr, target: SocketAddr) -> SocketAddr {
 
 /// Marks the targets at `from` as answered. Returns true when all records
 /// are complete and all targets answered. If records are missing, sets
-/// `next_send` to now to ask for them at once.
+/// `next_send` to at most [`FOLLOW_UP_GAP`] from now.
 fn unicast_answer(
     answered: &mut [bool],
     targets: &[SocketAddr],
@@ -233,8 +237,8 @@ fn unicast_answer(
         *done |= target.ip().to_canonical() == from;
     }
     if !complete {
-        // Ask for missing records now instead of after the resend interval.
-        *next_send = Instant::now();
+        // Ask for missing records soon, not after the resend interval.
+        *next_send = (*next_send).min(Instant::now() + FOLLOW_UP_GAP);
         return false;
     }
     answered.iter().all(|&a| a)
@@ -416,6 +420,44 @@ mod tests {
             true,
             &mut next
         ));
+    }
+
+    #[test]
+    fn missing_records_are_asked_for_after_a_gap() {
+        let target = "10.0.0.5:5353".parse().unwrap();
+        let from = IpAddr::from([10, 0, 0, 5]);
+        let mut answered = [false];
+        let now = Instant::now();
+        let mut next = now + RESEND_INTERVAL;
+        assert!(!unicast_answer(
+            &mut answered,
+            &[target],
+            from,
+            false,
+            &mut next
+        ));
+        assert!(next >= now + FOLLOW_UP_GAP);
+        assert!(next <= Instant::now() + FOLLOW_UP_GAP);
+        // A second answer does not move the query to a later time.
+        let first = next;
+        assert!(!unicast_answer(
+            &mut answered,
+            &[target],
+            from,
+            false,
+            &mut next
+        ));
+        assert_eq!(next, first);
+        // A query that is due sooner keeps its time.
+        let mut next = now;
+        assert!(!unicast_answer(
+            &mut answered,
+            &[target],
+            from,
+            false,
+            &mut next
+        ));
+        assert_eq!(next, now);
     }
 
     /// An IPv6 socket sends to an IPv4 target.

@@ -21,11 +21,9 @@ mod mrp_device {
         mod tests {
             use std::sync::{Arc, Mutex};
 
-            use ed25519_dalek::SigningKey;
             use ratv::companion::{self, HidCommand, SiriOptions};
             use ratv::mrp::{self, Button};
             use ratv::{AppleTv, Credentials, Endpoints, ExposeSecret};
-            use ratv_hap::accessory::PairedController;
             use tokio::net::TcpListener;
 
             use super as companion_fake;
@@ -236,7 +234,10 @@ mod mrp_device {
                     .finish(companion_fake::PIN)
                     .await
                     .unwrap();
-                device.await.unwrap();
+                tokio::time::timeout(companion_fake::WAIT_LIMIT, device)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_no_secrets(&logs, &[&creds]);
 
                 let span = logs.span_of("skipped frame while waiting for pairing reply");
@@ -370,15 +371,9 @@ mod mrp_device {
             /// inside it. A protocol that stays open keeps the first span.
             async fn apple_tv_logs() {
                 let (logs, _guard) = LogBuffer::capture();
-                let controller = PairedController {
-                    id: mrp_fake::CLIENT_ID.to_vec(),
-                    ltpk: SigningKey::from_bytes(&mrp_fake::CLIENT_SEED)
-                        .verifying_key()
-                        .to_bytes(),
-                    metadata: None,
-                };
                 let comp_log = companion_fake::Fake::default();
-                let comp_addr = companion_fake::listen(controller, comp_log.clone()).await;
+                let comp_addr =
+                    companion_fake::listen(mrp_fake::controller(), comp_log.clone()).await;
                 let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let closed_addr = closed.local_addr().unwrap();
                 drop(closed);

@@ -185,17 +185,25 @@ async fn serve(listener: TcpListener, devices: Vec<(Arc<Watched<Log>>, Fault)>) 
     }
 }
 
+/// The controller that the fake devices know.
+fn controller() -> PairedController {
+    PairedController {
+        id: CLIENT_ID.to_vec(),
+        ltpk: SigningKey::from_bytes(&CLIENT_SEED)
+            .verifying_key()
+            .to_bytes(),
+        metadata: None,
+    }
+}
+
 /// Runs the fake device on the control connection `s`.
 async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
     let mut ch = Channel::new();
-    let controller_ltpk = SigningKey::from_bytes(&CLIENT_SEED)
-        .verifying_key()
-        .to_bytes();
     let mut verify = PairVerifyServer::new(
         DEVICE_ID,
         &DEVICE_LTSK,
         CLIENT_ID,
-        controller_ltpk,
+        controller().ltpk,
         [0x55; 32],
     );
     let mut secret: Option<SharedSecret> = None;

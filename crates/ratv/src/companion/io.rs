@@ -1,20 +1,20 @@
 use std::time::Duration;
 
 use ratv_companion::pairing::Flow;
-use ratv_companion::{Connection, Frame, FrameType};
+use ratv_companion::{Connection, Frame, FrameType, MAX_MESSAGE_LEN};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use crate::Error;
+use crate::tcp::READ_CHUNK;
 
-const READ_CHUNK: usize = 4096;
-
-/// Writes all queued bytes.
+/// Writes all queued bytes. The write can take at most `limit`.
 pub(crate) async fn flush<S: AsyncWrite + Unpin>(
     stream: &mut S,
     conn: &mut Connection,
+    limit: Duration,
 ) -> Result<(), Error> {
     if conn.has_transmit() {
-        crate::tcp::write_all(stream, &conn.take_transmit()).await?;
+        crate::tcp::write_all(stream, &conn.take_transmit(), limit).await?;
     }
     Ok(())
 }
@@ -72,24 +72,30 @@ impl Step {
 }
 
 /// Runs one pairing step: wraps `tlv`, sends it and returns the TLV of the reply.
+/// The limits are the time for the step and the time for its write.
 /// Frames of other types before the reply are skipped. Errors other than
-/// [`Error::Io`] are returned as [`Error::PairingStep`].
+/// [`Error::Io`] are returned as [`Error::PairingStep`]. A message longer
+/// than [`MAX_MESSAGE_LEN`] is not sent: the step fails with
+/// [`ratv_companion::Error::FrameTooLarge`], not as a pairing step.
 pub(crate) async fn pairing_step<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     conn: &mut Connection,
     step: Step,
     tlv: &[u8],
     buf: &mut Vec<u8>,
-    timeout: Duration,
+    (timeout, write): (Duration, Duration),
 ) -> Result<Vec<u8>, Error> {
     let flow = step.flow();
     buf.clear();
     ratv_companion::pairing::encode(flow, tlv, buf);
+    if buf.len() > MAX_MESSAGE_LEN {
+        return Err(ratv_companion::Error::FrameTooLarge(buf.len()).into());
+    }
     conn.send(flow.frame_type(step.first()), buf);
     let reply = flow.frame_type(false);
     let mut skipped = Vec::new();
     let result = tokio::time::timeout(timeout, async {
-        flush(stream, conn).await?;
+        flush(stream, conn, write).await?;
         loop {
             let frame = read_frame(stream, conn).await?;
             if frame.ty == reply {

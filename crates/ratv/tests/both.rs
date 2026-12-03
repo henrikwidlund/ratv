@@ -14,10 +14,8 @@ mod mrp_device {
         include!("support/companion_device.rs");
 
         mod tests {
-            use ed25519_dalek::SigningKey;
             use ratv::mrp::Command;
             use ratv::{AppleTv, Endpoints};
-            use ratv_hap::accessory::PairedController;
 
             use super::super as mrp;
             use super::{self as companion, listen};
@@ -53,15 +51,8 @@ mod mrp_device {
             ) -> (mrp::Fake, companion::Fake, AppleTv) {
                 let device = mrp::start_device().await;
                 configure(&mut device.log.lock().unwrap());
-                let controller = PairedController {
-                    id: mrp::CLIENT_ID.to_vec(),
-                    ltpk: SigningKey::from_bytes(&mrp::CLIENT_SEED)
-                        .verifying_key()
-                        .to_bytes(),
-                    metadata: None,
-                };
                 let comp_log = companion::Fake::default();
-                let comp_addr = listen(controller, comp_log.clone()).await;
+                let comp_addr = listen(mrp::controller(), comp_log.clone()).await;
                 let endpoints = Endpoints {
                     companion: Some(comp_addr),
                     airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
@@ -91,7 +82,7 @@ mod mrp_device {
                 };
                 let (mrp_log, comp_log, tv) = connect(|_| {}).await;
                 let credentials = mrp::credentials();
-                let cases: [(Change, Argument); 3] = [
+                let cases: [(Change, Argument); 4] = [
                     (|o| o.timeout = Duration::ZERO, Argument::Timeout),
                     (
                         |o| o.connect_timeout = Some(Duration::ZERO),
@@ -101,6 +92,7 @@ mod mrp_device {
                         |o| o.stall_timeout = Some(Duration::ZERO),
                         Argument::StallTimeout,
                     ),
+                    (|o| o.write_timeout = Duration::ZERO, Argument::WriteTimeout),
                 ];
                 for (change, argument) in cases {
                     let mut options = mrp::options();
@@ -127,6 +119,14 @@ mod mrp_device {
                 match ratv::pair(&Endpoints::default(), &pair_options).await {
                     Err(Error::InvalidArgument(Argument::Timeout)) => {}
                     other => panic!("{other:?}"),
+                }
+                let mut pair_options = PairOptions::default();
+                pair_options.name = "TV\nX".into();
+                for endpoints in [endpoints, Endpoints::default()] {
+                    match ratv::pair(&endpoints, &pair_options).await {
+                        Err(Error::InvalidArgument(Argument::Name)) => {}
+                        other => panic!("{other:?}"),
+                    }
                 }
                 let accept = listener.accept();
                 // Own limit: a connect that must not come. A connect by the
@@ -169,7 +169,10 @@ mod mrp_device {
 
                 let (mrp_log, comp_log, tv) = connect(|_| {}).await;
                 tv.mrp().unwrap().close().await.unwrap();
-                assert!(tv.closed().await.is_none());
+                let reason = tokio::time::timeout(mrp::WAIT_LIMIT, tv.closed())
+                    .await
+                    .unwrap();
+                assert!(reason.is_none(), "{reason:?}");
                 let end = tv.closed_protocol();
                 // Own limit: an end that must not come. The closed MRP would
                 // end it at once, so a short wait finds it.
@@ -180,7 +183,8 @@ mod mrp_device {
                 };
                 // `biased` polls `closed_protocol` first, so it waits before
                 // the close starts.
-                let (closed, ()) = tokio::join!(biased; tv.closed_protocol(), close);
+                let both = async { tokio::join!(biased; tv.closed_protocol(), close) };
+                let (closed, ()) = tokio::time::timeout(mrp::WAIT_LIMIT, both).await.unwrap();
                 let (protocol, reason) = closed.unwrap();
                 assert_eq!(protocol, Protocol::Companion);
                 assert!(reason.is_none(), "{reason:?}");
@@ -224,21 +228,24 @@ mod mrp_device {
                 // merged state is paused.
                 let mut events = client.events();
                 let mut now_playing = tv.now_playing();
-                let release = async {
-                    loop {
-                        let event = events.recv().await.unwrap();
-                        if event == Event::SystemStatus(AttentionState::Idle) {
-                            break;
+                let both = tokio::time::timeout(mrp::WAIT_LIMIT, async {
+                    let release = async {
+                        loop {
+                            let event = events.recv().await.unwrap();
+                            if event == Event::SystemStatus(AttentionState::Idle) {
+                                break;
+                            }
                         }
-                    }
-                    comp_log.lock().unwrap().send_paused = true;
-                    now_playing
-                        .wait_for(|n| n.state == Some(PlaybackState::Paused))
-                        .await
-                        .unwrap();
-                    mrp_log.lock().unwrap().push_now = Some(mrp::commands_state());
-                };
-                let (result, ()) = tokio::join!(biased; tv.play_pause(), release);
+                        comp_log.lock().unwrap().send_paused = true;
+                        now_playing
+                            .wait_for(|n| n.state == Some(PlaybackState::Paused))
+                            .await
+                            .unwrap();
+                        mrp_log.lock().unwrap().push_now = Some(mrp::commands_state());
+                    };
+                    tokio::join!(biased; tv.play_pause(), release)
+                });
+                let (result, ()) = both.await.unwrap();
                 result.unwrap();
                 tv.close().await.unwrap();
                 assert_graceful(&mrp_log, &comp_log).await;

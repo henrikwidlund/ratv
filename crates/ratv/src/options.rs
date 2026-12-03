@@ -8,7 +8,7 @@ use crate::{Argument, Credentials, Error, MacAddress, rng};
 ///
 /// Start from `ClientOptions::default()` and change the fields you need.
 /// Connect calls fail with [`Error::InvalidArgument`] if `timeout`,
-/// `connect_timeout` or `stall_timeout` is zero.
+/// `connect_timeout`, `stall_timeout` or `write_timeout` is zero.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ClientOptions {
@@ -47,6 +47,15 @@ pub struct ClientOptions {
     /// answer within this time are skipped, not started again. Must not be
     /// zero.
     pub stall_timeout: Option<Duration>,
+    /// Time a write can wait for the device to read. A write that takes
+    /// longer fails with [`Error::Timeout`] and the connection closes. A
+    /// write during connect ends at this limit or at the limit of the
+    /// connect step, whichever is shorter, and connect then fails with
+    /// [`Error::Timeout`]. In Companion pair-verify, [`Error::Timeout`] is
+    /// the cause of an `Error::PairingStep`; check with
+    /// [`Error::is_timeout`]. Pairing uses [`PairOptions::timeout`]. The
+    /// default is 10 s. Must not be zero.
+    pub write_timeout: Duration,
     /// Number of requests in sequence that get no answer while the device
     /// sends nothing. Companion then closes the connection. A request that was not sent
     /// in time ([`Error::SendTimeout`]) does not count. Requests during connect
@@ -95,6 +104,9 @@ impl ClientOptions {
         if self.stall_timeout.is_some_and(|t| t.is_zero()) {
             return invalid(Argument::StallTimeout);
         }
+        if self.write_timeout.is_zero() {
+            return invalid(Argument::WriteTimeout);
+        }
         Ok(())
     }
 
@@ -141,6 +153,7 @@ impl Default for ClientOptions {
             timeout: Duration::from_secs(5),
             connect_timeout: None,
             stall_timeout: None,
+            write_timeout: Duration::from_secs(10),
             max_silent_timeouts: 2,
             state_wait: Duration::from_secs(1),
             skip_only_apps: vec!["com.disney.disneyplus".into()],
@@ -151,26 +164,33 @@ impl Default for ClientOptions {
 /// Options for pairing.
 ///
 /// Start from `PairOptions::default()` and change the fields you need.
-/// Pairing fails with [`Error::InvalidArgument`] if `timeout` is zero.
+/// Pairing fails with [`Error::InvalidArgument`] if `timeout` is zero or
+/// `name` has a control character.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PairOptions {
-    /// Name shown with the PIN and in the device settings.
+    /// Name shown with the PIN and in the device settings. Pairing fails
+    /// with [`Error::InvalidArgument`] if it has a control character, for
+    /// example a line break.
     pub name: String,
     /// Model we report, for example `iPhone14,3`. Used by Companion.
     pub model: String,
     /// Pairing identifier. A random UUID is used when `None`.
     pub client_id: Option<String>,
-    /// Time to wait for the connection and each response. Pairing fails
-    /// with [`Error::InvalidArgument`] if it is zero.
+    /// Time to wait for the connection and each response, and for each
+    /// write. Pairing fails with [`Error::InvalidArgument`] if it is zero.
     pub timeout: Duration,
 }
 
 impl PairOptions {
-    /// Fails with [`Error::InvalidArgument`] if `timeout` is zero.
-    pub(crate) const fn check(&self) -> Result<(), Error> {
+    /// Fails with [`Error::InvalidArgument`] if `timeout` is zero or `name`
+    /// has a control character. AirPlay sends the name in a header line.
+    pub(crate) fn check(&self) -> Result<(), Error> {
         if self.timeout.is_zero() {
             return Err(Error::InvalidArgument(Argument::Timeout));
+        }
+        if self.name.chars().any(char::is_control) {
+            return Err(Error::InvalidArgument(Argument::Name));
         }
         Ok(())
     }
@@ -201,6 +221,7 @@ mod tests {
         );
         assert_eq!(c.model, p.model);
         assert_eq!(c.stall_timeout, None);
+        assert_eq!(c.write_timeout, Duration::from_secs(10));
         assert_eq!(c.connect_timeout, None);
         assert_eq!(c.connect_step(), c.timeout);
         assert_eq!(c.max_silent_timeouts, 2);
@@ -239,12 +260,18 @@ mod tests {
             ..base()
         };
         assert_eq!(invalid(c), Argument::StallTimeout);
+        let c = ClientOptions {
+            write_timeout: zero,
+            ..base()
+        };
+        assert_eq!(invalid(c), Argument::WriteTimeout);
 
         // Values that have a meaning are accepted.
         let c = ClientOptions {
             timeout: Duration::from_nanos(1),
             connect_timeout: Some(Duration::MAX),
             stall_timeout: Some(Duration::MAX),
+            write_timeout: Duration::from_nanos(1),
             max_silent_timeouts: 0,
             state_wait: zero,
             skip_only_apps: Vec::new(),
@@ -271,6 +298,35 @@ mod tests {
             ..PairOptions::default()
         };
         assert!(p.check().is_ok());
+    }
+
+    #[test]
+    fn check_refuses_control_characters_in_the_name() {
+        for name in [
+            "a\r\nX-Other: 1",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a\0b",
+            "a\u{7f}b",
+            "a\u{85}b",
+        ] {
+            let p = PairOptions {
+                name: name.into(),
+                ..PairOptions::default()
+            };
+            assert!(
+                matches!(p.check(), Err(Error::InvalidArgument(Argument::Name))),
+                "{name:?}"
+            );
+        }
+        for name in ["", "Living Room", "Wohnzimmer \u{fc}", "\u{1f4fa} TV"] {
+            let p = PairOptions {
+                name: name.into(),
+                ..PairOptions::default()
+            };
+            assert!(p.check().is_ok(), "{name:?}");
+        }
     }
 
     #[tokio::test]

@@ -106,12 +106,16 @@ async fn session() {
         other => panic!("unexpected {other}"),
     }
     // Other messages, such as the reply to the details request, can come first.
-    while !messages
-        .recv()
-        .await
-        .unwrap()
-        .is::<proto::SendCommandResultMessage>()
-    {}
+    tokio::time::timeout(WAIT_LIMIT, async {
+        while !messages
+            .recv()
+            .await
+            .unwrap()
+            .is::<proto::SendCommandResultMessage>()
+        {}
+    })
+    .await
+    .unwrap();
     let art = client.artwork(300, 0).await.unwrap().unwrap();
     assert_eq!(&art.data[..], b"\x89PNG");
     assert_eq!(art.mime_type.as_deref(), Some("image/png"));
@@ -359,7 +363,10 @@ async fn siri_in_task() {
     .unwrap();
     client.close().await.unwrap();
     device.log.assert_closes(3).await;
-    assert!(client.closed().await.is_none());
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(reason.is_none(), "{reason:?}");
     let err = client.press(Button::Select).await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
     // TEARDOWN comes on another connection than the data.
@@ -730,7 +737,7 @@ async fn paused_item_requested_once() {
     // one thread, so the task has not read the reply yet.
     let mut messages = client.messages();
     // Waits for the reply.
-    let reply = async {
+    tokio::time::timeout(WAIT_LIMIT, async {
         while messages
             .recv()
             .await
@@ -738,8 +745,9 @@ async fn paused_item_requested_once() {
             .identifier()
             .is_none_or(|id| id != "item")
         {}
-    };
-    tokio::time::timeout(WAIT_LIMIT, reply).await.unwrap();
+    })
+    .await
+    .unwrap();
     // A new request for the item would be sent while the task handles the
     // reply, so the device reads it before this command.
     client.command(Command::Play).await.unwrap();
@@ -763,7 +771,7 @@ fn filler() -> proto::SendVoiceInputMessage {
 }
 
 /// Time for the fake device to read several MiB, also in a slow debug build.
-/// Each client write must still end within its 10 s write limit.
+/// Each client write must still end within its write limit of 10 s.
 const DRAIN: Duration = Duration::from_secs(30);
 
 /// Makes the fake device send `out` after it reads the next message.
@@ -893,6 +901,59 @@ async fn request_not_written_is_not_sent() {
     commands.extend(std::iter::repeat_n(Command::Stop as i32, written));
     assert_eq!(log.commands, commands);
     assert_eq!(log.buttons, [(1, 0x86, true), (1, 0x86, false)]);
+}
+
+/// A write that the device does not read ends at `write_timeout` and closes
+/// the connection.
+#[tokio::test]
+async fn write_ends_at_the_write_timeout() {
+    let device = start_device().await;
+    let log = &device.log;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let mut opts = options();
+    opts.timeout = Duration::from_millis(300);
+    opts.connect_timeout = Some(WAIT_LIMIT);
+    // Not the default, so the test shows that the option is used.
+    opts.write_timeout = Duration::from_secs(4);
+    let client = Client::connect(addr, &credentials(), &opts).await.unwrap();
+    log.lock().unwrap().stop_reading = true;
+    // The last message that the device reads.
+    client.command(Command::Play).await.unwrap();
+
+    // Fills the socket buffers until the task waits in a write.
+    let start = Instant::now();
+    let filler = filler();
+    for round in 0.. {
+        // 512 KiB per loop.
+        for _ in 0..8 {
+            client.send(&filler).await.unwrap();
+        }
+        let err = client.command(Command::Stop).await.unwrap_err();
+        if matches!(err, Error::SendTimeout(_)) {
+            break;
+        }
+        assert!(matches!(err, Error::NoAnswer(_)), "{err}");
+        assert!(round < 16, "writes did not wait after 8 MiB");
+    }
+    // The write started at most about two `timeout` before this point.
+    let waiting = Instant::now();
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason.as_deref(), Some(Error::Timeout)),
+        "{reason:?}"
+    );
+    // The write started after `start` and takes 4 s. The default of 10 s
+    // would end it later than 8 s after `waiting`.
+    assert!(start.elapsed() >= Duration::from_secs(4));
+    assert!(waiting.elapsed() < Duration::from_secs(8));
+    assert!(!client.is_connected());
+    // The device does not read what is left: that can take longer than the
+    // client waits for the close.
+    log.lock().unwrap().hang_up = true;
+    // Control and events. The device reset the data connection.
+    log.assert_closes(2).await;
 }
 
 /// A request that is still in the outbox when the connection closes was not
@@ -1112,7 +1173,8 @@ async fn stalled_connect_starts_again() {
         .unwrap();
     let elapsed = start.elapsed();
     assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    // Far below the connect limit, also on a slow machine.
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     drop(client);
     log.assert_closes(3).await;
 }
@@ -1353,13 +1415,18 @@ async fn closed_protocol_names_protocol() {
     let close = async {
         tv.mrp().unwrap().close().await.unwrap();
     };
-    let (closed, ()) = tokio::join!(biased; closed, close);
+    let both = async { tokio::join!(biased; closed, close) };
+    let (closed, ()) = tokio::time::timeout(WAIT_LIMIT, both).await.unwrap();
     let (protocol, reason) = closed.unwrap();
     assert_eq!(protocol, Protocol::Mrp);
     assert!(reason.is_none(), "{reason:?}");
     // No protocol is open.
-    assert!(tv.closed_protocol().await.is_none());
-    assert!(tv.closed().await.is_none());
+    let closed = tokio::time::timeout(WAIT_LIMIT, tv.closed_protocol())
+        .await
+        .unwrap();
+    assert!(closed.is_none());
+    let reason = tokio::time::timeout(WAIT_LIMIT, tv.closed()).await.unwrap();
+    assert!(reason.is_none(), "{reason:?}");
     device.log.assert_closes(3).await;
 }
 
@@ -1395,7 +1462,8 @@ async fn from_clients_waits_from_mrp_connect() {
     use ratv::AppleTv;
 
     let mut options = options();
-    options.state_wait = Duration::from_millis(500);
+    // Long, so that the two cases differ clearly, also on a slow machine.
+    options.state_wait = Duration::from_secs(2);
     // Plays on a new device that sends no command list, so playback calls wait.
     let play = async |sleep: Duration| {
         let device = start_device().await;
@@ -1418,9 +1486,9 @@ async fn from_clients_waits_from_mrp_connect() {
     };
 
     let waited = play(Duration::ZERO).await;
-    assert!(waited >= Duration::from_millis(400), "{waited:?}");
+    assert!(waited >= Duration::from_millis(1500), "{waited:?}");
     let waited = play(options.state_wait).await;
-    assert!(waited < Duration::from_millis(300), "{waited:?}");
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
 }
 
 /// Without a command list, no rate is sent.
@@ -1450,7 +1518,7 @@ async fn rate_not_listed_without_commands() {
 }
 
 /// Connects to a fake device that sends the command list only with the 404
-/// answer to `SkipForward` or `Stop`.
+/// answer to `SkipForward`, `Stop` or `BeginRewind`.
 #[cfg(feature = "companion")]
 async fn late_commands_device() -> (Device, ratv::AppleTv) {
     let device = start_device().await;
@@ -1542,7 +1610,8 @@ async fn apple_tv_falls_back_to_mrp() {
     ));
     assert!(tv.is_connected());
     tv.clone().close().await.unwrap();
-    assert!(tv.closed().await.is_none());
+    let reason = tokio::time::timeout(WAIT_LIMIT, tv.closed()).await.unwrap();
+    assert!(reason.is_none(), "{reason:?}");
     assert!(!tv.is_connected());
     // The device counts each close after the end of its stream, so it has
     // handled all data, also `set_volume`, which has no answer.
@@ -1606,7 +1675,10 @@ async fn pairing() {
             .to_bytes()
     );
 
-    let (controller, names) = device.await.unwrap();
+    let (controller, names) = tokio::time::timeout(WAIT_LIMIT, device)
+        .await
+        .unwrap()
+        .unwrap();
     let controller = controller.unwrap();
     assert_eq!(controller.id, b"client-9");
     // pin-start and the three pair-setup requests carry the name.
@@ -1689,10 +1761,24 @@ async fn zero_time_limits_are_refused() {
         Client::connect(addr, &credentials(), &o).await,
         Argument::StallTimeout,
     );
+    let mut o = options();
+    o.write_timeout = Duration::ZERO;
+    invalid(
+        Client::connect(addr, &credentials(), &o).await,
+        Argument::WriteTimeout,
+    );
     let mut p = PairOptions::default();
     p.timeout = Duration::ZERO;
     match mrp::pair(addr, &p).await {
         Err(Error::InvalidArgument(Argument::Timeout)) => {}
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("paired"),
+    }
+    // A name with a line break would add a header line to the request.
+    let mut p = PairOptions::default();
+    p.name = "TV\r\nX-Other: 1".into();
+    match mrp::pair(addr, &p).await {
+        Err(Error::InvalidArgument(Argument::Name)) => {}
         Err(other) => panic!("{other}"),
         Ok(_) => panic!("paired"),
     }

@@ -80,6 +80,12 @@ impl Link {
         self.0.borrow().is_none() && self.0.has_changed().is_ok()
     }
 
+    /// Reason of the close. `None` also while the link is open.
+    #[cfg(feature = "companion")]
+    pub(crate) fn reason(&self) -> Reason {
+        self.0.borrow().clone().flatten()
+    }
+
     pub(crate) async fn closed(&self) -> Reason {
         let mut rx = self.0.clone();
         rx.wait_for(Option::is_some)
@@ -297,10 +303,10 @@ mod tests {
         drop(guard);
         assert!(cleaned.get());
         assert!(!link.is_open());
-        assert!(matches!(
-            link.closed().await.as_deref(),
-            Some(Error::Disconnected)
-        ));
+        let reason = tokio::time::timeout(crate::WAIT_LIMIT, link.closed())
+            .await
+            .unwrap();
+        assert!(matches!(reason.as_deref(), Some(Error::Disconnected)));
     }
 
     #[test]

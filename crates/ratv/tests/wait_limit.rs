@@ -18,9 +18,19 @@
 //! The check reads the code as text, so it has limits. Not known: a limit in
 //! a variable named `WAIT_LIMIT` that is not the shared one, a limit given to
 //! another helper or as an option, strings over lines, raw strings, block
-//! comments, a `'"'`, `'{'` or `'}'` char, a `cfg` or a `mod` declaration over
-//! lines, and the `mod` declarations of the files in `tests`. A call name
-//! inside a string on one line counts as a call.
+//! comments, a `'"'`, `'{'`, `'}'`, `'('` or `')'` char, a `cfg` or a `mod`
+//! declaration over lines, and the `mod` declarations of the files in
+//! `tests`. A call name inside a string on one line counts as a call.
+//!
+//! Also checks that test code does not wait without a limit in the forms of
+//! [`WAITS`]: such a wait is inside the brackets of a `timeout(`,
+//! `timeout_at(` or `wait_within(` call, or it has a [`NO_LIMIT`] comment
+//! with a reason: on the line of the wait call (for a call chain over
+//! lines, the line with the name of [`WAITS`]), or in the comment lines right
+//! above that line. Not seen: a wait that is stored first and awaited later,
+//! a wait in a `select!` arm, and other calls that wait, as a task handle
+//! (`JoinHandle`) or a read call (`read_to_end`). If the brackets of
+//! a call with a limit do not close in a file, the check fails for that file.
 //!
 //! Also checks that `WAIT_LIMIT` of the unit tests in `src/lib.rs` and of the
 //! fakes in `tests/support/watched.rs` are the same.
@@ -30,6 +40,20 @@ use std::path::{Path, PathBuf};
 
 /// The label of a limit that is not `WAIT_LIMIT`. A reason must follow it.
 const OWN_LIMIT: &str = "// Own limit:";
+
+/// The label of a wait that has no time limit on purpose. A reason must
+/// follow it.
+const NO_LIMIT: &str = "// No limit:";
+
+/// Calls that wait for a value from the client or a fake when `.await`
+/// follows them. `(` means that arguments follow.
+const WAITS: [&str; 5] = [
+    ".recv()",
+    ".changed()",
+    ".wait_for(",
+    ".closed()",
+    ".closed_protocol()",
+];
 
 /// Calls that take a time limit or a deadline as their first argument. A
 /// call must start a name: the char before it is not part of a name, or
@@ -244,13 +268,12 @@ fn mod_files(file: &Path, module: &OutOfLine) -> Vec<PathBuf> {
     ]
 }
 
-/// Whether an [`OWN_LIMIT`] label with a reason starts a comment on `line`,
-/// or on one of the comment lines right above it, with no other line between
-/// them.
-fn labeled(lines: &[&str], line: usize) -> bool {
+/// Whether `label` with a reason starts a comment on `line`, or on one of
+/// the comment lines right above it, with no other line between them.
+fn labeled(lines: &[&str], line: usize, label: &str) -> bool {
     let label = |l: &str| {
         l[code(l).len()..]
-            .strip_prefix(OWN_LIMIT)
+            .strip_prefix(label)
             .is_some_and(|reason| !reason.trim().is_empty())
     };
     let comment = |l: &&&str| code(l).trim().is_empty() && !l.trim().is_empty();
@@ -299,10 +322,96 @@ fn limit_hits(text: &str, kind: Kind) -> Vec<String> {
             let rest = &squeezed[pos + taker.len()..];
             let limit = rest.find([',', ')']).map_or(rest, |end| &rest[..end]);
             let shared = limit == "WAIT_LIMIT" || limit.ends_with("::WAIT_LIMIT");
-            if !shared && !labeled(&lines, line) {
+            if !shared && !labeled(&lines, line, OWN_LIMIT) {
                 found.push(format!("{}: {}", line + 1, lines[line].trim()));
             }
         }
+    }
+    found
+}
+
+/// Whether a taker call ends at byte `pos` of `text`, where its `(` is. See
+/// [`TAKERS`]. White space is not in `text`, so `mytimeout(` and
+/// `my timeout(` look the same here: both count as no call.
+fn taker_ends_at(text: &str, pos: usize) -> bool {
+    TAKERS.iter().any(|taker| {
+        text[..=pos]
+            .strip_suffix(taker)
+            .is_some_and(|before| !before.chars().next_back().is_some_and(is_name))
+    })
+}
+
+/// The length of the wait that starts `text`, with its `.await`. See
+/// [`WAITS`].
+fn wait_len(text: &str) -> Option<usize> {
+    let wait = WAITS.iter().find(|w| text.starts_with(**w))?;
+    let mut len = wait.len();
+    if wait.ends_with('(') {
+        // The end of the arguments.
+        let mut depth = 1_usize;
+        for (i, c) in text[len..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                len += i + 1;
+                break;
+            }
+        }
+        if depth > 0 {
+            return None;
+        }
+    }
+    let rest = text[len..].strip_prefix(".await")?;
+    (!rest.starts_with(is_name)).then_some(len + ".await".len())
+}
+
+/// The waits of [`WAITS`] in the test code of `text` that are not inside the
+/// brackets of a [`TAKERS`] call and have no [`NO_LIMIT`] label, as
+/// `line: text`. The line is the line of the wait call. Text inside strings
+/// is not read. A [`TAKERS`] call whose brackets do not close is a hit too,
+/// because the waits after it cannot be checked.
+fn bare_wait_hits(text: &str, kind: Kind) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let in_test = test_lines(&lines, kind);
+    // The code without comments, strings and white space, and the line of
+    // each byte.
+    let mut squeezed = String::with_capacity(text.len());
+    let mut line_of = Vec::with_capacity(text.len());
+    for (i, line) in lines.iter().enumerate().filter(|&(i, _)| in_test[i]) {
+        for_code_chars(code(line), |_, c| {
+            if !c.is_whitespace() {
+                squeezed.push(c);
+                line_of.extend(std::iter::repeat_n(i, c.len_utf8()));
+            }
+            true
+        });
+    }
+    let mut found = Vec::new();
+    // For each open `(`: the line of the taker call that opened it.
+    let mut open: Vec<Option<usize>> = Vec::new();
+    for (pos, c) in squeezed.char_indices() {
+        match c {
+            '(' => open.push(taker_ends_at(&squeezed, pos).then(|| line_of[pos])),
+            ')' => {
+                open.pop();
+            }
+            '.' if wait_len(&squeezed[pos..]).is_some() => {
+                let line = line_of[pos];
+                if open.iter().all(Option::is_none) && !labeled(&lines, line, NO_LIMIT) {
+                    found.push(format!("{}: {}", line + 1, lines[line].trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(line) = open.into_iter().flatten().next() {
+        found.push(format!(
+            "{}: the brackets of this call do not close, so the scan cannot check the file",
+            line + 1
+        ));
     }
     found
 }
@@ -359,7 +468,7 @@ fn waits_use_the_wait_limit() {
     let (mut src, mut tests) = (Vec::new(), Vec::new());
     collect(&root.join("src"), &mut src);
     collect(&root.join("tests"), &mut tests);
-    let mut found = Vec::new();
+    let (mut found, mut bare) = (Vec::new(), Vec::new());
     let test_in_src = test_files_in_src(&src, &mut found);
     let files = src.iter().map(|p| {
         let kind = if test_in_src.contains(p) {
@@ -370,8 +479,12 @@ fn waits_use_the_wait_limit() {
         (p, kind)
     });
     for (path, kind) in files.chain(tests.iter().map(|p| (p, Kind::Test))) {
-        for hit in limit_hits(&read(path), kind) {
+        let text = read(path);
+        for hit in limit_hits(&text, kind) {
             found.push(format!("{}:{hit}", path.display()));
+        }
+        for hit in bare_wait_hits(&text, kind) {
+            bare.push(format!("{}:{hit}", path.display()));
         }
     }
     assert!(
@@ -380,6 +493,112 @@ fn waits_use_the_wait_limit() {
          WAIT_LIMIT. Any other limit gets `{OWN_LIMIT} <reason>` on its line or \
          in the comment lines right above it:\n{}",
         found.join("\n")
+    );
+    assert!(
+        bare.is_empty(),
+        "waits without a time limit in test code: put the wait inside \
+         `timeout(WAIT_LIMIT, ..)`. A wait that needs no limit gets \
+         `{NO_LIMIT} <reason>` on its line or in the comment lines right above \
+         it:\n{}",
+        bare.join("\n")
+    );
+}
+
+#[test]
+fn bare_waits_are_found_in_each_form() {
+    let count = |text: &str| bare_wait_hits(text, Kind::Test).len();
+    // Each form, also over lines. The line is the line of the wait call.
+    assert_eq!(
+        bare_wait_hits("let e = events.recv().await.unwrap();", Kind::Test),
+        ["1: let e = events.recv().await.unwrap();".to_owned()]
+    );
+    assert_eq!(count("rx.changed().await.unwrap();"), 1);
+    assert_eq!(count("assert!(client.closed().await.is_none());"), 1);
+    assert_eq!(count("tv.closed_protocol().await;"), 1);
+    assert_eq!(count("timeout(WAIT_LIMIT, client.closed()).await"), 0);
+    assert_eq!(
+        count("np.wait_for(|n| n.title.is_some()).await.unwrap();"),
+        1
+    );
+    assert_eq!(
+        bare_wait_hits(
+            "while !messages\n    .recv()\n    .await\n    .unwrap()\n{}",
+            Kind::Test
+        ),
+        ["2: .recv()".to_owned()]
+    );
+    assert_eq!(
+        bare_wait_hits(
+            "now_playing\n    .wait_for(|n| f(n))\n    .await",
+            Kind::Test
+        ),
+        ["2: .wait_for(|n| f(n))".to_owned()]
+    );
+    // Inside the brackets of a call with a limit, also in a block there.
+    assert_eq!(count("timeout(WAIT_LIMIT, events.recv()).await"), 0);
+    assert_eq!(
+        count("tokio::time::timeout(D, async { rx.recv().await }).await"),
+        0
+    );
+    assert_eq!(count("timeout_at(end, rx.changed()).await"), 0);
+    assert_eq!(
+        count("log.wait_within(D, |l| l.x).await; rx.recv().await;"),
+        1
+    );
+    assert_eq!(
+        count("timeout(WAIT_LIMIT, async {\n    loop {\n        rx.recv().await;\n    }\n})"),
+        0
+    );
+    // After the brackets close, and in the brackets of another call.
+    assert_eq!(count("timeout(WAIT_LIMIT, f).await; rx.recv().await;"), 1);
+    assert_eq!(count("assert_eq!(rx.recv().await.unwrap(), 1);"), 1);
+    assert_eq!(count("my_timeout(D, rx.recv().await)"), 1);
+    // A block that a call with a limit runs later is not seen as limited.
+    assert_eq!(
+        count("let f = async { rx.recv().await };\ntimeout(WAIT_LIMIT, f).await"),
+        1
+    );
+    // Not awaited at the call, other names, comments and strings.
+    assert_eq!(
+        count("let wait = np.wait_for(|n| n.x); timeout(WAIT_LIMIT, wait).await"),
+        0
+    );
+    assert_eq!(count("socket.recv_from(&mut buf).await"), 0);
+    assert_eq!(count("rx.try_recv()"), 0);
+    assert_eq!(count("rx.recv().awaits"), 0);
+    assert_eq!(count("// rx.recv().await"), 0);
+    assert_eq!(count("let s = \"rx.recv().await\";"), 0);
+    // A bracket in a string is not read.
+    assert_eq!(count("timeout(WAIT_LIMIT, f(\"))\", rx.recv().await))"), 0);
+    // A label needs a reason. It counts on the line of the wait call, and
+    // in the comment lines right above it.
+    assert_eq!(
+        count("// No limit: the fake ends with the test.\nrx.recv().await;"),
+        0
+    );
+    assert_eq!(count("rx.recv().await; // No limit: a fake."), 0);
+    assert_eq!(count("// No limit:\nrx.recv().await;"), 1);
+    assert_eq!(count("// Own limit: a.\nrx.recv().await;"), 1);
+    // The brackets of a call with a limit that do not close, here after a
+    // string over lines.
+    assert_eq!(
+        bare_wait_hits(
+            "timeout(WAIT_LIMIT, g(\"a\n\"));\nrx.recv().await;",
+            Kind::Test
+        ),
+        [
+            "1: the brackets of this call do not close, so the scan cannot check the file"
+                .to_owned()
+        ]
+    );
+    // Other brackets that do not close hide no wait.
+    assert_eq!(count("f(x;\nrx.recv().await;"), 1);
+    // In library code, only test code counts.
+    let text = "async fn f() { rx.recv().await; }\n#[cfg(test)]\nmod tests {\n    \
+                rx.changed().await;\n}\n";
+    assert_eq!(
+        bare_wait_hits(text, Kind::Code),
+        ["4: rx.changed().await;".to_owned()]
     );
 }
 

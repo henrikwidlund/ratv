@@ -93,7 +93,7 @@ Apple TV HD and Apple TV 4K. MRP needs tvOS 15 or later. Only two Apple TV
 Client platforms: Linux, macOS and Windows on x64 and arm64, including ARM
 Linux boards (`aarch64-unknown-linux-gnu`). No C dependencies.
 
-Minimum Rust version: 1.100.
+Minimum supported Rust version: 1.100.
 
 ## Apple TV setup
 
@@ -410,6 +410,8 @@ The iPhone remote can also do these over Companion. ratv does not do them:
 - A time limit of zero in `ClientOptions::timeout`, `connect_timeout` or
   `stall_timeout` makes connect fail with `Error::InvalidArgument`. A zero
   `PairOptions::timeout` makes pairing fail in the same way.
+- `ClientOptions::write_timeout` limits each write on an open connection
+  (default 10 s). Zero makes connect fail with `Error::InvalidArgument`.
 - `ClientOptions::device_id` sets the device id that the TV sees, as a
   `MacAddress`, for example `"AA:BB:CC:DD:EE:FF".parse()?`. By default it is
   made from the credentials.
@@ -430,8 +432,8 @@ cargo clippy --manifest-path fuzz/Cargo.toml --all-targets
 checks for each feature setup.
 
 Fuzz targets: [`fuzz`](fuzz), for example `cargo +nightly fuzz run opack`.
-`cargo run -p proto-gen` creates `crates/ratv-mrp/src/generated.rs` from
-the `.proto` files.
+`cargo run -p proto-gen` creates `generated.rs` and `payloads.rs` in
+`crates/ratv-mrp/src` from the `.proto` files.
 
 ## Credits
 

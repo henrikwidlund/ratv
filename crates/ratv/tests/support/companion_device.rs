@@ -120,6 +120,18 @@ fn int_key<'v>(v: &'v Value<'_>, key: i64) -> Option<&'v Value<'v>> {
         .map(|(_, v)| v)
 }
 
+/// The `_siriEndpoint` request that the device sends to end a Siri session.
+fn siri_endpoint_request() -> Vec<u8> {
+    let mut ev = Vec::new();
+    Encoder::new(&mut ev).dict(4, |e| {
+        e.str("_i").str("_siriEndpoint");
+        e.str("_x").int(2);
+        e.str("_t").int(MessageType::Request as i64);
+        e.str("_c").dict(0, |_| {});
+    });
+    ev
+}
+
 /// Checks a `_siA` event and returns its packet sizes, like `3+2`.
 fn siri_audio(msg: &Message<'_>) -> String {
     let c = msg.content().unwrap();
@@ -594,16 +606,7 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                 // A packet of 99 bytes stands for the end of speech.
                 let end = audio.starts_with("99");
                 log.lock().unwrap().siri.push(audio);
-                end.then(|| {
-                    let mut ev = Vec::new();
-                    Encoder::new(&mut ev).dict(4, |e| {
-                        e.str("_i").str("_siriEndpoint");
-                        e.str("_x").int(2);
-                        e.str("_t").int(MessageType::Request as i64);
-                        e.str("_c").dict(0, |_| {});
-                    });
-                    ev
-                })
+                end.then(siri_endpoint_request)
             }
             "_siriEndpoint" => {
                 assert_eq!(msg.kind(), Some(MessageType::Response));
@@ -614,13 +617,7 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
             // Test only: the device sends `_siriEndpoint` now, as a late one
             // from an earlier session would come.
             "sendSiriEndpoint" => {
-                let mut ev = Vec::new();
-                Encoder::new(&mut ev).dict(4, |e| {
-                    e.str("_i").str("_siriEndpoint");
-                    e.str("_x").int(2);
-                    e.str("_t").int(MessageType::Request as i64);
-                    e.str("_c").dict(0, |_| {});
-                });
+                let ev = siri_endpoint_request();
                 send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
                 Some(response(xid, &id, empty))
             }
@@ -843,7 +840,10 @@ async fn pair() -> (Credentials, PairedController) {
         .unwrap();
     assert!(format!("{prompt:?}").contains("client_id"));
     let creds = prompt.finish(PIN).await.unwrap();
-    let controller = device.await.unwrap();
+    let controller = tokio::time::timeout(WAIT_LIMIT, device)
+        .await
+        .unwrap()
+        .unwrap();
     (creds, controller)
 }
 

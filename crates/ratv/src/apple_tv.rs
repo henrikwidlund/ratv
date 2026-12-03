@@ -76,7 +76,8 @@ impl std::fmt::Display for Protocol {
 ///
 /// Uses Companion if `endpoints` has it, else AirPlay. Credentials from
 /// Companion pairing work for both protocols on recent tvOS versions.
-/// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero.
+/// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero or
+/// `options.name` has a control character.
 pub async fn pair(endpoints: &Endpoints, options: &PairOptions) -> Result<PinPrompt, Error> {
     options.check()?;
     let prompt = match (endpoints.companion, endpoints.airplay) {
@@ -335,6 +336,12 @@ impl AppleTv {
     /// [`connect_error`](Self::connect_error) for the protocol that failed.
     /// Fails with [`Error::InvalidArgument`] before it connects if `options`
     /// has a time limit of zero.
+    ///
+    /// If this future is dropped before it ends, MRP that is still
+    /// connecting closes at once, without TEARDOWN. Companion that is still
+    /// connecting closes at once during pair-verify, else as when its client
+    /// is dropped. A protocol that is connected closes as when its client is
+    /// dropped.
     pub async fn connect(
         endpoints: &Endpoints,
         credentials: &Credentials,
@@ -403,6 +410,10 @@ impl AppleTv {
     ///
     /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of
     /// zero, also when all protocols are open.
+    ///
+    /// If this future is dropped before it ends, a protocol that is still
+    /// connecting closes as in [`connect`](Self::connect). The open protocols
+    /// of `self` stay open.
     ///
     /// Returns `None` if all protocols are open. Fails with the Companion
     /// error, else the MRP error, if no missing protocol connects, and with
@@ -1474,6 +1485,7 @@ impl AppleTv {
     }
 
     /// Swipes from `from` to `to` in about `duration`. Coordinates range from 0.0 to 1.0.
+    /// Each sent point is limited to this range, and NaN is sent as 0.0.
     /// Needs Companion.
     /// The device does not answer, so `Ok` only means that the message was queued.
     pub async fn swipe(
@@ -1485,7 +1497,8 @@ impl AppleTv {
         self.need_companion()?.swipe(from, to, duration).await
     }
 
-    /// Taps at `x`, `y` without a click. Coordinates range from 0.0 to 1.0. Needs Companion.
+    /// Taps at `x`, `y` without a click. Coordinates range from 0.0 to 1.0.
+    /// Other values are limited to this range, and NaN is 0.0. Needs Companion.
     /// The device does not answer, so `Ok` only means that the message was queued.
     pub async fn tap(&self, x: f64, y: f64) -> Result<(), Error> {
         self.need_companion()?.tap(x, y).await

@@ -13,9 +13,9 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
+use crate::tcp::READ_CHUNK;
 use crate::{Error, link, rng, tcp};
 
-pub(crate) const READ_CHUNK: usize = 4096;
 /// Time for [`teardown`]: send TEARDOWN, then close the connections cleanly.
 /// Also the time for [`close`].
 const TEARDOWN_TIMEOUT: Duration = link::CLOSE_LIMIT;
@@ -44,6 +44,8 @@ pub(crate) struct Connections {
     pub(crate) event_channel: Channel,
     pub(crate) data: TcpStream,
     pub(crate) stream: DataStream,
+    /// Time a write can wait for the device to read.
+    pub(crate) write_timeout: Duration,
 }
 
 /// Connects, runs pair-verify and sets up the event and data connections.
@@ -55,10 +57,12 @@ pub(crate) async fn connect(
     credentials: &Credentials,
     identity: &Identity<'_>,
     timeout: Duration,
+    write_timeout: Duration,
 ) -> Result<Connections, Error> {
     let mut control = tcp::connect(addr, timeout).await?;
     let mut channel = Channel::new();
-    let (mut session, secret) = verify(&mut control, &mut channel, credentials, timeout).await?;
+    let limits = (timeout, write_timeout);
+    let (mut session, secret) = verify(&mut control, &mut channel, credentials, limits).await?;
     channel.enable_encryption(keys::control(&secret, Side::Client));
     tracing::debug!("pair-verify done");
 
@@ -81,7 +85,9 @@ pub(crate) async fn connect(
                 session_uuid: &session_uuid,
             },
         );
-        let resp = tokio::time::timeout(timeout, exchange(&mut control, &mut channel)).await??;
+        let resp =
+            tokio::time::timeout(timeout, exchange(&mut control, &mut channel, write_timeout))
+                .await??;
         let event_port = rtsp::event_port(&resp)?;
         tracing::debug!(event_port, "event SETUP done");
 
@@ -103,13 +109,12 @@ pub(crate) async fn connect(
             },
         );
         let (record, resp) = tokio::time::timeout(timeout, async {
-            let record =
-                exchange_with_events(&mut control, &mut channel, events, &mut event_channel)
-                    .await?;
-            let setup =
-                exchange_with_events(&mut control, &mut channel, events, &mut event_channel)
-                    .await?;
-            Ok::<_, Error>((record, setup))
+            let mut next = async || {
+                let (control, channel) = (&mut control, &mut channel);
+                exchange_with_events(control, channel, events, &mut event_channel, write_timeout)
+                    .await
+            };
+            Ok::<_, Error>((next().await?, next().await?))
         })
         .await??;
         rtsp::check(&record)?;
@@ -151,17 +156,19 @@ pub(crate) async fn connect(
         event_channel,
         data,
         stream,
+        write_timeout,
     })
 }
 
 /// Runs pair-verify on `control`. Returns the session and the shared secret.
+/// `limits` has the time for each step and the time for each write.
 /// On an error that is not a stall ([`Error::is_stall`]), closes `control`
 /// with [`close`].
 async fn verify(
     control: &mut TcpStream,
     channel: &mut Channel,
     credentials: &Credentials,
-    timeout: Duration,
+    (timeout, write_timeout): (Duration, Duration),
 ) -> Result<(Session, SharedSecret), Error> {
     let result: Result<_, Error> = async {
         let mut session = Session::new(
@@ -173,10 +180,12 @@ async fn verify(
         let mut rng = rng::os();
         let (m1, state) = pair_verify::start(credentials, &mut rng);
         session.pair_verify(channel, &m1);
-        let m2 = ok(tokio::time::timeout(timeout, exchange(control, channel)).await??)?;
+        let m2 =
+            ok(tokio::time::timeout(timeout, exchange(control, channel, write_timeout)).await??)?;
         let (m3, state) = state.handle_m2(&m2.body())?;
         session.pair_verify(channel, &m3);
-        let m4 = ok(tokio::time::timeout(timeout, exchange(control, channel)).await??)?;
+        let m4 =
+            ok(tokio::time::timeout(timeout, exchange(control, channel, write_timeout)).await??)?;
         let secret = state.handle_m4(&m4.body())?;
         Ok((session, secret))
     }
@@ -235,7 +244,7 @@ async fn teardown(
     session.teardown(channel);
     let deadline = Instant::now() + TEARDOWN_TIMEOUT;
     // The reads of `close_all` below also stop on an error.
-    let _ = tokio::time::timeout_at(deadline, flush(control, channel)).await;
+    let _ = flush(control, channel, TEARDOWN_TIMEOUT).await;
     // After the flush, so the other connections close after TEARDOWN is sent.
     let left = deadline.saturating_duration_since(Instant::now());
     close_all(control, events, data, left).await;
@@ -274,20 +283,26 @@ async fn close_if_open(stream: Option<&mut TcpStream>, limit: Duration) {
     }
 }
 
-/// Writes all queued bytes of a channel.
-pub(crate) async fn flush(stream: &mut TcpStream, channel: &mut Channel) -> Result<(), Error> {
+/// Writes all queued bytes of a channel. The write can take at most `limit`.
+pub(crate) async fn flush(
+    stream: &mut TcpStream,
+    channel: &mut Channel,
+    limit: Duration,
+) -> Result<(), Error> {
     if channel.has_transmit() {
-        tcp::write_all(stream, &channel.take_transmit()).await?;
+        tcp::write_all(stream, &channel.take_transmit(), limit).await?;
     }
     Ok(())
 }
 
-/// Sends queued requests and waits for the next message.
+/// Sends queued requests and waits for the next message. The write can take
+/// at most `write_timeout`.
 pub(crate) async fn exchange(
     stream: &mut TcpStream,
     channel: &mut Channel,
+    write_timeout: Duration,
 ) -> Result<Message, Error> {
-    flush(stream, channel).await?;
+    flush(stream, channel, write_timeout).await?;
     loop {
         if let Some(m) = channel.poll_message()? {
             return Ok(m);
@@ -304,8 +319,9 @@ async fn exchange_with_events(
     channel: &mut Channel,
     events: &mut TcpStream,
     event_channel: &mut Channel,
+    write_timeout: Duration,
 ) -> Result<Message, Error> {
-    flush(stream, channel).await?;
+    flush(stream, channel, write_timeout).await?;
     loop {
         if let Some(m) = channel.poll_message()? {
             return Ok(m);
@@ -320,22 +336,24 @@ async fn exchange_with_events(
                 if n? == 0 {
                     return Err(Error::Disconnected);
                 }
-                acknowledge_events(events, event_channel).await?;
+                acknowledge_events(events, event_channel, write_timeout).await?;
             }
         }
     }
 }
 
-/// Answers all complete event requests with 200.
+/// Answers all complete event requests with 200. The write can take at most
+/// `write_timeout`.
 pub(crate) async fn acknowledge_events(
     events: &mut TcpStream,
     event_channel: &mut Channel,
+    write_timeout: Duration,
 ) -> Result<(), Error> {
     while let Some(req) = event_channel.poll_message()? {
         tracing::trace!(method = ?req.method(), uri = ?req.uri(), "event request");
         event_channel.acknowledge(&req);
     }
-    flush(events, event_channel).await
+    flush(events, event_channel, write_timeout).await
 }
 
 #[cfg(test)]

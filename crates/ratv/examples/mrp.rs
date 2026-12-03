@@ -101,7 +101,8 @@ async fn watch(client: &Client) {
                 np.app.as_deref().unwrap_or("-"),
             );
         }
-        if tokio::time::timeout_at(end, rx.changed()).await.is_err() {
+        // Ends at the time limit and when the connection closes.
+        if !matches!(tokio::time::timeout_at(end, rx.changed()).await, Ok(Ok(()))) {
             break;
         }
     }

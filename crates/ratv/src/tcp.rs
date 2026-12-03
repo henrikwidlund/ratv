@@ -16,13 +16,17 @@ const KEEPALIVE_TIME: Duration = Duration::from_secs(10);
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const USER_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// Time a write can wait for the device to read.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Space to keep free in a receive buffer before each read.
+pub(crate) const READ_CHUNK: usize = 4096;
 
 /// Writes and flushes all of `buf`. Fails with [`Error::Timeout`] if the
-/// device does not read it in time.
-pub(crate) async fn write_all<W: AsyncWrite + Unpin>(w: &mut W, buf: &[u8]) -> Result<(), Error> {
-    tokio::time::timeout(WRITE_TIMEOUT, async {
+/// device does not read it within `limit`.
+pub(crate) async fn write_all<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    buf: &[u8],
+    limit: Duration,
+) -> Result<(), Error> {
+    tokio::time::timeout(limit, async {
         #[expect(
             clippy::disallowed_methods,
             reason = "this is the wrapper with a time limit"
@@ -161,13 +165,15 @@ mod tests {
     async fn write_all_times_out_when_the_device_does_not_read() {
         let (mut client, _device) = tokio::io::duplex(4);
         let start = tokio::time::Instant::now();
+        // Not the default of `ClientOptions`, so the test shows that `limit` is used.
+        let limit = Duration::from_secs(3);
         // Own limit: stops the test if `write_all` has no time limit.
-        let error = tokio::time::timeout(WRITE_TIMEOUT * 2, write_all(&mut client, b"hello world"))
+        let error = tokio::time::timeout(limit * 2, write_all(&mut client, b"hello world", limit))
             .await
             .unwrap()
             .unwrap_err();
         assert!(matches!(error, Error::Timeout), "{error:?}");
-        assert_eq!(start.elapsed(), WRITE_TIMEOUT);
+        assert_eq!(start.elapsed(), limit);
     }
 
     #[tokio::test]
@@ -178,7 +184,9 @@ mod tests {
             device.read_to_end(&mut bytes).await.unwrap();
             bytes
         });
-        write_all(&mut client, b"hello world").await.unwrap();
+        write_all(&mut client, b"hello world", crate::WAIT_LIMIT)
+            .await
+            .unwrap();
         drop(client);
         assert_eq!(read.await.unwrap(), b"hello world");
     }

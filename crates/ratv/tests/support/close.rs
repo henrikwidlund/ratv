@@ -87,9 +87,8 @@ impl ClientCloses {
 
     /// Panics if a close was not graceful and the test does not allow it.
     fn check(&self) {
-        let allowed = self.plain_allowed || std::thread::panicking();
         assert!(
-            self.plain == 0 || allowed,
+            self.plain == 0 || self.plain_allowed,
             "the client closed {} connection(s) without a graceful close",
             self.plain
         );

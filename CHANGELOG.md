@@ -80,7 +80,8 @@ First release, version 0.1.0.
   Other text gives `Error::InvalidArgument(Argument::MacAddress)`.
 - Connect fails with `Error::InvalidArgument` if a time limit in
   `ClientOptions` is zero (`Argument::Timeout`, `ConnectTimeout`,
-  `StallTimeout`), and pairing if `PairOptions::timeout` is zero.
+  `StallTimeout`, `WriteTimeout`), and pairing if `PairOptions::timeout`
+  is zero.
 - `Error::is_transient`: true if the same call can work when it is tried
   again later.
 - `Error::is_closed`, `is_refused`, `is_network_down`, `is_timeout`,
@@ -88,11 +89,40 @@ First release, version 0.1.0.
   failed pairing step. `Error::root_cause` gives that cause.
   `is_network_down` is also true when the system reports that the device is
   down (`EHOSTDOWN`), for example on macOS when it sleeps.
+- `ClientOptions::write_timeout` limits each write on an open connection
+  (default 10 s). Zero makes connect fail with `Error::InvalidArgument`.
+- A Companion connect that fails because the connection closed during
+  the requests after pair-verify gives the reason of the close, for
+  example `Error::Timeout` for a write that hit `write_timeout`. The
+  `stall_timeout` retry then works as with MRP.
+- `Error::is_not_reading` is true when the device does not read what is
+  sent (`SendTimeout` or `QueueFull`), also as the cause of a failed
+  pairing step.
+- Pairing fails with `Error::InvalidArgument(Argument::Name)` if
+  `PairOptions::name` has a control character.
+- `MediaControlFlags::is_empty`, and `NowPlaying::known_duration` (MRP and
+  Companion): the duration only if it is above 0.
+- Limits for data from the device: a binary plist with more string bytes
+  than 16 times its size (at least 64 KiB) is refused
+  (`bplist::Error::TooManyStringBytes`), an OPACK string is
+  checked one time also when it is referenced many times, and mDNS records
+  with TTL 0 are not used.
+- An archived field that is not sent (`$null`) reads as not set, not as
+  the text `$null`.
+- A unicast scan waits up to 100 ms after an answer before it asks for
+  missing records.
+- Discovery asks for the records of an instance name that has a dot.
+- `ratv_hap::SharedSecret::derive` returns the key as `Zeroizing<[u8; 32]>`.
+- `ratv_companion::Connection::send` panics if the payload is longer than
+  `MAX_MESSAGE_LEN`. The `ratv` clients check the size first and give
+  `FrameTooLarge`.
+- `Debug` of `ratv_companion::Connection`, `ratv_airplay::Channel` and
+  `ratv_airplay::DataStream` shows buffer lengths, not content.
 - API docs on docs.rs show the features that each item needs.
 - Sans-IO protocol crates: `ratv-codec`, `ratv-hap`, `ratv-companion`,
   `ratv-airplay`, `ratv-mrp`, `ratv-discovery`.
 - Platforms: Linux, macOS and Windows on x64 and arm64, including
   ARM Linux boards (aarch64).
-  Minimum Rust version 1.100.
+  Minimum supported Rust version 1.100.
 
 [Unreleased]: https://github.com/henrikwidlund/ratv/commits/main

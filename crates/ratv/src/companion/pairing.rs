@@ -30,7 +30,8 @@ impl<S> core::fmt::Debug for PinPrompt<S> {
 }
 
 /// Connects to `addr` and starts pairing. The device shows a PIN when this returns.
-/// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero.
+/// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero or
+/// `options.name` has a control character.
 pub async fn pair(addr: SocketAddr, options: &PairOptions) -> Result<PinPrompt<TcpStream>, Error> {
     options.check()?;
     let span = log::session("companion pairing", Some(addr));
@@ -42,7 +43,8 @@ pub async fn pair(addr: SocketAddr, options: &PairOptions) -> Result<PinPrompt<T
     .await
 }
 
-/// Starts pairing on an existing stream. Fails with [`Error::InvalidArgument`] if `options.timeout` is zero.
+/// Starts pairing on an existing stream. Fails with [`Error::InvalidArgument`]
+/// if `options.timeout` is zero or `options.name` has a control character.
 pub async fn pair_stream<S>(stream: S, options: &PairOptions) -> Result<PinPrompt<S>, Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -65,7 +67,7 @@ where
         Step::SetupM1,
         &m1,
         &mut buf,
-        options.timeout,
+        (options.timeout, options.timeout),
     )
     .await?;
     let state = state.handle_m2(&m2)?;
@@ -97,7 +99,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PinPrompt<S> {
             Step::SetupM3,
             &m3,
             &mut buf,
-            self.options.timeout,
+            (self.options.timeout, self.options.timeout),
         )
         .await?;
         let verified = state.handle_m4(&m4)?;
@@ -122,7 +124,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PinPrompt<S> {
             Step::SetupM5,
             &m5,
             &mut buf,
-            self.options.timeout,
+            (self.options.timeout, self.options.timeout),
         )
         .await?;
         let credentials = state.handle_m6(&m6)?;

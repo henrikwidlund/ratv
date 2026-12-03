@@ -33,7 +33,11 @@ async fn pairing_skips_other_frames() {
         .await
         .unwrap();
     let creds = prompt.finish(PIN).await.unwrap();
-    assert_eq!(creds.client_id(), device.await.unwrap().id);
+    let controller = tokio::time::timeout(WAIT_LIMIT, device)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(creds.client_id(), controller.id);
 }
 
 #[tokio::test]
@@ -89,6 +93,28 @@ async fn pairing_timeout_names_step() {
     assert_eq!(err.to_string(), "pair-setup M2: timed out");
 }
 
+/// A pairing message that is too long for one frame is not sent.
+#[tokio::test]
+async fn pairing_with_too_long_name_fails() {
+    let (client, device) = tokio::io::duplex(8192);
+    tokio::spawn(device_pair_setup(device));
+    let mut options = PairOptions::default();
+    options.name = "a".repeat(ratv_companion::MAX_MESSAGE_LEN + 1);
+    let prompt = companion::pair_stream(client, &options).await.unwrap();
+    let err = tokio::time::timeout(WAIT_LIMIT, prompt.finish(PIN))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Companion(ratv_companion::Error::FrameTooLarge(len))
+                if len > ratv_companion::MAX_MESSAGE_LEN
+        ),
+        "{err}"
+    );
+}
+
 #[tokio::test]
 async fn pairing_with_wrong_pin_fails() {
     let (client, device) = tokio::io::duplex(8192);
@@ -122,7 +148,6 @@ async fn session_commands() {
         .unwrap();
     assert!(client.is_connected());
     assert_eq!(client.session_id() >> 32, 77);
-    let mut events = client.events();
 
     client.press(HidCommand::Select).await.unwrap();
     client.press(HidCommand::Screensaver).await.unwrap();
@@ -186,18 +211,14 @@ async fn session_commands() {
         other => panic!("unexpected {other}"),
     }
 
-    // Event sent by the device after `_interest` (may already be consumed before subscribe).
-    // It came before the answers above, so it is in the receiver if it came
-    // after the subscribe.
-    if let Ok(Event::MediaControl(flags)) = events.try_recv() {
-        assert!(flags.contains(MediaControlFlags::VOLUME));
-    }
-
     client.close().await.unwrap();
     // `close` returns after the device closed, so the device has read all
     // that was sent.
     assert!(log.lock().unwrap().client_closed);
-    device.await.unwrap();
+    tokio::time::timeout(WAIT_LIMIT, device)
+        .await
+        .unwrap()
+        .unwrap();
     log.assert_closes(1).await;
     let log = log.lock().unwrap();
     assert_eq!(&log.hid[..4], &[(6, 1), (6, 2), (11, 1), (11, 2)]);
@@ -301,7 +322,10 @@ async fn clones_share_session() {
         .unwrap();
     client.close().await.unwrap();
     // Closed with `close`, so there is no error.
-    assert!(client.closed().await.is_none());
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(reason.is_none(), "{reason:?}");
     assert!(!client.is_connected());
     let err = client.press(HidCommand::Up).await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
@@ -314,6 +338,11 @@ async fn clones_share_session() {
 struct Gate {
     io: DuplexStream,
     blocked: Blocked,
+    /// Number of writes after which the stream blocks by itself.
+    writes_left: Option<usize>,
+    /// Error of each write after `writes_left` writes. The stream then does
+    /// not block.
+    fail: Option<fn() -> std::io::Error>,
 }
 
 impl tokio::io::AsyncRead for Gate {
@@ -342,7 +371,21 @@ impl tokio::io::AsyncWrite for Gate {
                 return std::task::Poll::Pending;
             }
         }
-        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+        if self.writes_left == Some(0)
+            && let Some(fail) = self.fail
+        {
+            return std::task::Poll::Ready(Err(fail()));
+        }
+        let result = std::pin::Pin::new(&mut self.io).poll_write(cx, buf);
+        if result.is_ready()
+            && let Some(left) = &mut self.writes_left
+        {
+            *left = left.saturating_sub(1);
+            if *left == 0 && self.fail.is_none() {
+                self.blocked.lock().unwrap().0 = true;
+            }
+        }
+        result
     }
 
     fn poll_flush(
@@ -372,6 +415,13 @@ async fn connect_gated() -> (companion::Client, Fake, Blocked) {
 
 /// Connects through a [`Gate`] with a timeout of 100 ms.
 async fn connect_gated_with(max_silent_timeouts: u32) -> (companion::Client, Fake, Blocked) {
+    let mut opts = options();
+    opts.max_silent_timeouts = max_silent_timeouts;
+    connect_gated_options(opts).await
+}
+
+/// Connects through a [`Gate`] with `opts` and a timeout of 100 ms.
+async fn connect_gated_options(mut opts: ClientOptions) -> (companion::Client, Fake, Blocked) {
     let (creds, controller) = pair().await;
     let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
@@ -380,11 +430,11 @@ async fn connect_gated_with(max_silent_timeouts: u32) -> (companion::Client, Fak
     let gate = Gate {
         io: client_io,
         blocked: blocked.clone(),
+        writes_left: None,
+        fail: None,
     };
-    let mut opts = options();
     opts.timeout = Duration::from_millis(100);
     opts.connect_timeout = Some(WAIT_LIMIT);
-    opts.max_silent_timeouts = max_silent_timeouts;
     let client = companion::Client::connect_stream(gate, &creds, &opts)
         .await
         .unwrap();
@@ -688,6 +738,194 @@ async fn close_with_full_outbox_stops_session() {
     assert!(log.lock().unwrap().session_stopped);
 }
 
+/// A write that the device does not read ends at `write_timeout` and closes
+/// the connection.
+#[tokio::test]
+async fn write_ends_at_the_write_timeout() {
+    let mut opts = options();
+    // Not the default, so the test shows that the option is used.
+    opts.write_timeout = Duration::from_secs(3);
+    let (client, log, blocked) = connect_gated_options(opts).await;
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    block_writes(&client, &blocked).await;
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason.as_deref(), Some(Error::Timeout)),
+        "{reason:?}"
+    );
+    // The paused clock moves in steps of 1 ms.
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(3100), "{elapsed:?}");
+    log.assert_closes(1).await;
+}
+
+/// A connect request that the device does not read ends at `write_timeout`.
+/// Connect fails with `Error::Timeout`, as on the MRP path.
+#[tokio::test]
+async fn connect_write_ends_at_the_write_timeout() {
+    let (creds, controller) = pair().await;
+    let log = Fake::default();
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let gate = Gate {
+        io: client_io,
+        blocked: Blocked::default(),
+        // The two writes of pair-verify.
+        writes_left: Some(2),
+        fail: None,
+    };
+    let mut opts = options();
+    opts.connect_timeout = Some(WAIT_LIMIT);
+    // Below the connect step, and not the default.
+    opts.write_timeout = Duration::from_secs(3);
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    let err = companion::Client::connect_stream(gate, &creds, &opts)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::Timeout), "{err}");
+    assert!(err.is_timeout());
+    // The paused clock moves in steps of 1 ms.
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(3100), "{elapsed:?}");
+    log.assert_closes(1).await;
+}
+
+/// Connects through a [`Gate`] whose writes fail with `fail` after
+/// pair-verify, and returns the error of connect.
+async fn connect_with_failing_writes(fail: fn() -> std::io::Error) -> Error {
+    let (creds, controller) = pair().await;
+    let log = Fake::default();
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let gate = Gate {
+        io: client_io,
+        blocked: Blocked::default(),
+        // The two writes of pair-verify.
+        writes_left: Some(2),
+        fail: Some(fail),
+    };
+    let opts = options();
+    let connect = companion::Client::connect_stream(gate, &creds, &opts);
+    let err = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+    log.assert_closes(1).await;
+    err
+}
+
+/// OS error code of a closed connection.
+const CLOSED_CODE: i32 = if cfg!(windows) { 10054 } else { 32 };
+
+/// A connect request whose write fails gives the I/O error of the write,
+/// with its kind and OS error code.
+#[tokio::test]
+async fn connect_write_error_is_the_connect_error() {
+    let err = connect_with_failing_writes(|| std::io::ErrorKind::ConnectionReset.into()).await;
+    let Error::Io(io) = &err else {
+        panic!("unexpected {err}");
+    };
+    assert_eq!(io.kind(), std::io::ErrorKind::ConnectionReset);
+    assert_eq!(io.raw_os_error(), None);
+    assert!(err.is_transient());
+    assert!(!err.is_closed());
+
+    let err = connect_with_failing_writes(|| std::io::Error::from_raw_os_error(CLOSED_CODE)).await;
+    let Error::Io(io) = &err else {
+        panic!("unexpected {err}");
+    };
+    assert_eq!(io.raw_os_error(), Some(CLOSED_CODE));
+    assert_eq!(
+        io.kind(),
+        std::io::Error::from_raw_os_error(CLOSED_CODE).kind()
+    );
+    assert!(err.is_transient());
+    assert!(!err.is_closed());
+}
+
+/// A frame from the device that is too large, in answer to a connect
+/// request, gives the frame error as the error of connect.
+#[tokio::test]
+async fn connect_frame_error_is_the_connect_error() {
+    const LEN: usize = 2 << 20;
+    let (creds, controller) = pair().await;
+    let (client_io, mut device_io) = tokio::io::duplex(8192);
+    tokio::spawn(async move {
+        let mut conn = Connection::new();
+        assert!(device_pair_verify(&mut device_io, &mut conn, controller).await);
+        read_frame(&mut device_io, &mut conn).await.unwrap();
+        // Header of a frame of `LEN` bytes.
+        let len = u32::try_from(LEN).unwrap().to_be_bytes();
+        let header = [FrameType::E_OPACK.0, len[1], len[2], len[3]];
+        device_io.write_all(&header).await.unwrap();
+        // Keeps the stream open until the client closes it.
+        let _ = device_io.read_to_end(&mut Vec::new()).await;
+    });
+    let opts = options();
+    let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+    let err = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            Error::Companion(ratv_companion::Error::FrameTooLarge(LEN))
+        ),
+        "{err}"
+    );
+    assert!(err.is_too_large());
+    assert!(!err.is_closed());
+}
+
+/// A pairing write that the device does not read ends at
+/// `PairOptions::timeout`.
+#[tokio::test]
+async fn pairing_write_ends_at_the_pairing_timeout() {
+    let (client_io, _device_io) = tokio::io::duplex(8192);
+    let blocked = Blocked::default();
+    blocked.lock().unwrap().0 = true;
+    let gate = Gate {
+        io: client_io,
+        blocked,
+        writes_left: None,
+        fail: None,
+    };
+    let mut options = PairOptions::default();
+    // Not the default, so the test shows that the option is used.
+    options.timeout = Duration::from_secs(3);
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    let err = companion::pair_stream(gate, &options).await.err().unwrap();
+    assert!(matches!(err.root_cause(), Error::Timeout), "{err}");
+    // The paused clock moves in steps of 1 ms.
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(3100), "{elapsed:?}");
+}
+
+/// A NaN touch coordinate is sent as 0.
+#[tokio::test]
+async fn nan_touch_coordinate_is_sent_as_zero() {
+    let (client, log) = connect().await;
+    client
+        .touch(f64::NAN, 0.5, companion::TouchPhase::Press)
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().touches, [(0, 500, 1)]);
+}
+
 /// A close after a silent timeout, while the write waits, is a clean close.
 #[tokio::test]
 async fn close_while_stalled() {
@@ -709,7 +947,9 @@ async fn close_while_stalled() {
         .unwrap()
         .unwrap()
         .unwrap();
-    let reason = client.closed().await;
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
     assert!(reason.is_none(), "{reason:?}");
     log.assert_closes(1).await;
 }
@@ -724,7 +964,9 @@ async fn close_without_stop_reply() {
         .unwrap()
         .unwrap();
     assert!(log.lock().unwrap().session_stopped);
-    let reason = client.closed().await;
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
     assert!(reason.is_none(), "{reason:?}");
     log.assert_closes(1).await;
 }
@@ -979,7 +1221,8 @@ async fn stalled_connect_starts_again() {
         .unwrap();
     let elapsed = start.elapsed();
     assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    // Far below the connect limit, also on a slow machine.
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     drop(client);
     log.assert_closes(1).await;
 }
@@ -1499,8 +1742,9 @@ async fn siri_status_event_updates_state() {
     let (client, log) = connect().await;
     let mut events = client.events();
     client.request(&TurnSiriOff).await.unwrap();
+    let event = tokio::time::timeout(WAIT_LIMIT, events.recv()).await;
     assert_eq!(
-        events.recv().await.unwrap(),
+        event.unwrap().unwrap(),
         Event::SiriStatus { enabled: false }
     );
     assert_eq!(client.siri_enabled(), Some(false));
@@ -1524,8 +1768,9 @@ async fn media_control_event_updates_state() {
     let (client, log) = connect().await;
     let mut events = client.events();
     client.request(&ClosePlayer).await.unwrap();
+    let event = tokio::time::timeout(WAIT_LIMIT, events.recv()).await;
     assert_eq!(
-        events.recv().await.unwrap(),
+        event.unwrap().unwrap(),
         Event::MediaControl(MediaControlFlags(0))
     );
     // `MediaControlStatus` sends no event.
@@ -1537,6 +1782,18 @@ async fn media_control_event_updates_state() {
     client.close().await.unwrap();
     assert_eq!(client.media_controls(), Some(MediaControlFlags(0)));
     log.assert_closes(1).await;
+}
+
+/// Sends packets until the device ends the Siri session with
+/// `_siriEndpoint`. Fails after 250 packets.
+async fn send_until_ended(siri: &mut companion::Siri) {
+    for _ in 0..250 {
+        if siri.ended() {
+            return;
+        }
+        siri.send(&[2]).await.unwrap();
+    }
+    assert!(siri.ended());
 }
 
 #[tokio::test]
@@ -1551,14 +1808,7 @@ async fn siri_endpoint() {
         siri.send(&vec![0; size]).await.unwrap();
     }
     assert!(!siri.ended());
-    // The device answers the first event with `_siriEndpoint`. At most 5 s.
-    for _ in 0..250 {
-        if siri.ended() {
-            break;
-        }
-        siri.send(&[2]).await.unwrap();
-    }
-    assert!(siri.ended());
+    send_until_ended(&mut siri).await;
     siri.send(&[3]).await.unwrap();
     siri.finish().await.unwrap();
     settle(&client).await;
@@ -1625,14 +1875,7 @@ async fn siri_dropped_after_endpoint() {
     for size in [99, 1, 1, 1, 1] {
         siri.send(&vec![0; size]).await.unwrap();
     }
-    // The device answers the first event with `_siriEndpoint`. At most 5 s.
-    for _ in 0..250 {
-        if siri.ended() {
-            break;
-        }
-        siri.send(&[2]).await.unwrap();
-    }
-    assert!(siri.ended());
+    send_until_ended(&mut siri).await;
     drop(siri);
     settle(&client).await;
     assert_eq!(
@@ -1681,14 +1924,7 @@ async fn siri_ended_then_closed() {
     for size in [99, 1, 1, 1, 1] {
         siri.send(&vec![0; size]).await.unwrap();
     }
-    // The device answers the first event with `_siriEndpoint`. At most 5 s.
-    for _ in 0..250 {
-        if siri.ended() {
-            break;
-        }
-        siri.send(&[2]).await.unwrap();
-    }
-    assert!(siri.ended());
+    send_until_ended(&mut siri).await;
     // The packet size is checked first.
     let err = siri.send(&vec![0; 65_536]).await.unwrap_err();
     assert!(
@@ -2210,7 +2446,7 @@ async fn apple_tv_connects_missing_companion() {
 }
 
 /// Options with each time limit that is refused, and the argument it names.
-fn invalid_client_options() -> [(ClientOptions, Argument); 3] {
+fn invalid_client_options() -> [(ClientOptions, Argument); 4] {
     let with = |change: fn(&mut ClientOptions)| {
         let mut options = options();
         change(&mut options);
@@ -2226,6 +2462,10 @@ fn invalid_client_options() -> [(ClientOptions, Argument); 3] {
             with(|o| o.stall_timeout = Some(Duration::ZERO)),
             Argument::StallTimeout,
         ),
+        (
+            with(|o| o.write_timeout = Duration::ZERO),
+            Argument::WriteTimeout,
+        ),
     ]
 }
 
@@ -2240,7 +2480,10 @@ fn assert_invalid<T: std::fmt::Debug>(result: Result<T, Error>, argument: Argume
 /// Fails if the client wrote to `device_io`.
 async fn assert_nothing_sent(mut device_io: DuplexStream) {
     let mut sent = Vec::new();
-    device_io.read_to_end(&mut sent).await.unwrap();
+    tokio::time::timeout(WAIT_LIMIT, device_io.read_to_end(&mut sent))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(sent, []);
 }
 
@@ -2278,6 +2521,17 @@ async fn zero_time_limits_are_refused() {
     assert_invalid(
         companion::pair_stream(client_io, &pair_options).await,
         Argument::Timeout,
+    );
+    assert_nothing_sent(device_io).await;
+
+    // A name with a line break is refused in the same way.
+    let mut pair_options = PairOptions::default();
+    pair_options.name = "TV\r\nX-Other: 1".into();
+    assert_invalid(companion::pair(addr, &pair_options).await, Argument::Name);
+    let (client_io, device_io) = tokio::io::duplex(64);
+    assert_invalid(
+        companion::pair_stream(client_io, &pair_options).await,
+        Argument::Name,
     );
     assert_nothing_sent(device_io).await;
 

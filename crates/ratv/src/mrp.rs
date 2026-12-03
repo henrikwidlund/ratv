@@ -56,8 +56,9 @@ use ratv_codec::opack::Encoder;
 use ratv_hap::pair_setup::{self, ClientIdentity, NeedPin};
 use tokio::net::TcpStream;
 
-use crate::airplay::{self, Connections, Identity, READ_CHUNK};
+use crate::airplay::{self, Connections, Identity};
 use crate::link::{self, Batches, CloseGuard, Link, LinkTx, Queued};
+use crate::tcp::READ_CHUNK;
 use crate::{Argument, Credentials, Error, log, mac, rng, tcp};
 pub use crate::{ClientOptions, MacAddress, PairOptions};
 
@@ -332,7 +333,10 @@ impl core::fmt::Debug for PinPrompt {
 }
 
 /// Asks the AirPlay service at `addr` to show a PIN and starts pair-setup.
-/// Complete it with [`PinPrompt::finish`]. Fails with [`Error::InvalidArgument`] if `options.timeout` is zero.
+/// Complete it with [`PinPrompt::finish`].
+///
+/// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero or
+/// `options.name` has a control character.
 pub async fn pair(addr: SocketAddr, options: &PairOptions) -> Result<PinPrompt, Error> {
     options.check()?;
     let span = log::session("airplay pairing", Some(addr));
@@ -423,7 +427,8 @@ impl PairLink {
     async fn receive(&mut self) -> Result<Message, Error> {
         let resp = tokio::time::timeout(
             self.timeout,
-            airplay::exchange(&mut self.stream, &mut self.channel),
+            // The step limit also covers the write.
+            airplay::exchange(&mut self.stream, &mut self.channel, self.timeout),
         )
         .await??;
         rtsp::check(&resp)?;
@@ -554,6 +559,8 @@ fn id_str(mut n: u32, buf: &mut [u8; 10]) -> &str {
 impl Client {
     /// Connects to the AirPlay service at `addr` and starts an MRP session.
     /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of zero.
+    /// If this future is dropped before it ends, the open connections close at
+    /// once, without TEARDOWN.
     pub async fn connect(
         addr: SocketAddr,
         credentials: &Credentials,
@@ -584,7 +591,8 @@ impl Client {
             os_build: &options.os_build,
             device_id: options.device_id_for(credentials).encode(&mut device_id),
         };
-        let mut conns = airplay::connect(addr, credentials, &identity, step).await?;
+        let mut conns =
+            airplay::connect(addr, credentials, &identity, step, options.write_timeout).await?;
 
         // DEVICE_INFO must be answered before anything else is sent.
         let unique = options
@@ -1183,8 +1191,9 @@ impl Client {
     /// Ends the session and closes the connections of all clones. Returns
     /// `Ok` at once when the connection is already closed.
     ///
-    /// When the device does not read, this can take about one or two 10 s
-    /// write limits plus 1 s for TEARDOWN and the close. Calls on other
+    /// When the device does not read, this can take about one or two write
+    /// limits ([`ClientOptions::write_timeout`]) plus 1 s for TEARDOWN and
+    /// the close. Calls on other
     /// clones while this runs can return `Ok` but not be sent.
     pub async fn close(&self) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
@@ -1245,7 +1254,8 @@ async fn wait_device_info(
     let mut device = None;
     loop {
         if conns.stream.has_transmit() {
-            tcp::write_all(&mut conns.data, &conns.stream.take_transmit()).await?;
+            let bytes = conns.stream.take_transmit();
+            tcp::write_all(&mut conns.data, &bytes, conns.write_timeout).await?;
         }
         // Messages after DEVICE_INFO in the same read are applied too, so none are lost.
         while let Some(data) = conns.stream.poll()? {
@@ -1274,7 +1284,12 @@ async fn wait_device_info(
                 if n? == 0 {
                     return Err(Error::Disconnected);
                 }
-                airplay::acknowledge_events(&mut conns.events, &mut conns.event_channel).await?;
+                airplay::acknowledge_events(
+                    &mut conns.events,
+                    &mut conns.event_channel,
+                    conns.write_timeout,
+                )
+                .await?;
             }
         }
     }
@@ -1513,7 +1528,8 @@ async fn run_inner(
             conns.stream.send(&details);
         }
         if conns.stream.has_transmit() {
-            tcp::write_all(&mut conns.data, &conns.stream.take_transmit()).await?;
+            let bytes = conns.stream.take_transmit();
+            tcp::write_all(&mut conns.data, &bytes, conns.write_timeout).await?;
         }
         tokio::select! {
             n = conns.control.read_buf(conns.channel.receive_buffer(READ_CHUNK)) => {
@@ -1535,13 +1551,19 @@ async fn run_inner(
                 tracing::trace!("feedback");
                 conns.session.feedback(&mut conns.channel);
                 unanswered.get_or_insert_with(Instant::now);
-                airplay::flush(&mut conns.control, &mut conns.channel).await?;
+                airplay::flush(&mut conns.control, &mut conns.channel, conns.write_timeout)
+                    .await?;
             }
             n = conns.events.read_buf(conns.event_channel.receive_buffer(READ_CHUNK)) => {
                 if n? == 0 {
                     return Err(Error::Disconnected);
                 }
-                airplay::acknowledge_events(&mut conns.events, &mut conns.event_channel).await?;
+                airplay::acknowledge_events(
+                    &mut conns.events,
+                    &mut conns.event_channel,
+                    conns.write_timeout,
+                )
+                .await?;
             }
             n = conns.data.read_buf(conns.stream.receive_buffer(READ_CHUNK)) => {
                 if n? == 0 {
@@ -1577,7 +1599,8 @@ async fn run_inner(
                 conns.stream.send(&chunk);
                 if close.is_some() || dropped {
                     if conns.stream.has_transmit() {
-                        tcp::write_all(&mut conns.data, &conns.stream.take_transmit()).await?;
+                        let bytes = conns.stream.take_transmit();
+                        tcp::write_all(&mut conns.data, &bytes, conns.write_timeout).await?;
                     }
                     conns.teardown().await;
                     if let Some(done) = close {

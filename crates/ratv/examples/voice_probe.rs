@@ -272,6 +272,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let msg = voice_input(packet, format, start, !has("noformat"));
         if let Err(err) = mrp.send(&msg).await {
             println!("   failed at message {i} of {}: {err}", packets.len());
+            // The Siri key is still down.
+            let _ = siri(&tv, options, false).await;
+            printer.abort();
+            tv.close().await?;
             return Ok(());
         }
     }

@@ -18,7 +18,8 @@
 )]
 //!
 //! The protocol crates (`ratv-codec`, `ratv-hap`, `ratv-companion`,
-//! `ratv-airplay`, `ratv-mrp`) are sans-IO. This crate runs them with tokio.
+//! `ratv-airplay`, `ratv-mrp`, `ratv-discovery`) are sans-IO. This crate runs
+//! them with tokio.
 //!
 //! ```no_run
 //! # #[cfg(feature = "companion")]

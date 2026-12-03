@@ -22,6 +22,7 @@ use tracing::{Instrument, Span};
 use super::io::{Step, flush, pairing_step};
 use crate::ClientOptions;
 use crate::link::{self, Batches, CloseGuard, Link, LinkTx, Queued};
+use crate::tcp::READ_CHUNK;
 use crate::{Argument, Error, log, mac, rng, tcp, touch};
 
 const EVENT_CAPACITY: usize = 32;
@@ -332,6 +333,9 @@ impl Client {
     /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of zero.
     ///
     /// The TV closes an open connection that uses the same credentials.
+    ///
+    /// If this future is dropped before it ends, the connection closes: at
+    /// once during pair-verify, else as when the client is dropped.
     pub async fn connect(
         addr: SocketAddr,
         credentials: &Credentials,
@@ -355,6 +359,9 @@ impl Client {
     /// Same as [`Client::connect`] on an existing stream. `stall_timeout` is
     /// not used, because the stream cannot be opened again. A zero
     /// `stall_timeout` still fails with [`Error::InvalidArgument`].
+    ///
+    /// If this future is dropped before it ends, the connection closes: at
+    /// once during pair-verify, else as when the client is dropped.
     pub async fn connect_stream<S>(
         stream: S,
         credentials: &Credentials,
@@ -388,7 +395,8 @@ impl Client {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let mut conn = Connection::new();
-        let secret = verify(&mut stream, &mut conn, credentials, step).await?;
+        let limits = (step, step.min(options.write_timeout));
+        let secret = verify(&mut stream, &mut conn, credentials, limits).await?;
         conn.enable_encryption(&secret);
         tracing::debug!("pair-verify done");
 
@@ -396,9 +404,9 @@ impl Client {
         let (link_tx, link) = Link::new();
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (np_tx, now_playing) = watch::channel(NowPlaying::default());
+        let io = (stream, conn, options.write_timeout);
         tokio::spawn(
-            run(stream, conn, shared.clone(), link_tx, events.clone(), np_tx)
-                .instrument(span.clone()),
+            run(io, shared.clone(), link_tx, events.clone(), np_tx).instrument(span.clone()),
         );
         let client = Self {
             inner: Arc::new(Inner {
@@ -461,13 +469,15 @@ impl Client {
             within(step, client.request_with(&FetchNowPlaying, None)),
         );
         // Before the other replies, so a later error still stops the session.
-        let device = message::session_start_response(&Message::decode(&session?)?)?;
+        let session = session.map_err(|err| client.connect_error(err))?;
+        let device = message::session_start_response(&Message::decode(&session)?)?;
         client.inner.session_id.store(
             message::combined_session_id(device, ours),
             Ordering::Relaxed,
         );
         // The Siri state is optional, so a reply that cannot be read only leaves it unknown.
-        let siri = Message::decode(&info?)
+        let info = info.map_err(|err| client.connect_error(err))?;
+        let siri = Message::decode(&info)
             .ok()
             .and_then(|m| message::siri_enabled(&m));
         tracing::debug!(?siri, "Siri enabled");
@@ -489,9 +499,29 @@ impl Client {
                 tracing::debug!(%err, "{id} failed");
             }
         }
-        interest?;
+        interest.map_err(|err| client.connect_error(err))?;
         tracing::debug!("connected");
         Ok(client)
+    }
+
+    /// Error of a connect request. If it only says that the connection
+    /// closed, and the background task gave a reason that says more, the
+    /// result is a copy of that reason. A write that hit the write limit
+    /// gives [`Error::Timeout`], as on the MRP path.
+    fn connect_error(&self, err: Error) -> Error {
+        if !matches!(err, Error::Closed | Error::Disconnected) {
+            return err;
+        }
+        match self.inner.link.reason().as_deref() {
+            Some(Error::Timeout) => Error::Timeout,
+            Some(Error::Companion(reason)) => Error::Companion(reason.clone()),
+            Some(Error::Io(reason)) => Error::Io(
+                reason
+                    .raw_os_error()
+                    .map_or_else(|| reason.kind().into(), std::io::Error::from_raw_os_error),
+            ),
+            _ => err,
+        }
     }
 
     fn next_xid(&self) -> u32 {
@@ -1026,7 +1056,8 @@ impl Client {
         })
     }
 
-    /// Sends a touch event. `x` and `y` range from 0.0 to 1.0.
+    /// Sends a touch event. `x` and `y` range from 0.0 to 1.0. Other values
+    /// are limited to this range, and NaN is 0.0.
     /// The device does not answer, so `Ok` only means that the message was queued.
     pub async fn touch(&self, x: f64, y: f64, phase: TouchPhase) -> Result<(), Error> {
         self.send_event(&self.touch_event(x, y, phase)).await
@@ -1034,7 +1065,7 @@ impl Client {
 
     fn touch_event(&self, x: f64, y: f64, phase: TouchPhase) -> Touch {
         let area = TouchStart::default();
-        // Rounded and clamped, so the cast is exact.
+        // Rounded and clamped, so the cast is exact. NaN gives 0.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let scale = |v: f64, size: f64| (v.clamp(0.0, 1.0) * size).round() as u16;
         Touch {
@@ -1048,6 +1079,7 @@ impl Client {
     }
 
     /// Swipes from `from` to `to` in about `duration`. Coordinates range from 0.0 to 1.0.
+    /// Each sent point is limited to this range, and NaN is sent as 0.0.
     /// The finger is lifted also if the returned future is dropped.
     /// The device does not answer, so `Ok` only means that the message was queued.
     pub async fn swipe(
@@ -1084,6 +1116,7 @@ impl Client {
     }
 
     /// Taps at `x`, `y` without a click. Coordinates range from 0.0 to 1.0.
+    /// Other values are limited to this range, and NaN is 0.0.
     /// The finger is lifted also if the returned future is dropped.
     /// The device does not answer, so `Ok` only means that the message was queued.
     pub async fn tap(&self, x: f64, y: f64) -> Result<(), Error> {
@@ -1153,10 +1186,10 @@ impl Client {
     /// closes (at most 1 s), so the device reads all that was sent.
     ///
     /// When the device does not read, this can take about the timeout plus
-    /// one or two 10 s write limits plus 1 s. Calls on other clones while
-    /// this runs can return `Ok` but not be sent. A stop request that is not
-    /// sent within the timeout is queued again, and is sent if the device
-    /// reads before the close.
+    /// one or two write limits ([`ClientOptions::write_timeout`]) plus 1 s.
+    /// Calls on other clones while this runs can return `Ok` but not be sent.
+    /// A stop request that is not sent within the timeout is queued again,
+    /// and is sent if the device reads before the close.
     pub async fn close(&self) -> Result<(), Error> {
         if !self.inner.link.is_open() {
             return Ok(());
@@ -1269,14 +1302,15 @@ impl Drop for Touching<'_> {
     }
 }
 
-/// Runs pair-verify on `stream`. Returns the shared secret. On an error that
+/// Runs pair-verify on `stream`. Returns the shared secret. `limits` has the
+/// time for each step and the time for each write. On an error that
 /// is not a stall ([`Error::is_stall`]), closes `stream` with
 /// [`tcp::close_gracefully`], in at most [`SHUTDOWN_TIMEOUT`].
 async fn verify<S>(
     stream: &mut S,
     conn: &mut Connection,
     credentials: &Credentials,
-    step: Duration,
+    limits: (Duration, Duration),
 ) -> Result<SharedSecret, Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1285,9 +1319,9 @@ where
         let mut buf = Vec::with_capacity(256);
         let mut rng = rng::os();
         let (m1, state) = pair_verify::start(credentials, &mut rng);
-        let m2 = pairing_step(stream, conn, Step::VerifyM1, &m1, &mut buf, step).await?;
+        let m2 = pairing_step(stream, conn, Step::VerifyM1, &m1, &mut buf, limits).await?;
         let (m3, state) = state.handle_m2(&m2)?;
-        let m4 = pairing_step(stream, conn, Step::VerifyM3, &m3, &mut buf, step).await?;
+        let m4 = pairing_step(stream, conn, Step::VerifyM3, &m3, &mut buf, limits).await?;
         Ok(state.handle_m4(&m4)?)
     }
     .await;
@@ -1301,9 +1335,9 @@ where
     result
 }
 
+/// `io` has the stream, its connection state and the time limit of a write.
 async fn run<S>(
-    stream: S,
-    conn: Connection,
+    io: (S, Connection, Duration),
     shared: Arc<Shared>,
     link: LinkTx,
     events: broadcast::Sender<Event>,
@@ -1311,13 +1345,12 @@ async fn run<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let session = run_session(stream, conn, &shared, link, events, now_playing);
+    let session = run_session(io, &shared, link, events, now_playing);
     link::run_until_dropped(session, &shared.dropped).await;
 }
 
 async fn run_session<S>(
-    mut stream: S,
-    mut conn: Connection,
+    (mut stream, mut conn, write_timeout): (S, Connection, Duration),
     shared: &Shared,
     link: LinkTx,
     events: broadcast::Sender<Event>,
@@ -1350,12 +1383,12 @@ async fn run_session<S>(
                         rest = tail;
                     }
                     batch.clear();
-                    flush(&mut stream, &mut conn).await?;
+                    flush(&mut stream, &mut conn, write_timeout).await?;
                     if close {
                         return Ok(());
                     }
                 }
-                n = stream.read_buf(conn.receive_buffer(4096)) => {
+                n = stream.read_buf(conn.receive_buffer(READ_CHUNK)) => {
                     if n? == 0 {
                         return Err(Error::Disconnected);
                     }
