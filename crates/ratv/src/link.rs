@@ -8,7 +8,9 @@ use tokio::sync::{Notify, watch};
 use crate::Error;
 
 /// Time that the background task has to end the session and close the
-/// connections after the last client is dropped.
+/// connections after the last client is dropped. Also the time limit of a
+/// clean close of the connections. For AirPlay, TEARDOWN and the close share
+/// it.
 pub(crate) const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 /// Runs `task`, the work of a background task. After `dropped` is notified
@@ -239,7 +241,8 @@ mod tests {
 
     #[test]
     fn close_limit_is_one_second() {
-        // The docs of `companion::Client` and `mrp::Client` say one second.
+        // The docs say one second: `companion::Client`, `mrp::Client`,
+        // `AppleTv`, README.md and docs/ARCHITECTURE.md.
         assert_eq!(CLOSE_LIMIT, Duration::from_secs(1));
     }
 

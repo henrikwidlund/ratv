@@ -36,7 +36,7 @@ const NP_UNREADABLE: u8 = 2;
 /// pair-verify fails ([`tcp::close_gracefully`]). A stream from
 /// [`Client::connect_stream`] could otherwise keep the task alive while a
 /// client exists.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+const SHUTDOWN_TIMEOUT: Duration = link::CLOSE_LIMIT;
 
 /// tvOS 27 ignores a Wake that comes less than about 5 s after the device
 /// starts to sleep (measured: 4 s fails, 5 s works). Some margin is added.
@@ -1295,7 +1295,7 @@ where
         tracing::debug!(%err, "pair-verify failed");
         // A device that does not answer would only delay the new try.
         if !err.is_stall() {
-            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, tcp::close_gracefully(stream)).await;
+            tcp::close_gracefully(stream, SHUTDOWN_TIMEOUT).await;
         }
     }
     result
@@ -1371,7 +1371,7 @@ async fn run_session<S>(
     let clean = result.is_ok();
     if clean {
         // Before the link closes, so `close` returns after the device read all.
-        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, tcp::close_gracefully(&mut stream)).await;
+        tcp::close_gracefully(&mut stream, SHUTDOWN_TIMEOUT).await;
     }
     guard.reason = match result {
         Ok(()) => {
@@ -1388,7 +1388,7 @@ async fn run_session<S>(
     // Receivers see the close also while the close below waits.
     drop((now_playing, events));
     if !clean {
-        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, tcp::close_gracefully(&mut stream)).await;
+        tcp::close_gracefully(&mut stream, SHUTDOWN_TIMEOUT).await;
     }
 }
 

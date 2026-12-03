@@ -11,13 +11,14 @@ use ratv_airplay::rtsp::{self, ClientInfo, DataStreamSetup, Session};
 use ratv_hap::{Credentials, SharedSecret, pair_verify};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
-use crate::{Error, rng, tcp};
+use crate::{Error, link, rng, tcp};
 
 pub(crate) const READ_CHUNK: usize = 4096;
 /// Time for [`teardown`]: send TEARDOWN, then close the connections cleanly.
 /// Also the time for [`close`].
-const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+const TEARDOWN_TIMEOUT: Duration = link::CLOSE_LIMIT;
 
 /// `addr` with another port. Keeps the IPv6 zone, unlike `SocketAddr::new`.
 const fn with_port(mut addr: SocketAddr, port: u16) -> SocketAddr {
@@ -232,13 +233,12 @@ async fn teardown(
 ) {
     tracing::debug!("TEARDOWN");
     session.teardown(channel);
-    let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, async {
-        // The reads below also stop on an error.
-        let _ = flush(control, channel).await;
-        // After the flush, so the other connections close after TEARDOWN is sent.
-        close_all(control, events, data).await;
-    })
-    .await;
+    let deadline = Instant::now() + TEARDOWN_TIMEOUT;
+    // The reads of `close_all` below also stop on an error.
+    let _ = tokio::time::timeout_at(deadline, flush(control, channel)).await;
+    // After the flush, so the other connections close after TEARDOWN is sent.
+    let left = deadline.saturating_duration_since(Instant::now());
+    close_all(control, events, data, left).await;
 }
 
 /// Closes `control`, and `events` and `data` if given, with
@@ -249,27 +249,28 @@ async fn close(
     events: Option<&mut TcpStream>,
     data: Option<&mut TcpStream>,
 ) {
-    let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, close_all(control, events, data)).await;
+    close_all(control, events, data, TEARDOWN_TIMEOUT).await;
 }
 
 /// Closes `control`, and `events` and `data` if given, at the same time with
-/// [`tcp::close_gracefully`]. Has no time limit.
+/// [`tcp::close_gracefully`], in at most `limit`.
 async fn close_all(
     control: &mut TcpStream,
     events: Option<&mut TcpStream>,
     data: Option<&mut TcpStream>,
+    limit: Duration,
 ) {
     tokio::join!(
-        tcp::close_gracefully(control),
-        close_if_open(events),
-        close_if_open(data)
+        tcp::close_gracefully(control, limit),
+        close_if_open(events, limit),
+        close_if_open(data, limit)
     );
 }
 
 /// [`tcp::close_gracefully`] for a connection that may not be open.
-async fn close_if_open(stream: Option<&mut TcpStream>) {
+async fn close_if_open(stream: Option<&mut TcpStream>, limit: Duration) {
     if let Some(stream) = stream {
-        tcp::close_gracefully(stream).await;
+        tcp::close_gracefully(stream, limit).await;
     }
 }
 

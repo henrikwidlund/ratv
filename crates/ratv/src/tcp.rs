@@ -35,14 +35,24 @@ pub(crate) async fn write_all<W: AsyncWrite + Unpin>(w: &mut W, buf: &[u8]) -> R
 }
 
 /// Shuts down the write side, then reads and drops data until the device
-/// closes or a read fails. A socket that is closed with unread data sends a
-/// reset, and the device can lose data that it has not read yet. The caller
-/// limits the time.
-pub(crate) async fn close_gracefully<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) {
+/// closes, a read fails or `limit` passes. A socket that is closed with
+/// unread data sends a reset, and the device can lose data that it has not
+/// read yet.
+pub(crate) async fn close_gracefully<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    limit: Duration,
+) {
     let mut buf = [0_u8; 1024];
-    // An error is ignored: the reads below also stop on an error.
-    let _ = stream.shutdown().await;
-    while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+    let _ = tokio::time::timeout(limit, async {
+        // An error is ignored: the reads below also stop on an error.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "this is the wrapper with a time limit"
+        )]
+        let _ = stream.shutdown().await;
+        while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+    })
+    .await;
 }
 
 /// Connects with a timeout, turns off Nagle's algorithm and turns on keepalive.
@@ -134,6 +144,19 @@ mod tests {
         assert_eq!(socket.tcp_user_timeout().unwrap(), Some(USER_TIMEOUT));
     }
 
+    #[tokio::test]
+    async fn connect_to_a_closed_port_gives_an_io_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        // Windows tries a refused connect again for about 2 s. This limit is
+        // longer.
+        let error = connect(addr, crate::WAIT_LIMIT).await.unwrap_err();
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
+        assert!(error.is_refused(), "{error:?}");
+        assert!(!error.is_stall(), "{error:?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn write_all_times_out_when_the_device_does_not_read() {
         let (mut client, _device) = tokio::io::duplex(4);
@@ -172,24 +195,27 @@ mod tests {
             // Ends when the client shuts down its write side.
             device.read_to_end(&mut bytes).await.unwrap();
         });
-        tokio::time::timeout(crate::WAIT_LIMIT, close_gracefully(&mut client))
-            .await
-            .unwrap();
+        let start = tokio::time::Instant::now();
+        close_gracefully(&mut client, crate::WAIT_LIMIT).await;
+        assert!(
+            start.elapsed() < crate::WAIT_LIMIT,
+            "close stopped at the limit"
+        );
         tokio::time::timeout(crate::WAIT_LIMIT, device)
             .await
             .unwrap()
             .unwrap();
     }
 
-    /// `close_gracefully` has no time limit of its own.
     #[tokio::test(start_paused = true)]
-    async fn close_waits_until_the_caller_stops_it() {
+    async fn close_stops_at_the_limit() {
         let (mut client, mut device) = tokio::io::duplex(64);
         let start = tokio::time::Instant::now();
-        let limit = Duration::from_secs(1);
-        // Own limit: a close that must not end, and the time that the test checks.
-        let result = tokio::time::timeout(limit, close_gracefully(&mut client)).await;
-        assert!(result.is_err(), "close ended before the device closed");
+        // Not CLOSE_LIMIT, so the test shows that `limit` is used.
+        let limit = Duration::from_secs(3);
+        // Own limit: stops the test if `close_gracefully` has no limit.
+        let result = tokio::time::timeout(limit * 2, close_gracefully(&mut client, limit)).await;
+        assert!(result.is_ok(), "close did not stop at its limit");
         assert_eq!(start.elapsed(), limit);
         // The write side is shut down.
         let read = tokio::time::timeout(crate::WAIT_LIMIT, device.read(&mut [0; 8])).await;
