@@ -53,7 +53,7 @@ jobs:
         run: cargo publish --workspace --dry-run --locked
 
   check:
-    name: Check version and changelog
+    name: Check version, changelog and build
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -113,6 +113,11 @@ jobs:
             echo "::error::CHANGELOG.md has no section, or an empty section, for $version"
             exit 1
           fi
+
+      # Packages and builds the crates like the PR dry run, without a token.
+      # The publish job does not build.
+      - name: Publish dry run
+        run: cargo publish --workspace --dry-run --locked
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -198,8 +203,8 @@ jobs:
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       # Publishes in dependency order and waits until each crate is in the index.
-      # --no-verify: no build runs while the token is in the environment. The PR
-      # dry run and CI on main build the same code.
+      # --no-verify: no build runs while the token is in the environment. The
+      # dry run in the check job builds the same code without the token.
       - name: Publish
         id: publish
         if: steps.unpublished.outputs.pending == '1'

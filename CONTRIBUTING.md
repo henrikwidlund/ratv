@@ -21,6 +21,7 @@ Please do:
 
 - **DO** follow the style of the file you change, even if it differs from the general guidelines.
 - **DO** run `cargo fmt` and `cargo clippy` before you push.
+- **DO** use `tcp::connect`, `tcp::write_all` and `tcp::close_gracefully` (`crates/ratv/src/tcp.rs`) for TCP connections. `clippy.toml` blocks the direct connect and write calls.
 - **DO** keep discussions focused. For a new topic, open a new issue.
 
 Please do not:
@@ -53,6 +54,7 @@ Describe breaking changes in the PR and explain why they are needed.
     cargo fmt --all --check
     RUSTFLAGS="-D warnings" cargo clippy --locked --workspace --all-targets --all-features
     cargo test --locked --workspace --all-features
+    cargo test --locked -p ratv --test logs
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
     cargo deny check
     cargo fmt --manifest-path fuzz/Cargo.toml --check
@@ -112,9 +114,11 @@ Be clear and explicit in your feedback. Be patient with people who do not unders
 
 The workflow `.github/workflows/release.yml` runs when a tag like `v1.2.3`
 is pushed. It checks that the tag commit is on `main`, checks the crate
-versions and `CHANGELOG.md`, publishes the crates to crates.io, and creates a
-GitHub release with the text of the `CHANGELOG.md` section. It skips crates
-that are already on crates.io.
+versions and `CHANGELOG.md`, and builds the crates with
+`cargo publish --dry-run`. Then it publishes the crates to crates.io without a
+build (`--no-verify`), so that no build code runs while the token is set.
+Then it creates a GitHub release with the text of the `CHANGELOG.md`
+section. It skips crates that are already on crates.io.
 
 Steps for each release:
 
@@ -143,9 +147,20 @@ Setup for the first release:
 2. Do release steps 1 to 3. In the same change, replace the git dependency
    in the "Install" section of `README.md` with the crates.io version, for
    example `ratv = "0.1"`. The README is part of the published crate.
-3. From that commit on `main`, publish the first version of each crate by
-   hand with a crates.io API token: `cargo publish --workspace --locked`.
-   Trusted publishing works only for crates that are already on crates.io.
+3. From a clean checkout of that commit on `main`, publish the first version
+   of each crate by hand with a crates.io API token. Trusted publishing works
+   only for crates that are already on crates.io. Do not store the token with
+   `cargo login`, so that no build code runs while the token is set. Run:
+    ```
+    cargo publish --workspace --dry-run --locked
+    read -rs TOKEN
+    CARGO_REGISTRY_TOKEN="$TOKEN" cargo publish --workspace --locked --no-verify
+    unset TOKEN
+    ```
+   crates.io limits how many new crates one account can publish in a short
+   time. If the publish fails with a rate limit error, wait, then run the same
+   command again with `--exclude <crate>` for each crate that is already
+   published.
 4. On crates.io, add a trusted publisher to each of the 7 crates (`ratv`,
    `ratv-airplay`, `ratv-codec`, `ratv-companion`, `ratv-discovery`,
    `ratv-hap`, `ratv-mrp`): owner `henrikwidlund`, repository `ratv`,
