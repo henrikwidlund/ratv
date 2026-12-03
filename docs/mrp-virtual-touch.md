@@ -1,7 +1,7 @@
-# MRP virtual touch (removed)
+# MRP virtual touch (not supported)
 
-MRP touch was removed because tvOS 26 does not accept it. Companion touch (`_hidT`) works and is used by `AppleTv::swipe`.
-This file keeps the old code so it can be tested on newer tvOS versions.
+tvOS 26 and tvOS 27 do not accept MRP touch, so ratv does not have it. Companion touch (`_hidT`) works, and `AppleTv::swipe` uses it.
+This file has the MRP touch code, so it can be tested on newer tvOS versions.
 
 ## Results on Apple TV 4K, tvOS 26.6.1
 
@@ -9,7 +9,7 @@ This file keeps the old code so it can be tested on newer tvOS versions.
   `RegisterHidDeviceResultMessage { error_code: Some(1), device_identifier: Some(0) }`.
   Tested descriptors (absolute, integrated_display, size):
   `(false, false, 1000)`, `(true, true, 1000)`, `(true, false, 1)`, `(false, false, 0)`.
-  The `(true, false, 1000)` descriptor used by the client also failed.
+  The `(true, false, 1000)` descriptor used by the client code below also failed.
 - `SendVirtualTouchEventMessage` without registration does nothing.
   Tested (device id, scale): `(1, 1.0)` (bunatv), `(1, 1000.0)`, `(0, 1.0)`.
 - bunatv lists touch as working only over Companion. pyatv has no MRP touch.
@@ -21,7 +21,7 @@ without registration do nothing.
 
 ## How to test again
 
-1. Add the code below back.
+1. Add the code below to the crates.
 2. Run `cargo run --example touch_probe -- <ip:7000> <airplay credentials>`.
 3. Look at the focus on the TV after each line. Each swipe goes right.
 
@@ -149,10 +149,10 @@ match &self.companion {
 }
 ```
 
-## Fake device in `tests/mrp.rs`
+## Fake device in `crates/ratv/tests/support/mrp_device.rs`
 
 ```rust
-// DeviceLog field:
+// `Log` field:
     /// Virtual touch events as (device, x, y, phase).
     touches: Vec<(u64, f64, f64, i32)>,
 
@@ -176,7 +176,7 @@ match &self.companion {
         return None;
     }
 
-// In the session test:
+// In the session test in crates/ratv/tests/mrp.rs:
     client
         .swipe((0.5, 0.7), (0.5, 0.3), Duration::from_millis(32))
         .await

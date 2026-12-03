@@ -18,6 +18,11 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+# Only the fuzz crate uses libfuzzer-sys. It is not published.
+[[licenses.exceptions]]
+allow = ["NCSA"]
+crate = "libfuzzer-sys"
+
 [licenses.private]
 ignore = true
 

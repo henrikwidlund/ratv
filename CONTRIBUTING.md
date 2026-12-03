@@ -3,11 +3,11 @@ This template is based on https://github.com/dotnet/runtime/blob/main/CONTRIBUTI
 
 # Contributing to `ratv`
 
-You can contribute with issues and PRs. Filing an issue for a problem you find is a great way to contribute. Code contributions are welcome.
+You can contribute with issues and PRs. File an issue for a problem you find. Code contributions are welcome.
 
 Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-## Contribution "Bar"
+## What is merged
 
 Maintainers merge changes that improve the project.
 
@@ -53,10 +53,14 @@ Describe breaking changes in the PR and explain why they are needed.
     ```
     cargo fmt --all --check
     RUSTFLAGS="-D warnings" cargo clippy --locked --workspace --all-targets --all-features
-    cargo test --locked --workspace --all-features
+    cargo test --locked --workspace --all-features --no-fail-fast
     cargo test --locked -p ratv --test logs
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
     cargo deny check
+    cargo deny --manifest-path fuzz/Cargo.toml check
+    cargo audit
+    cargo audit --file fuzz/Cargo.lock
+    cargo run --locked -p proto-gen && git diff --exit-code crates/ratv-mrp/src/generated.rs crates/ratv-mrp/src/payloads.rs
     cargo fmt --manifest-path fuzz/Cargo.toml --check
     RUSTFLAGS="-D warnings" cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets
     for f in "" companion mrp discovery companion,mrp mrp,opus; do
@@ -67,6 +71,15 @@ Describe breaking changes in the PR and explain why they are needed.
     done
     ```
     - All checks must pass.
+    - CI also runs these checks. Most need extra tools or toolchains:
+        ```
+        cargo publish --workspace --dry-run --locked
+        export RUSTFLAGS="-D warnings"
+        # The version is `rust-version` in `Cargo.toml`.
+        cargo +1.100 check --locked --workspace --all-targets --all-features
+        cargo build --locked -p ratv --profile embedded --target aarch64-unknown-linux-gnu
+        cargo llvm-cov --locked --workspace --all-features --summary-only --ignore-filename-regex '(generated\.rs|tools/)' --fail-under-lines 90
+        ```
 7. Create a PR against the **main** branch.
     - Describe the issue or improvement, the type of change and linked issues.
     - Check that all CI checks pass.
@@ -117,7 +130,8 @@ is pushed. It checks that the tag commit is on `main`, checks the crate
 versions and `CHANGELOG.md`, and builds the crates with
 `cargo publish --dry-run`. Then it publishes the crates to crates.io without a
 build (`--no-verify`), so that no build code runs while the token is set.
-Then it creates a GitHub release with the text of the `CHANGELOG.md`
+It attests the build provenance of the published `.crate` files. Then it
+creates a GitHub release with the text of the `CHANGELOG.md`
 section. It skips crates that are already on crates.io.
 
 Steps for each release:

@@ -45,6 +45,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features
 
+      # The generated files in the repository must match the .proto files.
+      - name: Generated code
+        run: |
+          cargo run --locked -p proto-gen
+          git diff --exit-code crates/ratv-mrp/src/generated.rs crates/ratv-mrp/src/payloads.rs
+
       - name: Checks per feature
         shell: bash
         run: |
@@ -73,11 +79,11 @@ jobs:
           - name: linux x64
             runner: ubuntu-latest
           - name: linux arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
           - name: macos x64
             runner: macos-15-intel
           - name: macos arm64
-            runner: macos-latest
+            runner: xcode-27
           - name: windows x64
             runner: windows-latest
           - name: windows arm64
@@ -177,6 +183,7 @@ jobs:
           workspaces: fuzz
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # The fuzz crate is its own workspace. These checks build on stable, cargo-fuzz is not needed.
       - name: Format and clippy
         run: |
           cargo fmt --manifest-path fuzz/Cargo.toml --check
