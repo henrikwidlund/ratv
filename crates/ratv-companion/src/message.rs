@@ -30,7 +30,11 @@ pub trait Outgoing {
     const ID: &str;
     /// Message type.
     const TYPE: MessageType = MessageType::Request;
-    /// Writes the `_c` value.
+    /// Writes the `_c` value. Must write exactly one value.
+    ///
+    /// # Panics
+    /// [`encode`] panics in debug builds if this and [`header`](Self::header)
+    /// do not write `1 + 2 * header_len()` values in total.
     fn content(&self, e: &mut Encoder<'_>);
 
     /// Number of fields that [`header`](Self::header) writes.
@@ -39,6 +43,10 @@ pub trait Outgoing {
     }
 
     /// Writes more fields next to `_i`, `_x`, `_t` and `_c`.
+    /// Must write [`header_len`](Self::header_len) key/value pairs.
+    ///
+    /// # Panics
+    /// See [`content`](Self::content).
     fn header(&self, _e: &mut Encoder<'_>) {}
 }
 

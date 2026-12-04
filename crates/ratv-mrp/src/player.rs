@@ -761,7 +761,8 @@ impl Player {
             info.artwork_data_digest = None;
             self.info = Some(info);
         }
-        if let Some(c) = msg.supported_commands {
+        if let Some(mut c) = msg.supported_commands {
+            strip_commands(&mut c.supported_commands);
             self.commands = c.supported_commands;
         }
         if let Some(q) = msg.playback_queue {
@@ -1029,9 +1030,11 @@ impl NowPlayingState {
         if let Some(path) = &msg.player_path
             && let Some(c) = path.client.as_ref().and_then(|c| self.client_mut(c))
         {
-            c.default_commands = msg
+            let mut commands = msg
                 .supported_commands
                 .map_or_default(|s| s.supported_commands);
+            strip_commands(&mut commands);
+            c.default_commands = commands;
         }
     }
 
@@ -1254,6 +1257,15 @@ fn strip(item: &mut ContentItem) {
         if let Some(m) = &mut s.metadata {
             m.now_playing_info_data = None;
         }
+    }
+}
+
+/// Removes the data of `commands` that the state does not read, see [`strip`].
+fn strip_commands(commands: &mut [CommandInfo]) {
+    for c in commands {
+        c.proactive_command_options = None;
+        c.dialog_options = None;
+        c.playback_session_requirements = None;
     }
 }
 
@@ -2386,6 +2398,79 @@ mod tests {
         assert_no_unused_data(&stored(&s));
         let (data, inside) = info(&s, &e);
         assert_eq!((&data[..], inside), (&b"info 3"[..], false));
+    }
+
+    #[test]
+    fn stored_commands_do_not_hold_the_receive_buffer() {
+        let unused = || Some(bytes::Bytes::from_static(b"unused"));
+        let dictionary = || {
+            Some(proto::Dictionary {
+                pair: vec![proto::KeyValuePair {
+                    key: "key".into(),
+                    value: proto::Value {
+                        data_value: unused(),
+                        ..Default::default()
+                    },
+                }],
+            })
+        };
+        // Two commands. With `fill`, each has a value in each field that the
+        // state does not read.
+        let commands = |first: Command, fill: bool| {
+            let info = |command: Command, enabled| {
+                let mut c = CommandInfo {
+                    command: Some(command as i32),
+                    enabled: Some(enabled),
+                    ..Default::default()
+                };
+                if fill {
+                    c.proactive_command_options = Some(proto::CommandOptions {
+                        playback_session: unused(),
+                        ..Default::default()
+                    });
+                    c.dialog_options = dictionary();
+                    c.playback_session_requirements = dictionary();
+                }
+                c
+            };
+            Some(SupportedCommands {
+                supported_commands: vec![info(first, true), info(Command::Stop, false)],
+            })
+        };
+        let defaults = |fill| SetDefaultSupportedCommandsMessage {
+            player_path: path("com.apple.TVMusic", None),
+            supported_commands: commands(Command::Play, fill),
+            ..Default::default()
+        };
+        let state = |fill| SetStateMessage {
+            player_path: path("com.apple.TVMusic", None),
+            supported_commands: commands(Command::Pause, fill),
+            ..Default::default()
+        };
+        let assert_no_unused_data = |stored: &[CommandInfo]| {
+            assert_eq!(stored.len(), 2);
+            for c in stored {
+                assert_eq!(c.proactive_command_options, None);
+                assert_eq!(c.dialog_options, None);
+                assert_eq!(c.playback_session_requirements, None);
+            }
+        };
+        let mut s = NowPlayingState::new();
+        let mut plain = NowPlayingState::new();
+        set_client(&mut s, "com.apple.TVMusic");
+        set_client(&mut plain, "com.apple.TVMusic");
+
+        s.apply(&env(&defaults(true))).unwrap();
+        plain.apply(&env(&defaults(false))).unwrap();
+        assert_no_unused_data(&s.clients[0].default_commands);
+        assert_eq!(s.now_playing().commands, [Command::Play]);
+        assert_eq!(s.now_playing(), plain.now_playing());
+
+        s.apply(&env(&state(true))).unwrap();
+        plain.apply(&env(&state(false))).unwrap();
+        assert_no_unused_data(&s.clients[0].players[0].commands);
+        assert_eq!(s.now_playing().commands, [Command::Pause]);
+        assert_eq!(s.now_playing(), plain.now_playing());
     }
 
     #[test]
