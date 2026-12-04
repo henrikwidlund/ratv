@@ -144,15 +144,24 @@ async fn pair(endpoints: &Endpoints) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     options.mode(0o600); // only the owner can read and write
     let mut file = options.open("tv.credentials")?;
-    let prompt = ratv::pair(endpoints, &PairOptions::default()).await?;
-    let credentials = prompt.finish("1234").await?;
-    file.write_all(credentials.to_secret_string().expose_secret().as_bytes())?;
-    Ok(())
+    let result = async {
+        let prompt = ratv::pair(endpoints, &PairOptions::default()).await?;
+        let credentials = prompt.finish("1234").await?;
+        file.write_all(credentials.to_secret_string().expose_secret().as_bytes())?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        // This call created the file, so no older file is removed.
+        let _ = std::fs::remove_file("tv.credentials");
+    }
+    result
 }
 ```
 
-If pairing fails, remove the empty file. On Windows the file gets the
-permissions of its folder. Use a folder in the user profile.
+If pairing or the write fails, the sample removes the new file. On Windows
+the file gets the permissions of its folder. Use a folder in the user
+profile.
 
 ### Connect
 
