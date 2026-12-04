@@ -4,6 +4,8 @@
 //! ```text
 //! cargo run --example item_probe -- <ip:7000> <credentials file> [seconds]
 //! ```
+//!
+//! Set `RUST_LOG=ratv=trace` to log messages.
 
 #[path = "common/credentials.rs"]
 mod credentials;
@@ -124,12 +126,25 @@ fn print(env: &Envelope) -> Result<(), ratv::Error> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let addr = args.first().ok_or("missing address")?.parse()?;
     let credentials = credentials::load(args.get(1).ok_or("missing credentials file")?)?;
     let seconds = args.get(2).map_or(Ok(10), |s| s.parse())?;
 
     let client = Client::connect(addr, &credentials, &ClientOptions::default()).await?;
+    // Close also after a failed step.
+    let result = probe(&client, seconds).await;
+    let closed = client.close().await;
+    result?;
+    closed?;
+    Ok(())
+}
+
+/// Requests the queue, then prints the pushed messages for `seconds`.
+async fn probe(client: &Client, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
     let mut messages = client.messages();
 
     let request = PlaybackQueueRequestMessage {
@@ -171,6 +186,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         }
     }
-    client.close().await?;
     Ok(())
 }

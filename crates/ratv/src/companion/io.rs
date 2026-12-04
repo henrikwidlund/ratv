@@ -20,7 +20,7 @@ pub(crate) async fn flush<S: AsyncWrite + Unpin>(
 }
 
 /// Reads until one complete frame is available.
-pub(crate) async fn read_frame<S: AsyncRead + Unpin>(
+async fn read_frame<S: AsyncRead + Unpin>(
     stream: &mut S,
     conn: &mut Connection,
 ) -> Result<Frame, Error> {

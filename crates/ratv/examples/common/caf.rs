@@ -12,9 +12,14 @@ pub(crate) fn packets(file: &[u8]) -> Result<Vec<&[u8]>, &'static str> {
         let size = i64::from_be_bytes(header[4..12].try_into().expect("8 bytes"));
         let body = pos + 12;
         // A size of -1 means the chunk lasts until the end of the file.
-        let end = usize::try_from(size)
-            .map_or(Some(file.len()), |s| body.checked_add(s))
-            .ok_or("bad chunk size")?;
+        let end = if size == -1 {
+            file.len()
+        } else {
+            usize::try_from(size)
+                .ok()
+                .and_then(|s| body.checked_add(s))
+                .ok_or("bad chunk size")?
+        };
         let chunk = file.get(body..end).ok_or("short chunk")?;
         match &header[..4] {
             b"pakt" => sizes = Some(packet_sizes(chunk)?),

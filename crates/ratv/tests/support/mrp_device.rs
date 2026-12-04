@@ -46,6 +46,8 @@ struct Log {
     /// Sample time and size of each voice packet.
     voice: Vec<(f64, usize)>,
     volume: Option<f32>,
+    /// Output device UID of each set volume and mute message.
+    volume_uids: Vec<String>,
     event_acks: usize,
     feedback: usize,
     teardown: bool,
@@ -73,6 +75,8 @@ struct Log {
     /// answer to `SkipForward`, `Stop` or `BeginRewind`, which fails with
     /// handler status 404.
     late_commands: bool,
+    /// Commands get a reply that is no command result.
+    odd_command_reply: bool,
     /// Commands that fail with handler status 404, without a command list.
     /// Checked before `late_commands`.
     not_supported: Vec<i32>,
@@ -150,6 +154,8 @@ enum Fault {
     DataPort,
     /// `DEVICE_INFO` gets no answer.
     DeviceInfo,
+    /// The data stream closes when `DEVICE_INFO` arrives, without an answer.
+    CloseAtDeviceInfo,
     /// RECORD and the data stream SETUP get no answer.
     Record,
     /// The data stream closes after the connect handshake.
@@ -262,9 +268,11 @@ async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
                         Fault::DeviceInfo => {
                             tokio::spawn(silent_data_stream(listener, log.clone()));
                         }
-                        Fault::None | Fault::DropData | Fault::NoFeedback => {
-                            let drop = matches!(fault, Fault::DropData);
-                            tokio::spawn(data_stream(listener, sec, seed, log.clone(), drop));
+                        Fault::None
+                        | Fault::DropData
+                        | Fault::NoFeedback
+                        | Fault::CloseAtDeviceInfo => {
+                            tokio::spawn(data_stream(listener, sec, seed, log.clone(), fault));
                         }
                     }
                     reply(&mut s, &mut ch, &req, &resp).await;
@@ -326,13 +334,14 @@ async fn event_channel(listener: TcpListener, secret: SharedSecret, log: Arc<Wat
     count_close(&mut s, eof, &log).await;
 }
 
-/// With `drop`, closes after the answer to `CLIENT_UPDATES_CONFIG`.
+/// With `Fault::DropData`, closes after the answer to `CLIENT_UPDATES_CONFIG`.
+/// With `Fault::CloseAtDeviceInfo`, closes when `DEVICE_INFO` arrives.
 async fn data_stream(
     listener: TcpListener,
     secret: SharedSecret,
     seed: u64,
     log: Arc<Watched<Log>>,
-    drop: bool,
+    fault: Fault,
 ) {
     let (mut s, _) = listener.accept().await.unwrap();
     let mut ds = DataStream::new(keys::data_stream(&secret, seed, Side::Device), 500);
@@ -365,7 +374,12 @@ async fn data_stream(
         while let Some(data) = ds.poll().unwrap() {
             for env in frames(data) {
                 let env = env.unwrap();
-                close |= drop && env.is::<proto::ClientUpdatesConfigMessage>();
+                if fault == Fault::CloseAtDeviceInfo && env.is::<proto::DeviceInfoMessage>() {
+                    close = true;
+                    continue;
+                }
+                close |=
+                    fault == Fault::DropData && env.is::<proto::ClientUpdatesConfigMessage>();
                 command |= env.is::<proto::SendCommandMessage>();
                 if let Some(out) = handle(&env, &log) {
                     ds.send(&out);
@@ -386,6 +400,7 @@ async fn data_stream(
             return;
         }
         if command {
+            // No limit: the fake waits until the test lets it read or hang up.
             log.until(|l| !l.stop_reading || l.hang_up).await;
             let hang_up = {
                 let l = log.lock().unwrap();
@@ -496,7 +511,11 @@ fn command_reply(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> O
     }
     let (late_commands, fail_skip) = (l.late_commands, l.fail_skip);
     let not_supported = l.not_supported.contains(&cmd);
+    let odd = l.odd_command_reply;
     drop(l);
+    if odd {
+        return Some(mrp(&proto::GetVolumeResultMessage::default(), id, 0));
+    }
     if not_supported {
         let result = proto::SendCommandResultMessage {
             handler_return_status: Some(404),
@@ -693,6 +712,10 @@ fn handle_voice(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> Op
 fn handle_volume(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
     if env.is::<proto::SetVolumeMessage>() {
         let v: proto::SetVolumeMessage = env.payload().unwrap();
+        log.lock()
+            .unwrap()
+            .volume_uids
+            .extend(v.output_device_uid.clone());
         if v.output_device_uid.as_deref() == Some("UID-1") {
             log.lock().unwrap().volume = v.volume;
             return None;
@@ -739,7 +762,10 @@ fn handle_volume(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> O
     }
     if env.is::<proto::SetVolumeMutedMessage>() {
         let m: proto::SetVolumeMutedMessage = env.payload().unwrap();
-        assert_eq!(m.output_device_uid.as_deref(), Some("UID-1"));
+        log.lock()
+            .unwrap()
+            .volume_uids
+            .extend(m.output_device_uid.clone());
         let changed = proto::VolumeMutedDidChangeMessage {
             is_muted: m.is_muted,
             output_device_uid: m.output_device_uid,

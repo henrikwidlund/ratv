@@ -121,10 +121,13 @@ impl Siri {
     /// [`Error::Closed`], unless the device stopped recording before (see
     /// [`ended`](Self::ended)).
     /// On [`Error::QueueFull`] the packet is kept and sent with the next
-    /// call; do not send it again.
+    /// call; do not send it again. It is also kept if the returned future is
+    /// dropped.
+    /// Takes a slice, not `Bytes` as `mrp::Siri::send`: the packet is copied
+    /// into one buffer with the other packets that are not sent yet.
     pub async fn send(&mut self, packet: &[u8]) -> Result<(), Error> {
         let size = packet_size(packet)?;
-        if self.ended() {
+        if self.check_ended() {
             return Ok(());
         }
         // Without this check, this returns `Ok` until enough packets for one
@@ -141,10 +144,11 @@ impl Siri {
     /// Do not mix with [`send`](Self::send). On a closed connection, fails
     /// with [`Error::Closed`], unless the device stopped recording before.
     /// On [`Error::QueueFull`] the audio is kept and sent with the next call;
-    /// do not push it again.
+    /// do not push it again. It is also kept if the returned future is
+    /// dropped.
     #[cfg(feature = "opus")]
     pub async fn push_pcm(&mut self, pcm: &[i16]) -> Result<(), Error> {
-        if self.ended() {
+        if self.check_ended() {
             return Ok(());
         }
         // Without this check, this returns `Ok` until enough packets for one
@@ -171,6 +175,8 @@ impl Siri {
     /// audio was sent, and with [`Error::Closed`] on a closed connection. If
     /// the release gets [`Error::SendTimeout`], it is still sent later, unless
     /// the device stopped recording and audio was sent.
+    /// Fails with [`Error::QueueFull`] if the outbox is full: the rest of the
+    /// audio is not sent, and Siri is released.
     ///
     /// After the device stopped recording (see [`ended`](Self::ended)), and
     /// audio was sent, no release is sent and this does not fail with
@@ -232,7 +238,13 @@ impl Siri {
     /// [`finish`](Self::finish) then; audio given after this is not sent.
     ///
     /// With push-to-talk, tvOS 26 stops recording only after [`finish`](Self::finish).
-    pub fn ended(&mut self) -> bool {
+    #[must_use]
+    pub fn ended(&self) -> bool {
+        self.ended || self.client.siri_endpoints() != self.endpoints
+    }
+
+    /// Like [`ended`](Self::ended). Stores the end and logs it once.
+    fn check_ended(&mut self) -> bool {
         if !self.ended && self.client.siri_endpoints() != self.endpoints {
             self.ended = true;
             tracing::debug!(parent: self.client.span(), elapsed = ?self.begin.elapsed(), packets = self.packets, "Siri endpoint");
@@ -245,14 +257,14 @@ impl Siri {
     /// the endpoint is most likely from an earlier session, so the release
     /// is sent.
     fn release_skipped(&mut self) -> bool {
-        self.packets > 0 && self.ended()
+        self.packets > 0 && self.check_ended()
     }
 
     /// Sends full events, and with `all` also the last part.
     async fn send_events(&mut self, all: bool) -> Result<(), Error> {
         loop {
             let left = self.sizes.len() - self.sent_sizes;
-            if left == 0 || self.ended() {
+            if left == 0 || self.check_ended() {
                 self.data.clear();
                 self.sizes.clear();
                 self.sent_bytes = 0;
@@ -272,7 +284,7 @@ impl Siri {
             // A late event does not make later events go faster.
             let at = self.next.map_or(now, |next| next.max(now));
             tokio::time::sleep_until(at).await;
-            if self.ended() {
+            if self.check_ended() {
                 continue;
             }
             let sizes = &self.sizes[self.sent_sizes..self.sent_sizes + n];
@@ -307,6 +319,19 @@ fn keep(data: &mut Vec<u8>, sizes: &mut Vec<u16>, packet: &[u8]) -> Result<(), E
     data.extend_from_slice(packet);
     sizes.push(size);
     Ok(())
+}
+
+/// Shows counts and flags, not the audio.
+impl std::fmt::Debug for Siri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Siri")
+            .field("packets", &self.packets)
+            .field("kept", &(self.sizes.len() - self.sent_sizes))
+            .field("held", &self.held)
+            .field("ended", &self.ended())
+            .field("ptt_flags", &self.ptt_flags)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for Siri {

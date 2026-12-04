@@ -158,6 +158,9 @@ async fn session_commands() {
     client.turn_on().await.unwrap();
     client.turn_off().await.unwrap();
     assert!((client.volume().await.unwrap() - 0.25).abs() < f32::EPSILON);
+    // An own message, sent and read with the types that `ratv` exports.
+    let reply = client.request(&own_message::GetVolume).await.unwrap();
+    assert_eq!(own_message::volume(&reply), Some(0.25));
     client.set_volume(1.5).await.unwrap();
     // Limited like `set_volume`, and -0.0 becomes 0.0.
     for (sent, expected) in [(-0.0, 0.0), (2.0, 1.0)] {
@@ -246,13 +249,39 @@ async fn session_commands() {
     );
 }
 
-/// Message that the fake device never answers.
-struct Silent;
+use own_message::Silent;
 
-impl ratv_companion::message::Outgoing for Silent {
-    const ID: &str = "silent";
-    fn content(&self, e: &mut Encoder<'_>) {
-        empty(e);
+/// In its own module with no imports, so it uses only `ratv` paths, as a
+/// user of the library does.
+mod own_message {
+    /// Message that the fake device never answers.
+    pub(super) struct Silent;
+
+    impl ratv::companion::Outgoing for Silent {
+        const ID: &str = "silent";
+        fn content(&self, e: &mut ratv::companion::opack::Encoder<'_>) {
+            e.dict(0, |_| {});
+        }
+    }
+
+    /// Asks for the volume.
+    pub(super) struct GetVolume;
+
+    impl ratv::companion::Outgoing for GetVolume {
+        const ID: &str = "_mcc";
+        const TYPE: ratv::companion::MessageType = ratv::companion::MessageType::Request;
+        fn content(&self, e: &mut ratv::companion::opack::Encoder<'_>) {
+            e.dict(1, |e| {
+                e.str("_mcc").int(5);
+            });
+        }
+    }
+
+    /// The volume in the answer to [`GetVolume`].
+    pub(super) fn volume(reply: &[u8]) -> Option<f64> {
+        let msg = ratv::companion::Message::decode(reply).unwrap();
+        let value: &ratv::companion::opack::Value<'_> = msg.field("_vol")?;
+        value.as_f64()
     }
 }
 
@@ -683,6 +712,65 @@ async fn release_queued_when_outbox_full() {
     // The press that did not fit would come before the release.
     assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
     assert_eq!(log.lock().unwrap().touches, []);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Siri packet that does not fit in the outbox is kept and sent with the
+/// next call.
+#[tokio::test]
+async fn siri_audio_kept_when_outbox_full() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    block_writes(&client, &blocked).await;
+    // One audio event in the outbox, before the outbox is full.
+    for size in 1..=5 {
+        siri.send(&vec![0; size]).await.unwrap();
+    }
+    let mut queued = 0;
+    while client.send_event(&Filler(256 * 1024)).await.is_ok() {
+        queued += 1;
+        assert!(queued < 8, "outbox not full");
+    }
+    // Fewer packets than one event are only kept.
+    for size in 6..=9 {
+        siri.send(&vec![0; size]).await.unwrap();
+    }
+    let err = siri.send(&[0; 10]).await.unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    unblock_writes(&blocked);
+    // The first audio event was in the outbox, so the outbox has room now.
+    log.wait(|l| l.siri.len() >= 2).await;
+    siri.send(&[0; 11]).await.unwrap();
+    siri.finish().await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["start", "1+2+3+4+5", "6+7+8+9+10", "11", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// Without a focused text field, `text` gives `None` and the text edits fail
+/// with `NoTextField`.
+#[tokio::test]
+async fn no_text_field() {
+    let (client, log) = connect_with(Log {
+        no_text_field: true,
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(client.text().await.unwrap(), None);
+    let err = client.set_text("a").await.unwrap_err();
+    assert!(matches!(err, Error::NoTextField), "{err}");
+    let err = client.append_text("a").await.unwrap_err();
+    assert!(matches!(err, Error::NoTextField), "{err}");
+    let err = client.clear_text().await.unwrap_err();
+    assert!(matches!(err, Error::NoTextField), "{err}");
     drop(client);
     log.assert_closes(1).await;
 }
@@ -1481,8 +1569,15 @@ async fn siri() {
     ));
     let start = Instant::now();
     for size in 1..=12 {
-        siri.send(&vec![0; size]).await.unwrap();
+        siri.send(&b"Voice bytes!"[..size]).await.unwrap();
     }
+    let shared: &companion::Siri = &siri;
+    assert!(!shared.ended());
+    // Counts and flags, no audio.
+    assert_eq!(
+        format!("{siri:?}"),
+        "Siri { packets: 10, kept: 2, held: true, ended: false, ptt_flags: false, .. }"
+    );
     siri.finish().await.unwrap();
     // Events of 100 ms, no faster than real time: the third is sent after 200 ms.
     assert!(start.elapsed() >= Duration::from_millis(200));
@@ -1852,6 +1947,11 @@ async fn siri_endpoint_before_audio() {
     client.request(&SendSiriEndpoint).await.unwrap();
     // The endpoint is counted before the reply to the request is read.
     assert!(siri.ended());
+    // The live value: no call has stored the end yet.
+    assert_eq!(
+        format!("{siri:?}"),
+        "Siri { packets: 0, kept: 0, held: true, ended: true, ptt_flags: false, .. }"
+    );
     siri.send(&[1]).await.unwrap(); // Not sent.
     let err = siri.finish().await.unwrap_err();
     assert!(matches!(err, Error::SiriNoAudio), "{err}");
@@ -1965,6 +2065,10 @@ async fn siri_ptt_flags() {
     options.ptt_flags = true;
     let mut siri = client.start_siri(&options).await.unwrap();
     siri.send(&[1, 2]).await.unwrap();
+    assert_eq!(
+        format!("{siri:?}"),
+        "Siri { packets: 0, kept: 1, held: true, ended: false, ptt_flags: true, .. }"
+    );
     siri.finish().await.unwrap();
     assert_eq!(log.lock().unwrap().siri_ptt, [Some(1); 2]);
     drop(client);
@@ -2020,10 +2124,7 @@ async fn apple_tv_siri_uses_companion() {
         let (tcp, _) = listener.accept().await.unwrap();
         device_session(tcp, controller, device_log).await;
     });
-    let endpoints = Endpoints {
-        companion: Some(addr),
-        airplay: None,
-    };
+    let endpoints = Endpoints::new(Some(addr), None);
     let tv = AppleTv::connect(&endpoints, &creds, &options())
         .await
         .unwrap();
@@ -2035,8 +2136,14 @@ async fn apple_tv_siri_uses_companion() {
     assert_eq!(np.artwork_data.as_deref(), Some(&b"jpeg"[..]));
     let mut siri = tv.start_siri().await.unwrap();
     assert!(matches!(siri, Siri::Companion(_)));
-    assert!(!siri.ended());
-    siri.send(vec![1, 2, 3]).await.unwrap();
+    let shared: &Siri = &siri;
+    assert!(!shared.ended());
+    siri.send(&b"Hey"[..]).await.unwrap();
+    // Counts and flags, no audio.
+    assert_eq!(
+        format!("{siri:?}"),
+        "Companion(Siri { packets: 0, kept: 1, held: true, ended: false, ptt_flags: false, .. })"
+    );
     siri.finish().await.unwrap();
     assert_eq!(log.lock().unwrap().siri, ["start", "3", "stop"]);
     assert_eq!(tv.siri_enabled(), Some(true));
@@ -2080,10 +2187,7 @@ async fn apple_tv_now_playing_wait_ends_on_close() {
         no_now_playing: true,
         ..Log::default()
     });
-    let endpoints = Endpoints {
-        companion: Some(listen(controller, log.clone()).await),
-        airplay: None,
-    };
+    let endpoints = Endpoints::new(Some(listen(controller, log.clone()).await), None);
     let tv = AppleTv::connect(&endpoints, &creds, &no_now_playing_options())
         .await
         .unwrap();
@@ -2120,10 +2224,7 @@ async fn apple_tv_now_playing_wait_ends_at_limit() {
         no_now_playing: true,
         ..Log::default()
     });
-    let endpoints = Endpoints {
-        companion: Some(listen(controller, log.clone()).await),
-        airplay: None,
-    };
+    let endpoints = Endpoints::new(Some(listen(controller, log.clone()).await), None);
     let tv = AppleTv::connect(&endpoints, &creds, &no_now_playing_options())
         .await
         .unwrap();
@@ -2147,10 +2248,7 @@ async fn apple_tv_now_playing_wait_ends_on_data() {
             late_title: title.is_some(),
             ..Log::default()
         });
-        let endpoints = Endpoints {
-            companion: Some(listen(controller, log.clone()).await),
-            airplay: None,
-        };
+        let endpoints = Endpoints::new(Some(listen(controller, log.clone()).await), None);
         let tv = AppleTv::connect(&endpoints, &creds, &options())
             .await
             .unwrap();
@@ -2417,10 +2515,7 @@ async fn apple_tv_connects_missing_companion() {
 
     let (creds, controller) = pair().await;
     let log = Fake::default();
-    let endpoints = Endpoints {
-        companion: Some(listen(controller, log.clone()).await),
-        airplay: None,
-    };
+    let endpoints = Endpoints::new(Some(listen(controller, log.clone()).await), None);
     let tv = AppleTv::connect(&endpoints, &creds, &options())
         .await
         .unwrap();

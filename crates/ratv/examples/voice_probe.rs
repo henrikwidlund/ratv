@@ -14,6 +14,7 @@
 //! Options, comma separated: `nosiri` (do not hold Siri), `mrpsiri` (hold Siri with an
 //! MRP button event instead of Companion), `nostate` (do not send
 //! `SET_RECORDING_STATE`), `noformat` (no format in each audio block).
+//! Set `RUST_LOG=ratv=trace` to log messages.
 
 #[path = "common/caf.rs"]
 mod caf;
@@ -38,6 +39,7 @@ use ratv_mrp::proto::{
     SendButtonEventMessage, SendVoiceInputMessage, SetRecordingStateMessage,
     VoiceInputDeviceDescriptor, set_recording_state_message::RecordingState,
 };
+use tokio::sync::broadcast::error::RecvError;
 
 const SAMPLE_RATE: u32 = 16_000;
 /// Samples per voice input message (20 ms).
@@ -46,6 +48,9 @@ const FRAMES: u32 = 320;
 const LINEAR_PCM: i64 = 0x6c70_636d;
 /// `opus` as a four character code.
 const OPUS: i64 = 0x6f70_7573;
+
+/// An error that can be held across an `await` in a `Send` future.
+type SendError = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Format {
@@ -157,7 +162,7 @@ async fn connect(
 }
 
 /// Presses or releases Siri over Companion, or over MRP with the `mrpsiri` option.
-async fn siri(tv: &AppleTv, options: &str, down: bool) -> Result<(), Box<dyn std::error::Error>> {
+async fn siri(tv: &AppleTv, options: &str, down: bool) -> Result<(), SendError> {
     let has = |name: &str| options.split(',').any(|o| o == name);
     let action = if down { "down" } else { "up" };
     if has("nosiri") {
@@ -209,7 +214,7 @@ async fn send_voice(
     options: &str,
     packets: &[&[u8]],
     format: Format,
-) -> Result<bool, Box<dyn std::error::Error>> {
+) -> Result<bool, SendError> {
     let has = |name: &str| options.split(',').any(|o| o == name);
     // Give the device time to ask for recording.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -236,6 +241,9 @@ async fn send_voice(
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (credentials, ip, path, options) = match args.as_slice() {
         [c, i, p] => (c, i, p, ""),
@@ -260,16 +268,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr =
         host::mdns_addr(ip).ok_or_else(|| format!("not an IP or IPv6%interface-index: {ip}"))?;
     let tv = connect(credentials, addr).await?;
+    // Close also after a failed step.
+    let result = run(&tv, options, &packets, format).await;
+    let closed = tv.close().await;
+    result.map_err(|err| err as Box<dyn std::error::Error>)?;
+    closed?;
+    Ok(())
+}
+
+/// Prints the messages from the device while the probe runs.
+async fn run(
+    tv: &AppleTv,
+    options: &str,
+    packets: &[&[u8]],
+    format: Format,
+) -> Result<(), SendError> {
     let mrp = tv
         .mrp()
         .ok_or(ratv::Error::NotConnected(ratv::Protocol::Mrp))?;
     let mut messages = mrp.messages();
     let printer = tokio::spawn(async move {
-        while let Ok(env) = messages.recv().await {
-            print(&env);
+        loop {
+            match messages.recv().await {
+                Ok(env) => print(&env),
+                Err(RecvError::Lagged(count)) => println!("<- {count} messages missed"),
+                Err(RecvError::Closed) => break,
+            }
         }
     });
+    let result = probe(tv, mrp, options, packets, format).await;
+    printer.abort();
+    result
+}
 
+/// Registers a voice input device, holds Siri and sends the audio.
+async fn probe(
+    tv: &AppleTv,
+    mrp: &ratv::mrp::Client,
+    options: &str,
+    packets: &[&[u8]],
+    format: Format,
+) -> Result<(), SendError> {
     println!("-> GET_VOICE_INPUT_DEVICES");
     if let Err(err) = mrp.request(&GetVoiceInputDevicesMessage {}).await {
         println!("   failed: {err}");
@@ -290,10 +329,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(err) => println!("   failed: {err}"),
     }
 
-    siri(&tv, options, true).await?;
-    // The Siri key is down: release it and close on every path.
-    let sent = send_voice(mrp, options, &packets, format).await;
-    let released = siri(&tv, options, false).await;
+    if let Err(err) = siri(tv, options, true).await {
+        // The device may have the key down anyway.
+        let _ = siri(tv, options, false).await;
+        return Err(err);
+    }
+    // The Siri key is down: release it on every path.
+    let sent = send_voice(mrp, options, packets, format).await;
+    let released = siri(tv, options, false).await;
     // A release error is returned only when all audio was sent.
     let (all_sent, result) = match sent {
         Ok(true) => (true, released),
@@ -308,9 +351,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("listening 8 s for the answer");
         tokio::time::sleep(Duration::from_secs(8)).await;
     }
-    printer.abort();
-    let closed = tv.close().await;
-    result?;
-    closed?;
-    Ok(())
+    result
 }

@@ -10,9 +10,12 @@ mod siri;
 pub use crate::{ClientOptions, MacAddress, PairOptions};
 pub use client::Client;
 pub use pairing::{PinPrompt, pair, pair_stream};
+/// OPACK, for own messages: [`Outgoing::content`] writes with
+/// [`opack::Encoder`], and [`Message::field`] returns an [`opack::Value`].
+pub use ratv_codec::opack;
 pub use ratv_companion::message::{
     Account, App, AttentionState, ButtonState, Event, HidCommand, MediaControl, MediaControlFlags,
-    TouchPhase,
+    Message, MessageType, Outgoing, TouchPhase,
 };
 pub use ratv_companion::now_playing::{NowPlaying, PlaybackState};
 pub use siri::{Siri, SiriOptions};

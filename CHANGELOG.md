@@ -63,10 +63,10 @@ First release, version 0.1.0.
   `sensitive-logs`.
 - Logs with `tracing` when feature `companion`, `mrp` or `discovery` is on,
   with a `session` span (level `error`) for each connection and pairing, and
-  for `AppleTv::connect` and `connect_missing`. Lines at `warn` and `info`
-  keep the span fields. Titles, account names, text input and the fields
-  of MRP messages sent and received during Siri are in the logs only with
-  feature `sensitive-logs`.
+  for `AppleTv::connect` and `connect_missing`. A `warn` line keeps the
+  span fields when the filter is `info` or `warn`. Titles, account names,
+  text input and the fields of MRP messages sent and received during Siri
+  are in the logs only with feature `sensitive-logs`.
 - Dropping the last clone of `companion::Client` or `mrp::Client` ends the
   session on the device and closes the connections cleanly, in the
   background, within 1 s, while the runtime runs. After a connection error
@@ -83,14 +83,13 @@ First release, version 0.1.0.
   `StallTimeout`, `WriteTimeout`), and pairing if `PairOptions::timeout`
   is zero.
 - `Error::is_transient`: true if the same call can work when it is tried
-  again later.
-- `Error::is_closed`, `is_refused`, `is_network_down`, `is_timeout`,
-  `is_transient`, `is_auth` and `is_other_device` check the cause of a
-  failed pairing step. `Error::root_cause` gives that cause.
+  again later. `Error::is_closed`, `is_refused`, `is_network_down`,
+  `is_timeout`, `is_transient`, `is_auth` and `is_other_device` also check
+  the cause of a failed pairing step. `Error::root_cause` gives that cause.
   `is_network_down` is also true when the system reports that the device is
   down (`EHOSTDOWN`), for example on macOS when it sleeps.
 - `ClientOptions::write_timeout` limits each write on an open connection
-  (default 10 s). Zero makes connect fail with `Error::InvalidArgument`.
+  (default 10 s).
 - A Companion connect that fails because the connection closed during
   the requests after pair-verify gives the reason of the close, for
   example `Error::Timeout` for a write that hit `write_timeout`. The
@@ -103,6 +102,23 @@ First release, version 0.1.0.
   `CouldNotFindNowPlayingClient` from `artwork` when no app plays.
 - Pairing fails with `Error::InvalidArgument(Argument::Name)` if
   `PairOptions::name` has a control character.
+- `companion` exports `Message`, `MessageType`, `Outgoing` and the OPACK
+  module as `companion::opack`, and `mrp` exports `Payload` and `proto`,
+  for `request`, `send` and `send_event` of the clients with your own
+  messages. Own Companion messages write with `opack::Encoder`, and
+  `Message::field` returns an `opack::Value`.
+- `ended` of `Siri` and `companion::Siri` takes `&self`. `Debug` of
+  `Siri`, `companion::Siri` and `mrp::Siri` shows counts and flags, not
+  the audio.
+- `Siri` and `Endpoints` are `#[non_exhaustive]`. Make `Endpoints` with
+  `Endpoints::new`; a struct literal does not compile. A `match` on `Siri`
+  needs a wildcard arm.
+- `ratv_mrp::Error` implements `Clone`, `PartialEq` and `Eq`.
+- `mrp::Client::set_volume` and `set_muted` use the output device id of
+  the last device info that the device sent.
+- An empty frame on an encrypted Companion connection is accepted.
+- `ratv_discovery::Collector` keeps at most 1024 instances, 1024 hosts and
+  16 addresses for each host. More entries are ignored.
 - `MediaControlFlags::is_empty`, and `NowPlaying::known_duration` (MRP and
   Companion): the duration only if it is above 0.
 - Limits for data from the device: a binary plist with more string bytes

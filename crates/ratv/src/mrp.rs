@@ -37,13 +37,11 @@ pub use ratv_mrp::proto::{
 };
 pub use ratv_mrp::{
     Artwork, Chapter, Envelope, LanguageType, MediaSubType, MediaType, NowPlaying, OutputDevice,
-    PlaybackState, QueueItem, SubtitleState, Volume, chapter_index, cocoa_time, four_cc,
-    language_index, listed, next_chapter_start, position, previous_chapter_start, same_rate,
+    Payload, PlaybackState, QueueItem, SubtitleState, Volume, chapter_index, cocoa_time, four_cc,
+    language_index, listed, next_chapter_start, position, previous_chapter_start, proto, same_rate,
     skip_interval, subtitle_state,
 };
-use ratv_mrp::{
-    NowPlayingState, Payload, VolumeState, encode, encode_type, frames, messages, proto,
-};
+use ratv_mrp::{NowPlayingState, VolumeState, encode, encode_type, frames, messages};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, broadcast, oneshot, watch};
 use tokio::time::Instant;
@@ -115,6 +113,8 @@ impl Siri {
     /// [`Error::SiriNotRecording`].
     /// On [`Error::QueueFull`] the packet is kept and sent with the next
     /// call; do not send it again.
+    /// Takes `Bytes`, not a slice as `companion::Siri::send`: the packet is
+    /// kept without a copy.
     pub async fn send(&mut self, packet: impl Into<Bytes>) -> Result<(), Error> {
         let packet = packet.into();
         if packet.len() > usize::from(u16::MAX) {
@@ -147,6 +147,8 @@ impl Siri {
     /// because none was given, with [`Error::SiriNotRecording`] if the device
     /// does not record within the timeout, and with [`Error::Closed`] on a
     /// closed connection.
+    /// Fails with [`Error::QueueFull`] if the outbox is full: the rest of the
+    /// audio is not sent, and Siri is released.
     pub async fn finish(mut self) -> Result<(), Error> {
         #[cfg(feature = "opus")]
         if let Some(encoder) = &mut self.encoder {
@@ -235,6 +237,22 @@ impl Siri {
             self.sample = self.sample.wrapping_add(messages::VOICE_FRAMES);
         }
         Ok(())
+    }
+}
+
+/// Shows counts and flags, not the audio.
+impl std::fmt::Debug for Siri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Siri")
+            .field("packets", &(self.sample / messages::VOICE_FRAMES))
+            .field("bytes", &self.bytes)
+            .field("kept", &self.pending.len())
+            .field("held", &self.held)
+            .field(
+                "recording",
+                &(self.started || *self.recording.borrow() != self.start),
+            )
+            .finish_non_exhaustive()
     }
 }
 
@@ -461,8 +479,6 @@ struct Inner {
     /// Number of times the device started recording voice input.
     recording: watch::Receiver<u32>,
     device: proto::DeviceInfoMessage,
-    /// Output device UID for volume messages.
-    output_uid: Option<String>,
     next_id: AtomicU32,
     timeout: Duration,
     /// Voice input device id, registered on first use of Siri.
@@ -495,6 +511,9 @@ struct Shared {
     siri_active: AtomicBool,
     /// When the active [`Siri`] began.
     siri_begin: Mutex<Option<Instant>>,
+    /// Output device UID for volume messages, from the last device info.
+    /// Written at connect and by the task, read by clients.
+    output_uid: Mutex<Option<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -538,6 +557,26 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         begin.map(|b| b.elapsed())
+    }
+
+    /// Stores the output device UID if it differs from the stored one.
+    fn set_output_uid(&self, uid: Option<&str>) {
+        {
+            let mut cur = self
+                .output_uid
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cur.as_deref() == uid {
+                return;
+            }
+            match (cur.as_mut(), uid) {
+                // Keeps the buffer of the stored UID.
+                (Some(cur), Some(uid)) => uid.clone_into(cur),
+                _ => *cur = uid.map(str::to_owned),
+            }
+        }
+        // Logged after the lock is released.
+        tracing::debug!("output device UID changed");
     }
 }
 
@@ -631,8 +670,8 @@ impl Client {
             build = device.system_build_version.as_deref(),
             "device info received"
         );
-        state.volume.set_device(&device);
-        let output_uid = state.volume.output_device_uid().map(str::to_owned);
+        let shared = Arc::new(Shared::default());
+        shared.set_output_uid(state.volume.output_device_uid());
 
         // The device ignores CLIENT_UPDATES_CONFIG without an identifier.
         out.clear();
@@ -644,7 +683,7 @@ impl Client {
             &mut out,
         );
         // Initial volume. The replies update the volume state.
-        if let Some(uid) = &output_uid {
+        if let Some(uid) = state.volume.output_device_uid() {
             encode(&messages::get_volume(uid), Some("3"), &mut out);
             encode(&messages::get_volume_muted(uid), Some("4"), &mut out);
             encode(
@@ -655,7 +694,6 @@ impl Client {
         }
         conns.stream.send(&out);
 
-        let shared = Arc::new(Shared::default());
         let (link_tx, link) = Link::new();
         let (messages, _) = broadcast::channel(MESSAGE_CAPACITY);
         state.publish();
@@ -671,7 +709,6 @@ impl Client {
             volume,
             recording,
             device,
-            output_uid,
             next_id: AtomicU32::new(6),
             voice_device: tokio::sync::OnceCell::new(),
             #[cfg(feature = "companion")]
@@ -800,6 +837,8 @@ impl Client {
 
     /// Sends a message and waits for the response with the same identifier.
     /// Device errors are returned as `Err`.
+    /// The message types are in [`proto`]. Read the response with
+    /// [`Envelope::payload`].
     ///
     /// Fails with [`Error::Closed`] if the connection was closed before the
     /// request was sent, with [`Error::QueueFull`] if the outbox is full, and
@@ -810,6 +849,7 @@ impl Client {
     /// no answer in time; it may still be in the write, or it may have been
     /// sent. Fails with [`Error::Disconnected`] if the connection closed after
     /// the request left the outbox; then it may have been sent.
+    /// If the returned future is dropped, the request may still be sent.
     pub async fn request<P: Payload>(&self, msg: &P) -> Result<Envelope, Error> {
         let n = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         tracing::trace!(parent: &self.inner.span, kind = P::TYPE, id = n, "request");
@@ -1015,6 +1055,7 @@ impl Client {
     async fn run_command(&self, msg: &proto::SendCommandMessage) -> Result<(), Error> {
         let env = self.request(msg).await?;
         let Ok(result) = env.payload::<proto::SendCommandResultMessage>() else {
+            tracing::debug!(parent: &self.inner.span, kind = env.kind(), "command reply without a result");
             return Ok(());
         };
         let send_error = result.send_error.unwrap_or(0);
@@ -1057,8 +1098,8 @@ impl Client {
     pub async fn set_volume(&self, volume: f32) -> Result<(), Error> {
         let volume = crate::volume_level(volume)?;
         self.check_volume()?;
-        self.send(&messages::set_volume(volume, self.output_uid()?))
-            .await
+        let msg = self.with_output_uid(|uid| messages::set_volume(volume, uid))?;
+        self.send(&msg).await
     }
 
     /// Fails if the device cannot change the volume, see [`Volume::available`].
@@ -1079,8 +1120,8 @@ impl Client {
     /// The device does not answer, so `Ok` only means that the message was queued.
     pub async fn set_muted(&self, muted: bool) -> Result<(), Error> {
         self.check_volume()?;
-        self.send(&messages::set_volume_muted(muted, self.output_uid()?))
-            .await
+        let msg = self.with_output_uid(|uid| messages::set_volume_muted(muted, uid))?;
+        self.send(&msg).await
     }
 
     /// Sets the playback rate, 1.0 is normal speed.
@@ -1185,10 +1226,16 @@ impl Client {
         self.send(&messages::set_output_devices(uids)).await
     }
 
-    fn output_uid(&self) -> Result<&str, Error> {
+    /// Calls `f` with the current output device UID. The lock is not held
+    /// after this returns.
+    fn with_output_uid<T>(&self, f: impl FnOnce(&str) -> T) -> Result<T, Error> {
         self.inner
+            .shared
             .output_uid
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_deref()
+            .map(f)
             .ok_or(Error::Protocol("device has no output device UID"))
     }
 
@@ -1356,6 +1403,15 @@ impl State {
             if state == Some(RecordingState::Recording as i32) {
                 self.recording_tx.send_modify(|n| *n = n.wrapping_add(1));
             }
+        }
+    }
+
+    /// Like [`apply`](Self::apply). After a device info message, also
+    /// stores the output device UID in `shared`.
+    fn apply_shared(&mut self, env: &Envelope, shared: &Shared) {
+        self.apply(env);
+        if env.is::<proto::DeviceInfoMessage>() {
+            shared.set_output_uid(self.volume.output_device_uid());
         }
     }
 
@@ -1580,7 +1636,7 @@ async fn run_inner(
                         if let Some(elapsed) = siri {
                             log_siri_message(&env, elapsed);
                         }
-                        state.apply(&env);
+                        state.apply_shared(&env, shared);
                         received.push(env);
                     }
                 }

@@ -86,7 +86,7 @@ const FIRST_MRP_APP_WINDOW: Duration = Duration::from_secs(2);
 
 /// Fields that the merge sets on top of the MRP data. Small, so a
 /// Companion change does not copy the whole [`NowPlaying`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct Fields {
     state: Option<PlaybackState>,
     rate: Option<f32>,

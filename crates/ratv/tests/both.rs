@@ -53,10 +53,10 @@ mod mrp_device {
                 configure(&mut device.log.lock().unwrap());
                 let comp_log = companion::Fake::default();
                 let comp_addr = listen(mrp::controller(), comp_log.clone()).await;
-                let endpoints = Endpoints {
-                    companion: Some(comp_addr),
-                    airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
-                };
+                let endpoints = Endpoints::new(
+                    Some(comp_addr),
+                    Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+                );
                 let tv = AppleTv::connect(&endpoints, &mrp::credentials(), options)
                     .await
                     .unwrap();
@@ -76,10 +76,7 @@ mod mrp_device {
 
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
-                let endpoints = Endpoints {
-                    companion: Some(addr),
-                    airplay: Some(addr),
-                };
+                let endpoints = Endpoints::new(Some(addr), Some(addr));
                 let (mrp_log, comp_log, tv) = connect(|_| {}).await;
                 let credentials = mrp::credentials();
                 let cases: [(Change, Argument); 4] = [

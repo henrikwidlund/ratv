@@ -65,6 +65,49 @@ async fn listed_rate_sent() {
     assert_eq!(log.commands, [Command::ChangePlaybackRate as i32]);
 }
 
+/// `text` with each number replaced by `N`, and each `true` or `false` by
+/// `B`.
+fn shape(text: &str) -> String {
+    let text = text.replace("true", "B").replace("false", "B");
+    let mut out = String::with_capacity(text.len());
+    let mut in_number = false;
+    for c in text.chars() {
+        if !c.is_ascii_digit() {
+            out.push(c);
+        } else if !in_number {
+            out.push('N');
+        }
+        in_number = c.is_ascii_digit();
+    }
+    out
+}
+
+/// In its own module with no imports, so it uses only `ratv` paths, as a
+/// user of the library does.
+mod own_message {
+    /// Asks for the volume of the output device `uid`.
+    pub(super) fn get_volume(uid: &str) -> ratv::mrp::proto::GetVolumeMessage {
+        ratv::mrp::proto::GetVolumeMessage {
+            output_device_uid: Some(uid.to_owned()),
+        }
+    }
+
+    /// Sends `msg` and reads the payload of the reply as an `R`.
+    pub(super) async fn ask<P, R>(client: &ratv::mrp::Client, msg: &P) -> R
+    where
+        P: ratv::mrp::Payload,
+        R: ratv::mrp::Payload,
+    {
+        client.request(msg).await.unwrap().payload().unwrap()
+    }
+
+    /// The volume in the answer to [`get_volume`].
+    pub(super) async fn volume(client: &ratv::mrp::Client, uid: &str) -> Option<f32> {
+        let reply: ratv::mrp::proto::GetVolumeResultMessage = ask(client, &get_volume(uid)).await;
+        reply.volume
+    }
+}
+
 #[tokio::test]
 #[allow(
     clippy::too_many_lines,
@@ -125,6 +168,8 @@ async fn session() {
     assert_eq!(&art.data[..], b"\x89PNG");
     assert_eq!(art.mime_type.as_deref(), Some("image/png"));
     assert_eq!(art.width, Some(300));
+    // An own message, sent and read with the types that `ratv` exports.
+    assert_eq!(own_message::volume(&client, "UID-1").await, Some(0.3));
     client.set_volume(0.5).await.unwrap();
 
     // Sent right after DEVICE_INFO, so it is known when connect returns.
@@ -278,6 +323,12 @@ async fn siri() {
     assert!(matches!(client.start_siri().await, Err(Error::SiriActive)));
     siri.send(&b"one"[..]).await.unwrap();
     siri.send(&b"three"[..]).await.unwrap();
+    // Counts and flags, no audio. The values depend on when the device
+    // starts to record.
+    assert_eq!(
+        shape(&format!("{siri:?}")),
+        "Siri { packets: N, bytes: N, kept: N, held: B, recording: B, .. }"
+    );
     siri.finish().await.unwrap();
     // Dropping releases Siri too. The device is registered once.
     drop(client.start_siri().await.unwrap());
@@ -500,10 +551,10 @@ async fn apple_tv_volume_argument_first() {
 
     let device = start_device().await;
     device.log.lock().unwrap().no_volume_control = true;
-    let endpoints = Endpoints {
-        companion: None,
-        airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
-    };
+    let endpoints = Endpoints::new(
+        None,
+        Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+    );
     let tv = AppleTv::connect(&endpoints, &credentials(), &options())
         .await
         .unwrap();
@@ -549,6 +600,11 @@ async fn siri_not_recording() {
     // `finish` waits for the timeout.
     let mut siri = client.start_siri().await.unwrap();
     siri.send(&b"x"[..]).await.unwrap();
+    // The fake does not record, so the packet is kept.
+    assert_eq!(
+        format!("{siri:?}"),
+        "Siri { packets: 0, bytes: 0, kept: 1, held: true, recording: false, .. }"
+    );
     assert!(matches!(siri.finish().await, Err(Error::SiriNotRecording)));
     device.log.wait(|l| l.buttons.len() >= 4).await;
     client.close().await.unwrap();
@@ -592,17 +648,22 @@ async fn apple_tv_siri_without_companion_uses_mrp() {
     use ratv::{AppleTv, Endpoints, Siri};
 
     let device = start_device().await;
-    let endpoints = Endpoints {
-        companion: None,
-        airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
-    };
+    let endpoints = Endpoints::new(
+        None,
+        Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+    );
     let tv = AppleTv::connect(&endpoints, &credentials(), &options())
         .await
         .unwrap();
     let mut siri = tv.start_siri().await.unwrap();
     assert!(matches!(siri, Siri::Mrp(_)));
-    assert!(!siri.ended());
+    let shared: &Siri = &siri;
+    assert!(!shared.ended());
     siri.send(&b"one"[..]).await.unwrap();
+    assert_eq!(
+        shape(&format!("{siri:?}")),
+        "Mrp(Siri { packets: N, bytes: N, kept: N, held: B, recording: B, .. })"
+    );
     siri.finish().await.unwrap();
     tv.close().await.unwrap();
     device.log.assert_closes(3).await;
@@ -615,10 +676,10 @@ async fn apple_tv_chapters_and_subtitles() {
     use ratv::{AppleTv, Endpoints};
 
     let device = start_device().await;
-    let endpoints = Endpoints {
-        companion: None,
-        airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
-    };
+    let endpoints = Endpoints::new(
+        None,
+        Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+    );
     let opts = options();
     let tv = AppleTv::connect(&endpoints, &credentials(), &opts)
         .await
@@ -661,10 +722,10 @@ async fn apple_tv_uses_supported_commands() {
     use ratv::{AppleTv, Endpoints};
 
     let device = start_device().await;
-    let endpoints = Endpoints {
-        companion: None,
-        airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
-    };
+    let endpoints = Endpoints::new(
+        None,
+        Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+    );
     let tv = AppleTv::connect(&endpoints, &credentials(), &options())
         .await
         .unwrap();
@@ -1081,6 +1142,107 @@ async fn missing_device_info_drops_connections() {
     assert_dropped(&device.log, 3).await;
 }
 
+/// When the device closes the data stream before it answers `DEVICE_INFO`,
+/// the connect fails, and the client sends TEARDOWN and closes gracefully.
+#[tokio::test]
+async fn closed_before_device_info_sends_teardown() {
+    let device = start_faulty_device(Fault::CloseAtDeviceInfo).await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let result = Client::connect(addr, &credentials(), &options()).await;
+    assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
+    // Control and events. The device closed the data connection first.
+    device.log.assert_closes(2).await;
+    assert!(device.log.lock().unwrap().teardown);
+}
+
+/// Volume and mute messages use the output device UID of the last device
+/// info, as the volume state does.
+#[tokio::test]
+async fn volume_uses_uid_of_last_device_info() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    let mut volume = client.volume();
+    let ready = volume.wait_for(|v| v.level.is_some() && v.muted.is_some());
+    tokio::time::timeout(WAIT_LIMIT, ready)
+        .await
+        .unwrap()
+        .unwrap();
+    client.set_volume(0.6).await.unwrap();
+
+    // The device joins a group.
+    let mut messages = client.messages();
+    let mut info = proto::DeviceInfoMessage {
+        name: "Fake TV".into(),
+        device_uid: Some("UID-1".into()),
+        cluster_id: Some("GROUP-1".into()),
+        ..Default::default()
+    };
+    push_device_info(&client, &device.log, &mut messages, &info).await;
+    client.set_volume(0.7).await.unwrap();
+    client.set_muted(true).await.unwrap();
+    device.log.wait(|l| l.volume_uids.len() == 3).await;
+    assert_eq!(
+        device.log.lock().unwrap().volume_uids,
+        ["UID-1", "GROUP-1", "GROUP-1"]
+    );
+    // The fake answers with the UID of the request. The volume state takes
+    // the group UID as its own.
+    let changed = volume.wait_for(|v| v.level == Some(0.7) && v.muted == Some(true));
+    tokio::time::timeout(WAIT_LIMIT, changed)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(volume);
+
+    // The device leaves the group.
+    info.cluster_id = None;
+    push_device_info(&client, &device.log, &mut messages, &info).await;
+    client.set_volume(0.8).await.unwrap();
+    device.log.wait(|l| l.volume_uids.len() == 4).await;
+    assert_eq!(
+        device.log.lock().unwrap().volume_uids,
+        ["UID-1", "GROUP-1", "GROUP-1", "UID-1"]
+    );
+
+    // A device info without a UID: nothing is sent.
+    info.device_uid = None;
+    push_device_info(&client, &device.log, &mut messages, &info).await;
+    let err = client.set_volume(0.9).await.unwrap_err();
+    assert!(matches!(err, Error::Protocol(_)), "{err}");
+    let err = client.set_muted(false).await.unwrap_err();
+    assert!(matches!(err, Error::Protocol(_)), "{err}");
+
+    // With a UID again.
+    info.device_uid = Some("UID-1".into());
+    push_device_info(&client, &device.log, &mut messages, &info).await;
+    client.set_volume(0.5).await.unwrap();
+    device.log.wait(|l| l.volume_uids.len() == 5).await;
+    assert_eq!(device.log.lock().unwrap().volume_uids[4], "UID-1");
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
+/// Makes the fake device send `info`, and waits until the client has
+/// applied it.
+async fn push_device_info(
+    client: &Client,
+    log: &Watched<Log>,
+    messages: &mut tokio::sync::broadcast::Receiver<Envelope>,
+    info: &proto::DeviceInfoMessage,
+) {
+    push(client, log, mrp(info, None, 0)).await;
+    tokio::time::timeout(WAIT_LIMIT, async {
+        while !messages
+            .recv()
+            .await
+            .unwrap()
+            .is::<proto::DeviceInfoMessage>()
+        {}
+    })
+    .await
+    .unwrap();
+}
+
 /// Waits until the client has dropped `connections` connections of `log`
 /// without TEARDOWN and without a graceful close. Allows these plain closes:
 /// a connect step that gets no answer drops the connections on purpose, so
@@ -1241,10 +1403,10 @@ async fn apple_tv_connects_missing_protocol() {
     let companion = refused.local_addr().unwrap();
     drop(refused);
     let first = start_device().await;
-    let mut endpoints = Endpoints {
-        companion: Some(companion),
-        airplay: Some(format!("127.0.0.1:{}", first.port).parse().unwrap()),
-    };
+    let mut endpoints = Endpoints::new(
+        Some(companion),
+        Some(format!("127.0.0.1:{}", first.port).parse().unwrap()),
+    );
     // Windows tries a refused connect again for about 2 s. The limit of
     // `options` is well above that.
     let opts = options();
@@ -1266,10 +1428,7 @@ async fn apple_tv_connects_missing_protocol() {
     assert!(tv.mrp().unwrap().is_connected());
 
     // No endpoint for the missing protocol.
-    let no_companion = Endpoints {
-        companion: None,
-        ..endpoints
-    };
+    let no_companion = Endpoints::new(None, endpoints.airplay);
     let err = tv
         .connect_missing(&no_companion, &credentials(), &opts)
         .await
@@ -1322,9 +1481,11 @@ async fn rewind_end_after_failed_skip() {
     let refused = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let companion = refused.local_addr().unwrap();
     drop(refused);
-    let endpoints = |device: &Device| Endpoints {
-        companion: Some(companion),
-        airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+    let endpoints = |device: &Device| {
+        Endpoints::new(
+            Some(companion),
+            Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+        )
     };
     // Windows tries a refused connect again for about 2 s. The limit of
     // `options` is well above that.
@@ -1358,10 +1519,10 @@ async fn rewind_end_after_failed_skip() {
 #[cfg(feature = "companion")]
 async fn mrp_tv() -> (Device, ratv::AppleTv) {
     let device = start_device().await;
-    let endpoints = ratv::Endpoints {
-        companion: None,
-        airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
-    };
+    let endpoints = ratv::Endpoints::new(
+        None,
+        Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+    );
     let tv = ratv::AppleTv::connect(&endpoints, &credentials(), &options())
         .await
         .unwrap();
@@ -1528,10 +1689,10 @@ async fn rate_not_listed_without_commands() {
 async fn late_commands_device() -> (Device, ratv::AppleTv) {
     let device = start_device().await;
     device.log.lock().unwrap().late_commands = true;
-    let endpoints = ratv::Endpoints {
-        companion: None,
-        airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
-    };
+    let endpoints = ratv::Endpoints::new(
+        None,
+        Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+    );
     let tv = ratv::AppleTv::connect(&endpoints, &credentials(), &options())
         .await
         .unwrap();
@@ -1579,10 +1740,10 @@ async fn apple_tv_falls_back_to_mrp() {
     let refused = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let companion = refused.local_addr().unwrap();
     drop(refused);
-    let endpoints = Endpoints {
-        companion: Some(companion),
-        airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
-    };
+    let endpoints = Endpoints::new(
+        Some(companion),
+        Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+    );
     let opts = options();
     let tv = AppleTv::connect(&endpoints, &credentials(), &opts)
         .await
@@ -1645,10 +1806,7 @@ async fn apple_tv_fails_when_nothing_connects() {
     let refused = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = refused.local_addr().unwrap();
     drop(refused);
-    let endpoints = Endpoints {
-        companion: Some(addr),
-        airplay: Some(addr),
-    };
+    let endpoints = Endpoints::new(Some(addr), Some(addr));
     // Windows tries a refused connect again for about 2 s. The limit of
     // `options` is well above that.
     let err = AppleTv::connect(&endpoints, &credentials(), &options())

@@ -183,7 +183,12 @@ async fn run(
                     break;
                 }
             }
-            Ok(Err(err)) => tracing::debug!(%err, "mDNS receive failed"),
+            Ok(Err(err)) => {
+                tracing::debug!(%err, "mDNS receive failed");
+                // Waits, so an error that comes back on each call does not
+                // keep this loop busy.
+                tokio::time::sleep_until(wait.min(Instant::now() + FOLLOW_UP_GAP)).await;
+            }
             Err(_) => {}
         }
     }

@@ -12,12 +12,40 @@ use crate::{Error, companion, mrp};
 /// audio was sent.
 /// It holds a client clone, so dropping the other clones does not stop the connection.
 #[must_use = "Siri stays active until `finish` is called or this is dropped"]
+#[derive(Debug)]
+#[non_exhaustive]
 pub enum Siri {
     /// Over Companion, as the iPhone remote sends it.
     Companion(companion::Siri),
     /// Over MRP. Some devices with tvOS 27 record but do not hear this audio.
     Mrp(mrp::Siri),
 }
+
+/// Checks that code outside the crate cannot match [`Siri`] without a
+/// wildcard arm.
+///
+/// ```compile_fail
+/// fn name(siri: &ratv::Siri) -> &'static str {
+///     match siri {
+///         ratv::Siri::Companion(_) => "Companion",
+///         ratv::Siri::Mrp(_) => "MRP",
+///     }
+/// }
+/// ```
+///
+/// The same match with a wildcard arm compiles.
+///
+/// ```
+/// fn name(siri: &ratv::Siri) -> &'static str {
+///     match siri {
+///         ratv::Siri::Companion(_) => "Companion",
+///         ratv::Siri::Mrp(_) => "MRP",
+///         _ => "other",
+///     }
+/// }
+/// ```
+#[cfg(doctest)]
+struct SiriMatch;
 
 impl Siri {
     /// Sends one Opus packet of 20 ms, 16 kHz, mono.
@@ -28,7 +56,8 @@ impl Siri {
     /// [`Error::SiriNotRecording`] after 30 s of audio kept while the device
     /// does not record.
     /// On [`Error::QueueFull`] the packet is kept and sent with the next
-    /// call; do not send it again.
+    /// call; do not send it again. Over Companion, it is also kept if the
+    /// returned future is dropped.
     pub async fn send(&mut self, packet: impl Into<Bytes>) -> Result<(), Error> {
         match self {
             Self::Companion(s) => s.send(&packet.into()).await,
@@ -41,7 +70,8 @@ impl Siri {
     /// and, over MRP, [`Error::SiriNotRecording`] as [`send`](Self::send)
     /// does.
     /// On [`Error::QueueFull`] the audio is kept and sent with the next call;
-    /// do not push it again.
+    /// do not push it again. Over Companion, it is also kept if the returned
+    /// future is dropped.
     #[cfg(feature = "opus")]
     pub async fn push_pcm(&mut self, pcm: &[i16]) -> Result<(), Error> {
         match self {
@@ -52,7 +82,8 @@ impl Siri {
 
     /// True after the device stopped recording. Call
     /// [`finish`](Self::finish) then. Always false for MRP.
-    pub fn ended(&mut self) -> bool {
+    #[must_use]
+    pub fn ended(&self) -> bool {
         match self {
             Self::Companion(s) => s.ended(),
             Self::Mrp(_) => false,
@@ -70,6 +101,8 @@ impl Siri {
     /// [`ended`](Self::ended)), and audio was sent, no release is sent and
     /// this does not fail with [`Error::Closed`], see
     /// [`companion::Siri::finish`](crate::companion::Siri::finish).
+    /// Fails with [`Error::QueueFull`] if the outbox is full: the rest of the
+    /// audio is not sent, and Siri is released.
     ///
     /// Over Companion on tvOS 27.2.1, when the device stopped recording before
     /// this call, the dimmed Siri layer could stay on the screen after the

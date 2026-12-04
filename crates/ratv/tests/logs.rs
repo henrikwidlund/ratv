@@ -47,7 +47,9 @@ mod mrp_device {
                         "PIN in logs:\n{text}"
                     );
                     let bytes = format!("{:?}", pin.as_bytes());
-                    assert!(!text.contains(&bytes), "PIN in logs:\n{text}");
+                    // Without the brackets, so it is also found inside a longer list.
+                    let bytes = &bytes[1..bytes.len() - 1];
+                    assert!(!in_byte_list(&text, bytes), "PIN in logs:\n{text}");
                 }
                 for credentials in credentials {
                     let secret = credentials.to_secret_string();
@@ -62,7 +64,6 @@ mod mrp_device {
                         secret.to_owned(),
                         key.to_owned(),
                         key.to_uppercase(),
-                        format!("{bytes:?}"),
                         format!("{bytes:x?}"),
                         format!("{bytes:X?}"),
                         format!("{bytes:02x?}"),
@@ -70,6 +71,10 @@ mod mrp_device {
                     ] {
                         assert!(!text.contains(&form), "secret in logs:\n{text}");
                     }
+                    let list = format!("{bytes:?}");
+                    // Without the brackets, so it is also found inside a longer list.
+                    let list = &list[1..list.len() - 1];
+                    assert!(!in_byte_list(&text, list), "secret in logs:\n{text}");
                 }
             }
 
@@ -264,12 +269,16 @@ mod mrp_device {
                 client.press(HidCommand::Select).await.unwrap();
                 let siri_options = SiriOptions::default();
                 let mut siri = client.start_siri(&siri_options).await.unwrap();
-                siri.send(&[0; 4]).await.unwrap();
+                siri.send(b"Voice one").await.unwrap();
                 siri.finish().await.unwrap();
                 drop(client.start_siri(&siri_options).await.unwrap());
                 client.close().await.unwrap();
                 log.assert_closes(1).await;
                 assert_no_secrets(&logs, &[&creds]);
+                // Full messages with the feature can show the audio.
+                if !cfg!(feature = "sensitive-logs") {
+                    assert_in_logs(&logs, &["Voice one"], false);
+                }
 
                 let pairing = logs.span_of("waiting for PIN");
                 let pairing_id = session_id(&pairing);
@@ -323,13 +332,21 @@ mod mrp_device {
                     .await
                     .unwrap();
                 client.press(Button::Select).await.unwrap();
+                // A reply that is no command result is logged, not an error.
+                device.log.lock().unwrap().odd_command_reply = true;
+                client.command(mrp::Command::Play).await.unwrap();
+                device.log.lock().unwrap().odd_command_reply = false;
                 let mut siri = client.start_siri().await.unwrap();
-                siri.send(&b"one"[..]).await.unwrap();
+                siri.send(&b"Voice two"[..]).await.unwrap();
                 siri.finish().await.unwrap();
                 drop(client.start_siri().await.unwrap());
                 client.close().await.unwrap();
                 device.log.assert_closes(3).await;
                 assert_no_secrets(&logs, &[&paired, &creds]);
+                // Full messages with the feature can show the audio.
+                if !cfg!(feature = "sensitive-logs") {
+                    assert_in_logs(&logs, &["Voice two"], false);
+                }
 
                 let pairing = logs.span_of("waiting for PIN");
                 let pairing_id = session_id(&pairing);
@@ -354,6 +371,7 @@ mod mrp_device {
                     "device info received",
                     "connected",
                     "send",
+                    "command reply without a result",
                     "Siri pressed",
                     "Siri recording",
                     "first voice packet",
@@ -379,18 +397,15 @@ mod mrp_device {
                 drop(closed);
                 let credentials = mrp_fake::credentials();
                 let options = mrp_fake::options();
-                let first = Endpoints {
-                    companion: Some(comp_addr),
-                    airplay: Some(closed_addr),
-                };
+                let first = Endpoints::new(Some(comp_addr), Some(closed_addr));
                 let tv = AppleTv::connect(&first, &credentials, &options)
                     .await
                     .unwrap();
                 let device = mrp_fake::start_device().await;
-                let second = Endpoints {
-                    companion: Some(comp_addr),
-                    airplay: Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
-                };
+                let second = Endpoints::new(
+                    Some(comp_addr),
+                    Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+                );
                 let tv = tv
                     .connect_missing(&second, &credentials, &options)
                     .await

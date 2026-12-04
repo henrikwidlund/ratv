@@ -9,5 +9,7 @@ disallowed-methods = [
     { path = "tokio::io::AsyncWriteExt::write", reason = "use `tcp::write_all`, it has a time limit" },
     { path = "tokio::io::AsyncWriteExt::write_buf", reason = "use `tcp::write_all`, it has a time limit" },
     { path = "tokio::io::AsyncWriteExt::write_all_buf", reason = "use `tcp::write_all`, it has a time limit" },
+    { path = "tokio::io::AsyncWriteExt::write_vectored", reason = "use `tcp::write_all`, it has a time limit" },
+    { path = "tokio::io::AsyncWriteExt::flush", reason = "use `tcp::write_all`, it flushes with a time limit" },
     { path = "tokio::io::AsyncWriteExt::shutdown", reason = "use `tcp::close_gracefully`, it has a time limit" },
 ]

@@ -17,7 +17,9 @@
 #[path = "common/credentials.rs"]
 mod credentials;
 
+use std::fs::File;
 use std::io::BufRead;
+use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
 
 use ratv::mrp::{self, Button, Client, ClientOptions, Command, PairOptions, cocoa_time};
@@ -28,15 +30,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let addr = args.first().ok_or("missing address")?.parse()?;
+    let addr: SocketAddr = args.first().ok_or("missing address")?.parse()?;
 
     if args.get(1).map(String::as_str) == Some("pair") {
-        let prompt = mrp::pair(addr, &PairOptions::default()).await?;
-        println!("Enter PIN shown on the TV:");
-        let pin = std::io::stdin().lock().lines().next().ok_or("no PIN")??;
-        let credentials = prompt.finish(pin.trim()).await?;
         let path = args.get(2).ok_or("missing credentials file")?;
-        credentials::save(path, &credentials)?;
+        // The file is created before pairing: the TV keeps a pairing that
+        // is not saved.
+        let file = credentials::create(path)?;
+        if let Err(err) = pair(addr, file).await {
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
         println!("saved credentials to {path}");
         return Ok(());
     }
@@ -46,7 +50,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = Client::connect(addr, &credentials, &ClientOptions::default()).await?;
     println!("connected to {}", client.device_info().name);
+    // Close also after a failed command.
+    let result = run(&client, command).await;
+    let closed = client.close().await;
+    result?;
+    closed?;
+    Ok(())
+}
 
+/// Pairs and writes the credentials to `file`.
+async fn pair(addr: SocketAddr, file: File) -> Result<(), Box<dyn std::error::Error>> {
+    let prompt = mrp::pair(addr, &PairOptions::default()).await?;
+    println!("Enter PIN shown on the TV:");
+    let pin = std::io::stdin().lock().lines().next().ok_or("no PIN")??;
+    let credentials = prompt.finish(pin.trim()).await?;
+    credentials::write(file, &credentials)?;
+    Ok(())
+}
+
+/// Runs one command.
+async fn run(client: &Client, command: &str) -> Result<(), Box<dyn std::error::Error>> {
     let button = match command {
         "up" => Some(Button::Up),
         "down" => Some(Button::Down),
@@ -66,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (None, "next") => client.command(Command::NextTrack).await?,
         (None, "previous") => client.command(Command::PreviousTrack).await?,
         (None, "stop") => client.command(Command::Stop).await?,
-        (None, "watch") => watch(&client).await,
+        (None, "watch") => watch(client).await,
         (None, cmd) => {
             if let Some(v) = value("seek=") {
                 client.seek(v?).await?;
@@ -79,7 +102,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    client.close().await?;
     Ok(())
 }
 

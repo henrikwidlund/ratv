@@ -22,7 +22,7 @@ without registration do nothing.
 ## How to test again
 
 1. Add the code below to the crates.
-2. Run `cargo run --example touch_probe -- <ip:7000> <airplay credentials>`.
+2. Run `cargo run --example touch_probe -- <ip:7000> <credentials file>`.
 3. Look at the focus on the TV after each line. Each swipe goes right.
 
 ## ratv-mrp
@@ -182,9 +182,9 @@ match &self.companion {
         .await
         .unwrap();
     // ...
-    // Registered device 4; began, one move, ended on a 1000 x 1000 area.
+    // Registered device 4; began, two moves, ended on a 1000 x 1000 area.
     let touches: Vec<_> = log.touches.iter().map(|t| (t.0, t.2.round(), t.3)).collect();
-    assert_eq!(touches, [(4, 700.0, 1), (4, 500.0, 2), (4, 300.0, 4)]);
+    assert_eq!(touches, [(4, 700.0, 1), (4, 500.0, 2), (4, 300.0, 2), (4, 300.0, 4)]);
 ```
 
 ## `examples/mrp.rs` swipe commands
@@ -192,7 +192,6 @@ match &self.companion {
 ```rust
     if let Some((from, to)) = command.strip_prefix("swipe_").and_then(swipe_points) {
         client.swipe(from, to, Duration::from_millis(200)).await?;
-        client.close().await?;
         return Ok(());
     }
 ```
@@ -211,6 +210,9 @@ required-features = ["mrp"]
 
 ```rust
 //! Tries MRP virtual touch variants. Watch the TV focus after each line.
+
+#[path = "common/credentials.rs"]
+mod credentials;
 
 use std::time::Duration;
 
@@ -237,11 +239,7 @@ async fn swipe(client: &Client, device: u64, scale: f64) -> Result<(), ratv::Err
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let addr = args.first().ok_or("missing address")?.parse()?;
-    let credentials = args
-        .get(1)
-        .ok_or("missing credentials")?
-        .parse()
-        .map_err(|_| "invalid credentials")?;
+    let credentials = credentials::load(args.get(1).ok_or("missing credentials file")?)?;
     let client = Client::connect(addr, &credentials, &ClientOptions::default()).await?;
 
     for (absolute, integrated, size) in [

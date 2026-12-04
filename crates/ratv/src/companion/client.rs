@@ -542,6 +542,7 @@ impl Client {
     /// no answer in time; it may still be in the write, or it may have been
     /// sent. Fails with [`Error::Disconnected`] if the connection closed after
     /// the request left the outbox; then it may have been sent.
+    /// If the returned future is dropped, the request may still be sent.
     pub async fn request<M: Outgoing + Sync>(&self, msg: &M) -> Result<Bytes, Error> {
         self.request_with(msg, Some(self.inner.timeout)).await
     }
@@ -999,7 +1000,10 @@ impl Client {
         let _ = flag.compare_exchange(WOKE, screensaver, Ordering::Relaxed, Ordering::Relaxed);
     }
 
-    /// Text of the focused text field. `None` if no text field has focus.
+    /// Text before the cursor of the focused text field. `None` if no text
+    /// field has focus.
+    /// Do not call the text methods at the same time: each call starts the
+    /// text session again.
     pub async fn text(&self) -> Result<Option<String>, Error> {
         Ok(self.text_session().await?.map(|s| s.text))
     }
@@ -1007,19 +1011,21 @@ impl Client {
     /// Replaces the text of the focused text field. Fails with
     /// [`Error::NoTextField`] if no text field has focus. If it fails, for
     /// example with text that is too large ([`Error::is_too_large`]), the old
-    /// text stays.
+    /// text stays. See [`text`](Self::text) for calls at the same time.
     pub async fn set_text(&self, text: &str) -> Result<(), Error> {
         self.edit_text(text, true).await
     }
 
     /// Adds text at the cursor of the focused text field. Fails with
     /// [`Error::NoTextField`] if no text field has focus.
+    /// See [`text`](Self::text) for calls at the same time.
     pub async fn append_text(&self, text: &str) -> Result<(), Error> {
         self.edit_text(text, false).await
     }
 
     /// Removes all text of the focused text field. Fails with
     /// [`Error::NoTextField`] if no text field has focus.
+    /// See [`text`](Self::text) for calls at the same time.
     pub async fn clear_text(&self) -> Result<(), Error> {
         self.edit_text("", true).await
     }

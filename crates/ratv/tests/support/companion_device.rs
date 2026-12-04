@@ -105,6 +105,8 @@ struct Log {
     /// `_tiD` in the answer to `_tiStart`, if set. Else the archive of the
     /// focused text field.
     text_data: Option<Vec<u8>>,
+    /// The answer to `_tiStart` has no `_tiD`: no text field has focus.
+    no_text_field: bool,
     /// Sent before the device handles the next message, as an OPACK string
     /// that is no message. Taken when sent.
     invalid_payload: Option<String>,
@@ -578,6 +580,7 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                     Some(response(xid, &id, empty))
                 }
             }
+            "_tiStart" if log.lock().unwrap().no_text_field => Some(response(xid, &id, empty)),
             "_tiStart" => {
                 let data = log.lock().unwrap().text_data.clone();
                 let archive = data.unwrap_or_else(|| text_field_archive(&text));
@@ -674,6 +677,7 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
         if let Some(ev) = after_reply {
             let idle = system_status_event(4);
             send(&mut s, &mut conn, FrameType::E_OPACK, &idle).await;
+            // No limit: the fake waits until the test sets `send_paused`.
             log.until(|l| l.send_paused).await;
             send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
         }

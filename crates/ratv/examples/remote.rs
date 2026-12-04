@@ -83,9 +83,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = details(&tv, |n| !n.commands.is_empty()).await;
     }
 
+    // Close also after a failed command.
+    let result = run(&tv, command).await;
+    let closed = tv.close().await;
+    result?;
+    closed?;
+    Ok(())
+}
+
+/// Runs one command.
+async fn run(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std::error::Error>> {
     if let Some((from, to)) = command.strip_prefix("swipe_").and_then(swipe_points) {
         tv.swipe(from, to, Duration::from_millis(200)).await?;
-        tv.close().await?;
         return Ok(());
     }
     let key = key(command);
@@ -116,45 +125,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (None, "undislike") => tv.set_disliked(false).await?,
         (None, "shuffle") => tv.cycle_shuffle().await?,
         (None, "repeat") => tv.cycle_repeat().await?,
-        (None, "info") => info(&tv).await?,
+        (None, "info") => info(tv).await?,
         (None, "device_info") => println!(
             "{:#?}",
             tv.mrp()
                 .ok_or(ratv::Error::NotConnected(ratv::Protocol::Mrp))?
                 .device_info()
         ),
-        (None, "languages") => print_languages(&tv).await?,
-        (None, "subtitles_off") => subtitles_off(&tv).await?,
-        (None, "queue") => print_queue(&tv).await?,
+        (None, "languages") => print_languages(tv).await?,
+        (None, "subtitles_off") => subtitles_off(tv).await?,
+        (None, "queue") => print_queue(tv).await?,
         (None, "chapters") => {
-            for c in details(&tv, |n| !n.chapters.is_empty()).await?.chapters {
+            for c in details(tv, |n| !n.chapters.is_empty()).await?.chapters {
                 println!("{:?}\t{:?}\t{:?}", c.start, c.duration, c.title);
             }
         }
         (None, "next_chapter") => {
             // Chapters arrive shortly after connect.
-            details(&tv, |n| !n.chapters.is_empty()).await?;
+            details(tv, |n| !n.chapters.is_empty()).await?;
             tv.next_chapter().await?;
         }
         (None, "previous_chapter") => {
-            details(&tv, |n| !n.chapters.is_empty()).await?;
+            details(tv, |n| !n.chapters.is_empty()).await?;
             tv.previous_chapter().await?;
         }
         (None, "app_switcher") => tv.app_switcher().await?,
         (None, "context_menu") => tv.context_menu().await?,
         (None, "on") => tv.turn_on().await?,
         (None, "off") => tv.turn_off().await?,
-        (None, "watch") => watch(&tv).await?,
-        (None, "progress") => progress(&tv).await?,
-        (None, "volume") => print_volume(&tv, false).await?,
-        (None, "watch_volume") => print_volume(&tv, true).await?,
+        (None, "watch") => watch(tv).await?,
+        (None, "progress") => progress(tv).await?,
+        (None, "volume") => print_volume(tv, false).await?,
+        (None, "watch_volume") => print_volume(tv, true).await?,
         (None, "mute") => tv.set_muted(true).await?,
         (None, "unmute") => tv.set_muted(false).await?,
         (None, "text") => println!("{:?}", tv.text().await?),
         (None, "clear_text") => tv.clear_text().await?,
-        (None, _) => run_value(&tv, command).await?,
+        (None, _) => run_value(tv, command).await?,
     }
-    tv.close().await?;
     Ok(())
 }
 
@@ -174,6 +182,10 @@ async fn ask_siri(tv: &AppleTv, path: &str) -> Result<(), Box<dyn std::error::Er
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     for packet in packets {
         tick.tick().await;
+        if siri.ended() {
+            println!("the TV stopped recording");
+            break;
+        }
         siri.send(file.slice_ref(packet)).await?;
     }
     siri.finish().await?;
@@ -206,6 +218,7 @@ async fn ask_siri_pcm(
     let protocol = match siri {
         ratv::Siri::Companion(_) => "Companion",
         ratv::Siri::Mrp(_) => "MRP",
+        _ => "unknown",
     };
     println!("pressed ({protocol}), sending {} samples", samples.len());
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -238,9 +251,11 @@ async fn run_value(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std::error
     } else if let Some(v) = value("rate=") {
         tv.set_rating(v.parse()?).await?;
     } else if let Some(v) = value("ff=") {
-        scrub(tv, true, v.parse()?).await?;
+        let time = seconds(v)?;
+        scrub(tv, true, time).await?;
     } else if let Some(v) = value("rw=") {
-        scrub(tv, false, v.parse()?).await?;
+        let time = seconds(v)?;
+        scrub(tv, false, time).await?;
     } else if let Some(v) = value("shuffle=") {
         tv.set_shuffle(ShuffleMode::from_str_name(&capitalize(v)).ok_or("bad mode")?)
             .await?;
@@ -270,11 +285,12 @@ async fn run_input_value(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std:
     if let Some(v) = value("hold=") {
         let (k, s) = v.split_once(',').ok_or("expected hold=<key>,<s>")?;
         let k = key(k).ok_or("unknown key")?;
-        tv.hold(k, Duration::from_secs_f64(s.parse()?)).await?;
+        let time = seconds(s)?;
+        tv.hold(k, time).await?;
     } else if let Some(v) = value("key=") {
         let (k, s) = v.split_once(',').ok_or("expected key=<key>,<s>")?;
         let k = key(k).ok_or("unknown key")?;
-        let wait = Duration::from_secs_f64(s.parse()?);
+        let wait = seconds(s)?;
         if let Err(err) = tv.key(k, true).await {
             // The device may have the key down anyway.
             let _ = tv.key(k, false).await;
@@ -283,13 +299,17 @@ async fn run_input_value(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std:
         tokio::time::sleep(wait).await;
         tv.key(k, false).await?;
     } else if let Some(v) = value("ff_companion=") {
-        scrub_companion(tv, true, v.parse()?).await?;
+        let time = seconds(v)?;
+        scrub_companion(tv, true, time).await?;
     } else if let Some(v) = value("rw_companion=") {
-        scrub_companion(tv, false, v.parse()?).await?;
+        let time = seconds(v)?;
+        scrub_companion(tv, false, time).await?;
     } else if let Some(v) = value("ff_mrp=") {
-        scrub_mrp(tv, true, v.parse()?).await?;
+        let time = seconds(v)?;
+        scrub_mrp(tv, true, time).await?;
     } else if let Some(v) = value("rw_mrp=") {
-        scrub_mrp(tv, false, v.parse()?).await?;
+        let time = seconds(v)?;
+        scrub_mrp(tv, false, time).await?;
     } else if let Some(v) = value("double_tap=") {
         tv.double_tap(key(v).ok_or("unknown key")?).await?;
     } else if let Some(v) = value("tap=") {
@@ -359,14 +379,20 @@ async fn enable_language(
     Ok(())
 }
 
-/// Fast forwards, or rewinds, for `seconds`.
-async fn scrub(tv: &AppleTv, forward: bool, seconds: f64) -> Result<(), ratv::Error> {
+/// A time in seconds as a `Duration`. Fails if it is negative, not a number
+/// or too large.
+fn seconds(s: &str) -> Result<Duration, Box<dyn std::error::Error>> {
+    Ok(Duration::try_from_secs_f64(s.parse()?)?)
+}
+
+/// Fast forwards, or rewinds, for `time`.
+async fn scrub(tv: &AppleTv, forward: bool, time: Duration) -> Result<(), ratv::Error> {
     if forward {
         tv.begin_fast_forward().await?;
     } else {
         tv.begin_rewind().await?;
     }
-    tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+    tokio::time::sleep(time).await;
     if forward {
         tv.end_fast_forward().await
     } else {
@@ -374,8 +400,8 @@ async fn scrub(tv: &AppleTv, forward: bool, seconds: f64) -> Result<(), ratv::Er
     }
 }
 
-/// Fast forward or rewind for `seconds` with MRP commands.
-async fn scrub_mrp(tv: &AppleTv, forward: bool, seconds: f64) -> Result<(), ratv::Error> {
+/// Fast forward or rewind for `time` with MRP commands.
+async fn scrub_mrp(tv: &AppleTv, forward: bool, time: Duration) -> Result<(), ratv::Error> {
     let m = tv
         .mrp()
         .ok_or(ratv::Error::NotConnected(ratv::Protocol::Mrp))?;
@@ -385,12 +411,12 @@ async fn scrub_mrp(tv: &AppleTv, forward: bool, seconds: f64) -> Result<(), ratv
         (mrp::Command::BeginRewind, mrp::Command::EndRewind)
     };
     m.command(begin).await?;
-    tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+    tokio::time::sleep(time).await;
     m.command(end).await
 }
 
-/// Fast forward or rewind for `seconds` with Companion media controls.
-async fn scrub_companion(tv: &AppleTv, forward: bool, seconds: f64) -> Result<(), ratv::Error> {
+/// Fast forward or rewind for `time` with Companion media controls.
+async fn scrub_companion(tv: &AppleTv, forward: bool, time: Duration) -> Result<(), ratv::Error> {
     let c = tv
         .companion()
         .ok_or(ratv::Error::NotConnected(ratv::Protocol::Companion))?;
@@ -400,7 +426,7 @@ async fn scrub_companion(tv: &AppleTv, forward: bool, seconds: f64) -> Result<()
         (MediaControl::RewindBegin, MediaControl::RewindEnd)
     };
     c.media(begin).await?;
-    tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+    tokio::time::sleep(time).await;
     c.media(end).await
 }
 
@@ -587,8 +613,8 @@ async fn swipe(tv: &AppleTv, v: &str) -> Result<(), Box<dyn std::error::Error>> 
     let [x1, y1, x2, y2, ms] = n[..] else {
         return Err("expected swipe=<x1>,<y1>,<x2>,<y2>,<ms>".into());
     };
-    tv.swipe((x1, y1), (x2, y2), Duration::from_secs_f64(ms / 1000.0))
-        .await?;
+    let time = Duration::try_from_secs_f64(ms / 1000.0)?;
+    tv.swipe((x1, y1), (x2, y2), time).await?;
     Ok(())
 }
 

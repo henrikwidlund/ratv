@@ -21,16 +21,16 @@ pub(crate) const READ_CHUNK: usize = 4096;
 
 /// Writes and flushes all of `buf`. Fails with [`Error::Timeout`] if the
 /// device does not read it within `limit`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is the wrapper with a time limit"
+)]
 pub(crate) async fn write_all<W: AsyncWrite + Unpin>(
     w: &mut W,
     buf: &[u8],
     limit: Duration,
 ) -> Result<(), Error> {
     tokio::time::timeout(limit, async {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "this is the wrapper with a time limit"
-        )]
         w.write_all(buf).await?;
         w.flush().await
     })

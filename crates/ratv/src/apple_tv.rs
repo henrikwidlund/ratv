@@ -35,12 +35,38 @@ impl Drop for WakeClaim<'_> {
 
 /// Where the device's services listen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Endpoints {
     /// `_companion-link._tcp` address.
     pub companion: Option<SocketAddr>,
     /// `_airplay._tcp` address, used for MRP.
     pub airplay: Option<SocketAddr>,
 }
+
+impl Endpoints {
+    /// Endpoints with the Companion and the AirPlay address.
+    /// The Companion address comes first. To set the addresses by name,
+    /// start from `Endpoints::default()` and set the public fields.
+    #[must_use]
+    pub const fn new(companion: Option<SocketAddr>, airplay: Option<SocketAddr>) -> Self {
+        Self { companion, airplay }
+    }
+}
+
+/// Checks that code outside the crate cannot build [`Endpoints`] with a
+/// struct literal.
+///
+/// ```compile_fail
+/// let _ = ratv::Endpoints { companion: None, airplay: None };
+/// ```
+///
+/// The same values with [`Endpoints::new`] compile.
+///
+/// ```
+/// let _ = ratv::Endpoints::new(None, None);
+/// ```
+#[cfg(doctest)]
+struct EndpointsLiteral;
 
 #[cfg(feature = "discovery")]
 impl From<&crate::discovery::Device> for Endpoints {
@@ -294,6 +320,8 @@ impl Scrubs {
 /// command, they use another way to do the same, for example a key press.
 /// Shuffle and repeat calls fail with [`Error::NotListed`] instead. Without a
 /// command list, these calls send the command.
+/// The chapter calls seek to the chapter start when the command is not
+/// listed, also without a command list.
 /// [`set_playback_rate`](Self::set_playback_rate) sends only rates the app
 /// lists, and fails with [`Error::NotListed`] otherwise, also without a
 /// command list.
@@ -1504,7 +1532,9 @@ impl AppleTv {
         self.need_companion()?.tap(x, y).await
     }
 
-    /// Text of the focused text field. Needs Companion.
+    /// Text before the cursor of the focused text field. Needs Companion.
+    /// Do not call the text methods at the same time: each call starts the
+    /// text session again.
     pub async fn text(&self) -> Result<Option<String>, Error> {
         self.need_companion()?.text().await
     }
@@ -1512,19 +1542,21 @@ impl AppleTv {
     /// Replaces the text of the focused text field. Needs Companion. Fails with
     /// [`Error::NoTextField`] if no text field has focus. If it fails, for
     /// example with text that is too large ([`Error::is_too_large`]), the old
-    /// text stays.
+    /// text stays. See [`text`](Self::text) for calls at the same time.
     pub async fn set_text(&self, text: &str) -> Result<(), Error> {
         self.need_companion()?.set_text(text).await
     }
 
     /// Adds text at the cursor of the focused text field. Needs Companion. Fails with
     /// [`Error::NoTextField`] if no text field has focus.
+    /// See [`text`](Self::text) for calls at the same time.
     pub async fn append_text(&self, text: &str) -> Result<(), Error> {
         self.need_companion()?.append_text(text).await
     }
 
     /// Removes all text of the focused text field. Needs Companion. Fails with
     /// [`Error::NoTextField`] if no text field has focus.
+    /// See [`text`](Self::text) for calls at the same time.
     pub async fn clear_text(&self) -> Result<(), Error> {
         self.need_companion()?.clear_text().await
     }

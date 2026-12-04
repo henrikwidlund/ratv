@@ -47,12 +47,13 @@ const NO_LIMIT: &str = "// No limit:";
 
 /// Calls that wait for a value from the client or a fake when `.await`
 /// follows them. `(` means that arguments follow.
-const WAITS: [&str; 5] = [
+const WAITS: [&str; 6] = [
     ".recv()",
     ".changed()",
     ".wait_for(",
     ".closed()",
     ".closed_protocol()",
+    ".until(",
 ];
 
 /// Calls that take a time limit or a deadline as their first argument. A
@@ -515,6 +516,9 @@ fn bare_waits_are_found_in_each_form() {
     assert_eq!(count("rx.changed().await.unwrap();"), 1);
     assert_eq!(count("assert!(client.closed().await.is_none());"), 1);
     assert_eq!(count("tv.closed_protocol().await;"), 1);
+    assert_eq!(count("log.until(|l| l.done).await;"), 1);
+    assert_eq!(count("timeout(limit, self.until(done)).await"), 0);
+    assert_eq!(count("sleep_until(at).await;"), 0);
     assert_eq!(count("timeout(WAIT_LIMIT, client.closed()).await"), 0);
     assert_eq!(
         count("np.wait_for(|n| n.title.is_some()).await.unwrap();"),
