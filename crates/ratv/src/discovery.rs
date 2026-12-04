@@ -137,25 +137,15 @@ async fn run(
             break;
         }
         if now >= next_send {
-            // Ask again for anything still missing, otherwise repeat the first query.
-            let mut queries = collector.follow_up_queries();
-            let mut follow = queries.next();
-            loop {
-                let msg = follow.as_deref().unwrap_or(&initial);
-                for &target in &options.targets {
-                    match socket.send_to(msg, send_addr(options.bind, target)).await {
-                        Ok(_) => sent = true,
-                        Err(err) => {
-                            tracing::debug!(%err, %target, "mDNS send failed");
-                            send_err = Some(err);
-                        }
-                    }
-                }
-                follow = queries.next();
-                if follow.is_none() {
-                    break;
-                }
-            }
+            send_queries(
+                &socket,
+                options,
+                &initial,
+                &collector,
+                &mut sent,
+                &mut send_err,
+            )
+            .await;
             next_send = now + RESEND_INTERVAL;
         }
         let wait = deadline.min(next_send);
@@ -202,6 +192,37 @@ async fn run(
         "scan done"
     );
     Ok(devices)
+}
+
+/// Sends one round of queries to each target. Sets `sent` if a send works
+/// and stores the last send error in `send_err`.
+async fn send_queries(
+    socket: &UdpSocket,
+    options: &ScanOptions,
+    initial: &[u8],
+    collector: &Collector,
+    sent: &mut bool,
+    send_err: &mut Option<std::io::Error>,
+) {
+    // Ask again for anything still missing, otherwise repeat the first query.
+    let mut queries = collector.follow_up_queries();
+    let mut follow = queries.next();
+    loop {
+        let msg = follow.as_deref().unwrap_or(initial);
+        for &target in &options.targets {
+            match socket.send_to(msg, send_addr(options.bind, target)).await {
+                Ok(_) => *sent = true,
+                Err(err) => {
+                    tracing::debug!(%err, %target, "mDNS send failed");
+                    *send_err = Some(err);
+                }
+            }
+        }
+        follow = queries.next();
+        if follow.is_none() {
+            break;
+        }
+    }
 }
 
 /// Binds the UDP socket. An IPv6 socket bound to `[::]` also sends to IPv4

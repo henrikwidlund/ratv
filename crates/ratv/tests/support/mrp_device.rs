@@ -373,22 +373,7 @@ async fn data_stream(
             count_close(&mut s, true, &log).await;
             return;
         }
-        let (mut close, mut command) = (false, false);
-        while let Some(data) = ds.poll().unwrap() {
-            for env in frames(data) {
-                let env = env.unwrap();
-                if fault == Fault::CloseAtDeviceInfo && env.is::<proto::DeviceInfoMessage>() {
-                    close = true;
-                    continue;
-                }
-                close |=
-                    fault == Fault::DropData && env.is::<proto::ClientUpdatesConfigMessage>();
-                command |= env.is::<proto::SendCommandMessage>();
-                if let Some(out) = handle(&env, &log) {
-                    ds.send(&out);
-                }
-            }
-        }
+        let (close, command) = handle_frames(&mut ds, &log, fault);
         let pushed = log.lock().unwrap().push.take();
         if let Some(out) = pushed {
             ds.send(&out);
@@ -417,6 +402,27 @@ async fn data_stream(
             }
         }
     }
+}
+
+/// Answers each received frame. Returns `(close, command)`: `close` is set
+/// when `fault` asks to close, `command` when a `SEND_COMMAND` arrived.
+fn handle_frames(ds: &mut DataStream, log: &Arc<Watched<Log>>, fault: Fault) -> (bool, bool) {
+    let (mut close, mut command) = (false, false);
+    while let Some(data) = ds.poll().unwrap() {
+        for env in frames(data) {
+            let env = env.unwrap();
+            if fault == Fault::CloseAtDeviceInfo && env.is::<proto::DeviceInfoMessage>() {
+                close = true;
+                continue;
+            }
+            close |= fault == Fault::DropData && env.is::<proto::ClientUpdatesConfigMessage>();
+            command |= env.is::<proto::SendCommandMessage>();
+            if let Some(out) = handle(&env, log) {
+                ds.send(&out);
+            }
+        }
+    }
+    (close, command)
 }
 
 fn handle(env: &Envelope, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {

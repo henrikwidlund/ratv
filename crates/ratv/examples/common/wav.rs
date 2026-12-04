@@ -6,7 +6,7 @@ pub(crate) fn pcm(file: &[u8]) -> Result<&[u8], &'static str> {
         return Err("not a WAV file");
     }
     let mut pos = 12;
-    while let Some(header) = file.get(pos..).and_then(|rest| rest.first_chunk::<8>()) {
+    while let Some(header) = file.get(pos..).and_then(<[u8]>::first_chunk::<8>) {
         let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
         let body = pos + 8;
         let end = body.checked_add(len).ok_or("bad chunk size")?;

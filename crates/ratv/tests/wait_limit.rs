@@ -36,6 +36,7 @@
 //! fakes in `tests/support/watched.rs` are the same.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// The label of a limit that is not `WAIT_LIMIT`. A reason must follow it.
@@ -257,7 +258,7 @@ fn mod_files(file: &Path, module: &OutOfLine) -> Vec<PathBuf> {
     if let Some(path) = &module.path {
         return vec![dir.join(path)];
     }
-    let name = file.file_name().and_then(|n| n.to_str());
+    let name = file.file_name().and_then(OsStr::to_str);
     let dir = if matches!(name, Some("lib.rs" | "main.rs" | "mod.rs")) {
         dir.to_path_buf()
     } else {
