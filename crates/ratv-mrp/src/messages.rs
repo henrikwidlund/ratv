@@ -91,7 +91,8 @@ const fn command_with(command: Command, options: Option<CommandOptions>) -> Send
     }
 }
 
-/// Seeks to `position` seconds.
+/// Seeks to `position` seconds. A value that is not finite is sent as is, so
+/// check the value first.
 #[must_use]
 pub fn seek(position: f64) -> SendCommandMessage {
     command_with(
@@ -103,7 +104,8 @@ pub fn seek(position: f64) -> SendCommandMessage {
     )
 }
 
-/// Skips `seconds` forward, or backward if negative.
+/// Skips `seconds` forward, or backward if negative. NaN skips forward.
+/// A value that is not finite is sent as is, so check the value first.
 #[must_use]
 pub fn skip(seconds: f32) -> SendCommandMessage {
     let cmd = if seconds < 0.0 {
@@ -120,7 +122,8 @@ pub fn skip(seconds: f32) -> SendCommandMessage {
     )
 }
 
-/// Sets the playback rate, 1.0 is normal speed.
+/// Sets the playback rate, 1.0 is normal speed. A value that is not finite
+/// is sent as is, so check the value first.
 #[must_use]
 pub fn playback_rate(rate: f32) -> SendCommandMessage {
     command_with(
@@ -132,7 +135,8 @@ pub fn playback_rate(rate: f32) -> SendCommandMessage {
     )
 }
 
-/// Rates the current item. See `NowPlaying::rating_range`.
+/// Rates the current item. See `NowPlaying::rating_range`. A value that is
+/// not finite is sent as is, so check the value first.
 #[must_use]
 pub fn rate_track(rating: f32) -> SendCommandMessage {
     command_with(

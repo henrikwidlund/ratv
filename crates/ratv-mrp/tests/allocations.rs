@@ -6,11 +6,11 @@
 use std::hint::black_box;
 
 use allocation_counter::measure;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use ratv_mrp::proto::{
     Command, CommandInfo, ContentItem, ContentItemMetadata, LanguageOption, NowPlayingClient,
     NowPlayingInfo, PlaybackQueue, PlayerPath, SetNowPlayingClientMessage, SetStateMessage,
-    SupportedCommands,
+    SupportedCommands, UpdateContentItemMessage,
 };
 use ratv_mrp::{
     Envelope, NowPlaying, NowPlayingState, Payload, PlaybackState, SubtitleState, encode, frames,
@@ -160,6 +160,74 @@ fn now_playing_state_update() {
     let np = np.unwrap();
     assert_eq!(np.title.as_deref(), Some("Song"));
     assert_eq!(np.supported_rates, [-8.0, 8.0]);
+}
+
+#[test]
+fn item_with_known_info_data() {
+    let client = || NowPlayingClient {
+        bundle_identifier: Some("com.apple.TVMusic".into()),
+        display_name: Some("Music".into()),
+        ..Default::default()
+    };
+    let path = || PlayerPath {
+        client: Some(client()),
+        ..Default::default()
+    };
+    let item = |title: &str| ContentItem {
+        identifier: Some("item-1".into()),
+        metadata: Some(ContentItemMetadata {
+            title: Some(title.into()),
+            now_playing_info_data: Some(Bytes::from_static(b"info plist")),
+            purchase_info_data: Some(Bytes::from_static(b"not read")),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let queue = |title: &str| {
+        env(&SetStateMessage {
+            player_path: Some(path()),
+            playback_queue: Some(PlaybackQueue {
+                location: Some(0),
+                content_items: vec![item(title)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    let update = |title: &str| {
+        env(&UpdateContentItemMessage {
+            player_path: Some(path()),
+            content_items: vec![item(title)],
+        })
+    };
+    let mut state = NowPlayingState::new();
+    state
+        .apply(&env(&SetNowPlayingClientMessage {
+            client: Some(client()),
+        }))
+        .unwrap();
+    state.apply(&queue("Song 1")).unwrap();
+    // The first update sizes the merge buffer.
+    state.apply(&update("Song 2")).unwrap();
+    assert_eq!(state.now_playing().title.as_deref(), Some("Song 2"));
+    let pushed = queue("Song 3");
+    let updated = update("Song 4");
+    // The first decode moves the buffer to shared storage.
+    drop(pushed.payload::<SetStateMessage>());
+    drop(updated.payload::<UpdateContentItemMessage>());
+    let info = measure(|| {
+        black_box(state.apply(black_box(&pushed)).unwrap());
+    });
+    // The bundle id and the display name in the player path, the item list,
+    // the item id and the title. The info plist is known, so it is not copied.
+    assert!(info.count_total <= 5, "queue allocated {info:?}");
+    assert_eq!(state.now_playing().title.as_deref(), Some("Song 3"));
+    let info = measure(|| {
+        black_box(state.apply(black_box(&updated)).unwrap());
+    });
+    // As for the queue. The data that is not read is not copied.
+    assert!(info.count_total <= 5, "item update allocated {info:?}");
+    assert_eq!(state.now_playing().title.as_deref(), Some("Song 4"));
 }
 
 #[test]

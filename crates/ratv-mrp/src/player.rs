@@ -756,8 +756,10 @@ impl Player {
         if msg.playback_state_timestamp.is_some() {
             self.state_timestamp = msg.playback_state_timestamp;
         }
-        if msg.now_playing_info.is_some() {
-            self.info = msg.now_playing_info;
+        if let Some(mut info) = msg.now_playing_info {
+            // Not read, and it would keep the receive buffer in memory.
+            info.artwork_data_digest = None;
+            self.info = Some(info);
         }
         if let Some(c) = msg.supported_commands {
             self.commands = c.supported_commands;
@@ -780,16 +782,14 @@ impl Player {
             _ => false,
         };
         for item in &mut items {
-            // Images are only read with `artwork`, so do not keep them.
-            item.artwork_data = None;
-            for s in &mut item.sections {
-                s.artwork_data = None;
-            }
-            // Pushed queues often have no details. Keep the ones that are known.
-            if let Some(o) = old
+            let known = old
                 .iter_mut()
-                .find(|o| o.identifier.is_some() && o.identifier == item.identifier)
-            {
+                .find(|o| o.identifier.is_some() && o.identifier == item.identifier);
+            // Data that the state does not read is not kept.
+            strip(item);
+            own_info_data(item, known.as_deref());
+            // Pushed queues often have no details. Keep the ones that are known.
+            if let Some(o) = known {
                 keep_details(item, o);
             }
         }
@@ -805,7 +805,7 @@ impl Player {
     /// `scratch` is a buffer for the merge, kept between calls.
     fn update_items(&mut self, items: Vec<ContentItem>, scratch: &mut Vec<u8>) {
         let before = self.info_data().cloned();
-        for new in items {
+        for mut new in items {
             let Some(old) = self
                 .items
                 .iter_mut()
@@ -813,7 +813,12 @@ impl Player {
             else {
                 continue;
             };
-            if let Some(meta) = new.metadata {
+            // Data that the state does not read is not kept.
+            strip(&mut new);
+            if old.metadata.is_none() {
+                own_info_data(&mut new, None);
+            }
+            if let Some(mut meta) = new.metadata {
                 match &mut old.metadata {
                     // Protobuf merge keeps fields that are not set in the update.
                     Some(m) => {
@@ -821,8 +826,13 @@ impl Player {
                         if !meta.alternative_formats.is_empty() {
                             m.alternative_formats.clear();
                         }
+                        // Equal info plist bytes: the stored copy stays.
+                        if meta.now_playing_info_data == m.now_playing_info_data {
+                            meta.now_playing_info_data = None;
+                        }
                         scratch.clear();
                         meta.encode(scratch).unwrap_or_default();
+                        // The merge copies the bytes fields out of `scratch`.
                         m.merge(scratch.as_slice()).unwrap_or_default();
                     }
                     None => old.metadata = Some(meta),
@@ -1216,6 +1226,54 @@ pub fn four_cc(code: u32) -> String {
     code.to_be_bytes().iter().map(|&b| char::from(b)).collect()
 }
 
+/// Removes the data of `item` and its sections that the state does not read.
+///
+/// A decoded `Bytes` field is a slice of the receive buffer, so a stored
+/// field keeps the whole buffer in memory. Only the info plist of `item`
+/// itself stays, see [`own_info_data`].
+fn strip(item: &mut ContentItem) {
+    item.artwork_data = None;
+    item.data_artworks = Vec::new();
+    item.animated_artwork_preview_frames = Vec::new();
+    item.animated_artworks = Vec::new();
+    if let Some(token) = item.lyrics.as_mut().and_then(|l| l.token.as_mut()) {
+        token.user_data = None;
+    }
+    if let Some(m) = &mut item.metadata {
+        m.purchase_info_data = None;
+        m.app_metrics_data = None;
+        m.user_info_data = None;
+        m.device_specific_user_info_data = None;
+        m.collection_info_data = None;
+        m.current_playback_date_data = None;
+        m.artwork_url_templates_data = None;
+        m.transition_info_data = None;
+    }
+    for s in &mut item.sections {
+        strip(s);
+        if let Some(m) = &mut s.metadata {
+            m.now_playing_info_data = None;
+        }
+    }
+}
+
+/// Replaces the info plist of `item` with bytes that are not a slice of the
+/// receive buffer: the bytes of `known` if they are equal, else a copy.
+fn own_info_data(item: &mut ContentItem, known: Option<&ContentItem>) {
+    let Some(data) = item
+        .metadata
+        .as_mut()
+        .and_then(|m| m.now_playing_info_data.as_mut())
+    else {
+        return;
+    };
+    let known = known.and_then(|k| k.metadata.as_ref()?.now_playing_info_data.as_ref());
+    *data = match known {
+        Some(k) if k == data => k.clone(),
+        _ => bytes::Bytes::copy_from_slice(data),
+    };
+}
+
 /// Moves details that `new` lacks from `old`.
 fn keep_details(new: &mut ContentItem, old: &mut ContentItem) {
     if new.available_language_options.is_empty() {
@@ -1272,10 +1330,11 @@ fn copy_item(item: &ContentItem, np: &mut NowPlaying) {
         .collect();
     // Apps send only the start of each chapter.
     let end = finite(item.metadata.as_ref().and_then(|m| m.duration)).filter(|d| *d > 0.0);
-    let starts: Vec<_> = np.chapters.iter().map(|c| c.start).collect();
-    for (i, chapter) in np.chapters.iter_mut().enumerate() {
+    // From the last chapter to the first. `next` is the start of the chapter
+    // after `chapter`, or the end of the item.
+    let mut next = end;
+    for chapter in np.chapters.iter_mut().rev() {
         if chapter.duration.is_none() {
-            let next = starts.get(i + 1).copied().unwrap_or(end);
             // Not for starts out of order.
             chapter.duration = chapter
                 .start
@@ -1283,6 +1342,7 @@ fn copy_item(item: &ContentItem, np: &mut NowPlaying) {
                 .map(|(s, e)| e - s)
                 .filter(|d| *d >= 0.0);
         }
+        next = chapter.start;
     }
 }
 
@@ -2179,6 +2239,153 @@ mod tests {
             language_tag: Some(tag.into()),
             ..Default::default()
         }
+    }
+
+    /// Item `id` with a section and a value in each field that the state
+    /// does not read. `info` is the info plist of the item.
+    fn item_with_unused_data(id: &str, info: &'static [u8]) -> ContentItem {
+        let unused = || Some(bytes::Bytes::from_static(b"unused"));
+        let images = || {
+            vec![proto::DataArtwork {
+                image_data: unused(),
+                ..Default::default()
+            }]
+        };
+        let fill = |item: &mut ContentItem, info: &'static [u8]| {
+            item.artwork_data = unused();
+            item.data_artworks = images();
+            item.animated_artwork_preview_frames = images();
+            item.animated_artworks = vec![proto::AnimatedArtwork {
+                frames: images(),
+                ..Default::default()
+            }];
+            item.lyrics = Some(proto::LyricsItem {
+                token: Some(proto::LyricsToken {
+                    user_data: unused(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let m = item.metadata.as_mut().unwrap();
+            m.purchase_info_data = unused();
+            m.app_metrics_data = unused();
+            m.user_info_data = unused();
+            m.device_specific_user_info_data = unused();
+            m.collection_info_data = unused();
+            m.current_playback_date_data = unused();
+            m.artwork_url_templates_data = unused();
+            m.transition_info_data = unused();
+            m.now_playing_info_data = Some(bytes::Bytes::from_static(info));
+        };
+        let mut section = item("section", "Chapter");
+        fill(&mut section, b"section info");
+        let mut item = item(id, "Show");
+        fill(&mut item, info);
+        item.sections = vec![section];
+        item
+    }
+
+    /// Checks that `item` and its section hold none of the data that
+    /// `item_with_unused_data` adds, except the info plist of `item`.
+    fn assert_no_unused_data(item: &ContentItem) {
+        let section = &item.sections[0];
+        for i in [item, section] {
+            assert_eq!(i.artwork_data, None);
+            assert_eq!(i.data_artworks, []);
+            assert_eq!(i.animated_artwork_preview_frames, []);
+            assert_eq!(i.animated_artworks, []);
+            let token = i.lyrics.as_ref().unwrap().token.as_ref().unwrap();
+            assert_eq!(token.user_data, None);
+            let m = i.metadata.as_ref().unwrap();
+            let unused = [
+                &m.purchase_info_data,
+                &m.app_metrics_data,
+                &m.user_info_data,
+                &m.device_specific_user_info_data,
+                &m.collection_info_data,
+                &m.current_playback_date_data,
+                &m.artwork_url_templates_data,
+                &m.transition_info_data,
+            ];
+            assert_eq!(unused, [&None; 8]);
+        }
+        assert_eq!(
+            section.metadata.as_ref().unwrap().now_playing_info_data,
+            None
+        );
+    }
+
+    #[test]
+    fn stored_items_do_not_hold_the_receive_buffer() {
+        let queue = |item: ContentItem| SetStateMessage {
+            player_path: path("com.apple.TVMusic", None),
+            now_playing_info: Some(NowPlayingInfo {
+                artwork_data_digest: Some(bytes::Bytes::from_static(b"digest")),
+                ..Default::default()
+            }),
+            playback_queue: Some(PlaybackQueue {
+                location: Some(0),
+                content_items: vec![item],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let update = |item: ContentItem| UpdateContentItemMessage {
+            player_path: path("com.apple.TVMusic", None),
+            content_items: vec![item],
+        };
+        let stored = |s: &NowPlayingState| s.clients[0].players[0].items[0].clone();
+        // The stored info plist and true if it is a slice of the payload of `e`.
+        let info = |s: &NowPlayingState, e: &Envelope| {
+            let data = s.clients[0].players[0].info_data().unwrap().clone();
+            let buffer = e.payload_bytes().unwrap().as_ptr_range();
+            let inside = buffer.contains(&data.as_ptr());
+            (data, inside)
+        };
+        let mut s = NowPlayingState::new();
+        set_client(&mut s, "com.apple.TVMusic");
+
+        // A queue: the info plist is a copy.
+        let e = env(&queue(item_with_unused_data("a", b"info 1")));
+        s.apply(&e).unwrap();
+        assert_no_unused_data(&stored(&s));
+        let (first, inside) = info(&s, &e);
+        assert_eq!((&first[..], inside), (&b"info 1"[..], false));
+        let player = &s.clients[0].players[0];
+        assert_eq!(player.info.as_ref().unwrap().artwork_data_digest, None);
+
+        // The same info plist again: the stored bytes are used again.
+        s.apply(&env(&queue(item_with_unused_data("a", b"info 1"))))
+            .unwrap();
+        assert_no_unused_data(&stored(&s));
+        assert_eq!(
+            s.clients[0].players[0].info_data().unwrap().as_ptr(),
+            first.as_ptr()
+        );
+        s.apply(&env(&update(item_with_unused_data("a", b"info 1"))))
+            .unwrap();
+        assert_no_unused_data(&stored(&s));
+        assert_eq!(
+            s.clients[0].players[0].info_data().unwrap().as_ptr(),
+            first.as_ptr()
+        );
+
+        // An update with a new info plist.
+        let e = env(&update(item_with_unused_data("a", b"info 2")));
+        s.apply(&e).unwrap();
+        assert_no_unused_data(&stored(&s));
+        let (data, inside) = info(&s, &e);
+        assert_eq!((&data[..], inside), (&b"info 2"[..], false));
+
+        // An update for an item that has no metadata.
+        let mut bare = item("b", "Show");
+        bare.metadata = None;
+        s.apply(&env(&queue(bare))).unwrap();
+        let e = env(&update(item_with_unused_data("b", b"info 3")));
+        s.apply(&e).unwrap();
+        assert_no_unused_data(&stored(&s));
+        let (data, inside) = info(&s, &e);
+        assert_eq!((&data[..], inside), (&b"info 3"[..], false));
     }
 
     #[test]

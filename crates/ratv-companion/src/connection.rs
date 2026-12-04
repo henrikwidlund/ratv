@@ -68,7 +68,8 @@ impl Connection {
     }
 
     /// Turns on encryption with keys from the pair-verify secret.
-    /// All later frames in both directions are encrypted.
+    /// All later frames in both directions are encrypted. A received frame
+    /// with no payload is taken as plain text.
     pub fn enable_encryption(&mut self, secret: &SharedSecret) {
         let write = secret.derive(&[], WRITE_INFO);
         let read = secret.derive(&[], READ_INFO);
@@ -77,6 +78,7 @@ impl Connection {
 
     /// Turns on encryption with the keys of the device side.
     /// Use this to implement a fake device, for example in tests.
+    /// A received frame with no payload is taken as plain text.
     pub fn enable_device_encryption(&mut self, secret: &SharedSecret) {
         let write = secret.derive(&[], READ_INFO);
         let read = secret.derive(&[], WRITE_INFO);
@@ -102,6 +104,9 @@ impl Connection {
     }
 
     /// Returns the next complete frame, if any.
+    ///
+    /// A frame with no payload, for example `NO_OP`, is returned as it is,
+    /// also when encryption is on.
     pub fn poll_frame(&mut self) -> Result<Option<Frame>, Error> {
         if self.rx.len() < HEADER_LEN {
             return Ok(None);
@@ -117,7 +122,10 @@ impl Connection {
         }
         self.rx.advance(HEADER_LEN);
         let mut payload = self.rx.split_to(len);
-        if let Some(cipher) = &mut self.cipher {
+        // A frame with no payload has no tag.
+        if len != 0
+            && let Some(cipher) = &mut self.cipher
+        {
             let ct_len = len.checked_sub(TAG_LEN).ok_or(Error::FrameTooShort)?;
             let tag: [u8; TAG_LEN] = payload[ct_len..].try_into().expect("tag length");
             cipher.open_in_place(&hdr, &mut payload[..ct_len], &tag)?;
@@ -280,6 +288,24 @@ mod tests {
         client.enable_encryption(&test_secret());
         client.receive(&[8, 0, 0, 3, 1, 2, 3]);
         assert_eq!(client.poll_frame(), Err(Error::FrameTooShort));
+    }
+
+    #[test]
+    fn empty_frame_on_encrypted_link() {
+        let secret = test_secret();
+        let mut client = Connection::new();
+        client.enable_encryption(&secret);
+        let mut device = Connection::new();
+        device.enable_device_encryption(&secret);
+        client.receive(&header(FrameType::NO_OP, 0));
+        let f = client.poll_frame().unwrap().unwrap();
+        assert_eq!(f.ty, FrameType::NO_OP);
+        assert!(f.payload.is_empty());
+        // The empty frame does not use a nonce.
+        device.send(FrameType::E_OPACK, b"after");
+        client.receive(&device.take_transmit());
+        assert_eq!(&client.poll_frame().unwrap().unwrap().payload[..], b"after");
+        assert_eq!(client.poll_frame().unwrap(), None);
     }
 
     #[test]

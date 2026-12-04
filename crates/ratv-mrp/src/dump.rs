@@ -18,7 +18,9 @@ const MAX_STRING: usize = 128;
 /// `plist{...}` and other bytes as their length only, for example `bytes(120)`.
 /// Fixed 32-bit and 64-bit values are shown as `f32` and `f64`.
 /// Plist strings longer than 128 bytes are shown as their length, for example
-/// `string(300)`. Output stops with `...` after 256 fields and plist items.
+/// `string(300)`. Protobuf strings longer than 128 bytes are not shown as
+/// text: they are shown like other bytes, for example `bytes(300)`. Output
+/// stops with `...` after 256 fields and plist items.
 #[derive(Clone, Copy)]
 pub struct Fields<'a>(pub &'a [u8]);
 

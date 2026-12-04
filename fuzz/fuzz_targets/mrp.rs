@@ -5,7 +5,7 @@ use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use ratv_mrp::proto::Command;
 use ratv_mrp::{
-    Fields, NowPlayingState, PlaybackState, SubtitleState, VolumeState, artwork, frames,
+    Error, Fields, NowPlayingState, PlaybackState, SubtitleState, VolumeState, artwork, frames,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -16,6 +16,25 @@ fuzz_target!(|data: &[u8]| {
             return;
         };
         let _ = artwork(&env);
+        let _ = (
+            env.kind(),
+            env.identifier(),
+            env.timestamp(),
+            env.unique_identifier(),
+        );
+        // A device error comes with an error code that is not 0, and has
+        // the code and the text of the header.
+        let description = env.error_description().unwrap_or_default();
+        match env.error() {
+            Some(Error::Device {
+                code,
+                description: d,
+            }) => {
+                assert!(code != 0 && code == env.error_code() && d == description);
+            }
+            Some(e) => panic!("{e:?}"),
+            None => assert_eq!(env.error_code(), 0),
+        }
         let _ = env.payload_bytes().map(|b| Fields(b).to_string());
         if volume.apply(&env).is_ok() {
             // Levels that are not finite are not taken, so the same message
@@ -76,6 +95,12 @@ fuzz_target!(|data: &[u8]| {
             for p in [-5.0, 0.0, 59.5, 1e9] {
                 let next = first_start(np.chapter_index(p).map_or(0, |i| i + 1));
                 assert_eq!(next, np.next_chapter_start(p));
+                // The previous chapter start is a start more than 3 s before `p`.
+                let starts = || np.chapters.iter().filter_map(|c| c.start);
+                assert!(
+                    np.previous_chapter_start(p)
+                        .is_none_or(|s| s < p - 3.0 && starts().any(|c| c == s))
+                );
             }
             let _ = np.artwork_mime_type();
             assert!(
@@ -130,6 +155,11 @@ fuzz_target!(|data: &[u8]| {
                 np.rate.map(|r| np.is_playback_speed(r)),
             );
             let _ = state.player_without_item();
+            // The app in the snapshot is the active app. An item needs an
+            // active app.
+            let app = state.active_app();
+            assert!(np.app.as_deref().is_none_or(|a| Some(a) == app));
+            assert!(state.item_id().is_none() || app.is_some());
         }
     }
 });

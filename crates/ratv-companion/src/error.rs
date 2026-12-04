@@ -5,7 +5,7 @@ pub enum Error {
     /// Frame is larger than the configured limit.
     #[error("frame of {0} bytes exceeds limit")]
     FrameTooLarge(usize),
-    /// Encrypted frame is shorter than the authentication tag.
+    /// Encrypted frame with a payload is shorter than the authentication tag.
     #[error("encrypted frame too short")]
     FrameTooShort,
     /// Payload is not valid OPACK.
