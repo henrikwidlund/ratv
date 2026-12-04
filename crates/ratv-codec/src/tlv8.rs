@@ -2,6 +2,11 @@
 //!
 //! Values longer than 255 bytes are split into consecutive items with the same
 //! type. The decoder joins them again.
+//!
+//! The format has no end mark for a value. A value whose length is a multiple
+//! of 255 bytes (not 0) and a next item of the same type are read as one
+//! value. Put an item of another type, such as [`tag::SEPARATOR`], between
+//! them.
 
 use std::borrow::Cow;
 
@@ -38,6 +43,7 @@ pub enum Error {
 }
 
 /// Appends one item to `out`, splitting it into 255-byte fragments when needed.
+/// See the [module docs](self) for two items of the same type in a row.
 pub fn write(out: &mut Vec<u8>, ty: u8, value: &[u8]) {
     if value.is_empty() {
         out.extend_from_slice(&[ty, 0]);
@@ -100,6 +106,7 @@ pub struct Tlv8<'a> {
 
 impl<'a> Tlv8<'a> {
     /// Decodes a TLV8 message. Values borrow from `input` unless fragmented.
+    /// An item after a 255-byte item of the same type is joined to it.
     pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
         let mut items: Vec<(u8, Cow<'a, [u8]>)> = Vec::new();
         let mut pos = 0;

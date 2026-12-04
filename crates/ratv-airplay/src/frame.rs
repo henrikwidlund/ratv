@@ -3,7 +3,8 @@ use ratv_hap::cipher::{NonceLayout, SessionCipher, TAG_LEN};
 
 use crate::Error;
 
-/// Maximum plaintext per encrypted frame.
+/// Maximum plaintext per frame that [`FrameCipher::seal`] writes.
+/// [`FrameCipher::open`] accepts any 16-bit length.
 pub const BLOCK_LEN: usize = 1024;
 
 const LEN_SIZE: usize = 2;

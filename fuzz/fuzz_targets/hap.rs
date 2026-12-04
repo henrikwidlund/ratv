@@ -1,5 +1,9 @@
 //! HAP pairing messages from the device. They are read before the session
-//! is encrypted. The low two bits of the first byte select the mode:
+//! is encrypted. The first byte selects the mode. With bit 2 set, the rest
+//! is the content of the encrypted part of pair-setup M6: the target runs
+//! pair-setup against the accessory of the library and encrypts the content
+//! for the client, so the client reads it. With bit 2 clear, the low two
+//! bits select the mode:
 //!
 //! - 0 and 1: pair-setup M2, then the SRP step with a fixed PIN, then M4.
 //!   The next two bytes are the length of M2 (little-endian), and the bytes
@@ -8,11 +12,12 @@
 //! - 3: the rest is the content of the encrypted part of pair-verify M2.
 //!   The target encrypts it for the client, so the client reads it.
 //!
-//! A valid pair-setup M2 runs the SRP step, so these runs are slow.
+//! A valid pair-setup M2 runs the SRP step, so these runs are slow. Each
+//! run with bit 2 set runs the SRP step on both sides.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use ratv_hap::accessory::{TestRng, pair_verify_m2};
+use ratv_hap::accessory::{PairSetupServer, TestRng, pair_verify_m2};
 use ratv_hap::pair_setup::ClientIdentity;
 use ratv_hap::{Credentials, pair_setup, pair_verify};
 
@@ -25,7 +30,26 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let mut rng = TestRng(1);
-    if mode & 2 == 0 {
+    if mode & 4 != 0 {
+        let mut device = PairSetupServer::new(b"device", &[0x22; 32], "1234", [5; 16], &[0xBB; 32]);
+        let (m1, state) = pair_setup::start(false);
+        let m2 = device.handle(&m1).expect("M1 of the library");
+        let need_pin = state.handle_m2(&m2).expect("M2 of the library");
+        let (m3, state) = need_pin.submit_pin("1234", &mut rng).expect("valid M2");
+        let m4 = device.handle(&m3).expect("M3 of the library");
+        let verified = state.handle_m4(&m4).expect("M4 of the library");
+        let identity = ClientIdentity {
+            id: b"client",
+            metadata: None,
+        };
+        let (_, state) = verified.exchange(identity, &mut rng);
+        let m6 = device.pair_setup_m6(msg).expect("session key after M3");
+        // The keys are fixed, so an input can hold the signature of the
+        // device.
+        if let Ok(credentials) = state.handle_m6(&m6) {
+            assert_eq!(credentials.client_id(), b"client");
+        }
+    } else if mode & 2 == 0 {
         let Some((len, rest)) = msg.split_first_chunk::<2>() else {
             return;
         };

@@ -258,10 +258,16 @@ fn read_name(msg: &[u8], mut pos: usize) -> Result<(String, usize), Error> {
 }
 
 /// Builds a response message. Used by tests and fake responders.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Response {
     buf: Vec<u8>,
     count: u16,
+}
+
+impl Default for Response {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Response {
@@ -434,6 +440,13 @@ mod tests {
         assert_eq!(records[3].data, RData::A(Ipv4Addr::new(10, 0, 0, 2)));
         assert_eq!(records[4].data, RData::Aaaa(Ipv6Addr::LOCALHOST));
         assert_eq!(records[1].ttl, 120);
+    }
+
+    #[test]
+    fn default_response_is_an_empty_response() {
+        let msg = Response::default().finish();
+        assert_eq!(msg, Response::new().finish());
+        assert_eq!(parse(&msg).unwrap(), []);
     }
 
     #[test]

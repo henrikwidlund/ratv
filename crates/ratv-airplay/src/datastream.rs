@@ -12,7 +12,9 @@
 //!
 //! The payload of a `sync` message is a binary plist `{params: {data: ...}}`,
 //! where `data` holds length-prefixed MRP messages. Every `sync` is answered
-//! with an empty `rply` with the same sequence number.
+//! with an empty `rply` with the same sequence number. A received `rply` is
+//! skipped. A message of any other type is read like a `sync` message, but
+//! gets no reply.
 
 use core::fmt;
 
@@ -96,7 +98,8 @@ impl DataStream {
     }
 
     /// Next received MRP data (length-prefixed messages). Replies to `sync`
-    /// messages are queued for sending.
+    /// messages are queued for sending. Data is read from each message that
+    /// is not a `rply`.
     pub fn poll(&mut self) -> Result<Option<Bytes>, Error> {
         self.cipher.open(&mut self.rx, &mut self.plain)?;
         while self.plain.len() >= HEADER_LEN {

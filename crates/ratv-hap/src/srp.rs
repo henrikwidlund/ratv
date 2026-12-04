@@ -2,6 +2,7 @@
 //!
 //! Values that enter a hash are padded to the group size (384 bytes),
 //! except `S` in `K = H(S)`: Apple devices hash `S` without leading zero bytes.
+//! `g` in `H(N) xor H(g)` is also not padded: it is hashed as one byte.
 //! Modular arithmetic runs in constant time.
 
 use std::sync::LazyLock;

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 
@@ -265,6 +266,17 @@ const fn address_rank(a: Address) -> u8 {
 /// Longest follow-up query in bytes. Keeps the query in one UDP packet.
 const MAX_QUERY_LEN: usize = 1200;
 
+/// Most service instances that a collector keeps. The fuzz target `dns`
+/// has a copy of this.
+const MAX_INSTANCES: usize = 1024;
+
+/// Most hosts with an address that a collector keeps.
+const MAX_HOSTS: usize = 1024;
+
+/// Most addresses kept for one host. The fuzz target `dns` has a copy of
+/// this.
+const MAX_ADDRESSES: usize = 16;
+
 /// Adds a question for a missing record.
 fn add_question(q: &mut dns::Query, name: &str, ty: RecordType) {
     // The instance label can contain dots, so it is written as one label.
@@ -288,6 +300,10 @@ struct Instance {
 }
 
 /// Collects records from mDNS responses and groups them into devices.
+///
+/// Keeps at most 1024 service instances, 1024 hosts with an address and 16
+/// addresses for each host. Records for a new instance, host or address
+/// past a limit are ignored.
 #[derive(Debug, Default)]
 pub struct Collector {
     instances: HashMap<String, Instance>,
@@ -325,7 +341,7 @@ impl Collector {
                 continue;
             }
             match record.data {
-                RData::Ptr(instance) if record.ty == RecordType::PTR => {
+                RData::Ptr(instance) => {
                     if ServiceKind::split(&instance).is_some() {
                         self.instance(&instance, source);
                     }
@@ -334,11 +350,14 @@ impl Collector {
                 RData::Srv { .. } | RData::Txt(_) if ServiceKind::split(&record.name).is_none() => {
                 }
                 RData::Srv { port, target } => {
-                    let entry = self.instance(&record.name, source);
-                    entry.srv = Some((port, target.to_ascii_lowercase()));
+                    if let Some(entry) = self.instance(&record.name, source) {
+                        entry.srv = Some((port, target.to_ascii_lowercase()));
+                    }
                 }
                 RData::Txt(data) => {
-                    self.instance(&record.name, source).txt = Some(Txt::parse(data));
+                    if let Some(entry) = self.instance(&record.name, source) {
+                        entry.txt = Some(Txt::parse(data));
+                    }
                 }
                 RData::A(ip) => self.address(&record.name, IpAddr::V4(ip).into()),
                 // An IPv4-mapped address counts as IPv4.
@@ -346,37 +365,53 @@ impl Collector {
                     let ip = IpAddr::V6(ip).to_canonical();
                     self.address(&record.name, Address::scoped(ip, scope_id));
                 }
-                _ => {}
+                RData::Other => {}
             }
         }
         Ok(())
     }
 
-    fn instance(&mut self, name: &str, source: Option<Address>) -> &mut Instance {
-        let entry = self.instances.entry(name.to_ascii_lowercase()).or_default();
+    /// Returns the instance `name` and adds it when it is not known. None
+    /// for a new instance when [`MAX_INSTANCES`] are known.
+    fn instance(&mut self, name: &str, source: Option<Address>) -> Option<&mut Instance> {
+        let full = self.instances.len() >= MAX_INSTANCES;
+        let entry = match self.instances.entry(name.to_ascii_lowercase()) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(_) if full => return None,
+            Entry::Vacant(e) => e.insert(Instance::default()),
+        };
         if entry.name.is_empty() {
             name.clone_into(&mut entry.name);
         }
         entry.source = entry.source.or(source);
-        entry
+        Some(entry)
     }
 
     /// Adds `addr` to `host`. A known scope id replaces 0 for the same IP,
     /// and an address with scope id 0 is not added when the IP is known.
-    /// Addresses that are not [`usable`] are left out.
+    /// Addresses that are not [`usable`] are left out. A new host is not
+    /// added when [`MAX_HOSTS`] are known, and a new address is not added
+    /// when the host has [`MAX_ADDRESSES`].
     fn address(&mut self, host: &str, addr: Address) {
         if !usable(addr.ip) {
             return;
         }
-        let list = self.addresses.entry(host.to_ascii_lowercase()).or_default();
+        let full = self.addresses.len() >= MAX_HOSTS;
+        let list = match self.addresses.entry(host.to_ascii_lowercase()) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(_) if full => return,
+            Entry::Vacant(e) => e.insert(Vec::new()),
+        };
         let mut same_ip = list.iter_mut().filter(|a| a.ip == addr.ip);
-        if addr.scope_id == 0 {
-            if same_ip.next().is_none() {
-                list.push(addr);
-            }
+        let known = if addr.scope_id == 0 {
+            same_ip.next().is_some()
         } else if let Some(a) = same_ip.find(|a| a.scope_id == 0 || a.scope_id == addr.scope_id) {
             a.scope_id = addr.scope_id;
+            true
         } else {
+            false
+        };
+        if !known && list.len() < MAX_ADDRESSES {
             list.push(addr);
         }
     }
@@ -410,6 +445,9 @@ impl Collector {
     }
 
     /// True when at least one service was found and no records are missing.
+    /// When the host limit is reached, a service whose host was not kept
+    /// stays incomplete, unless [`add`](Self::add) got a source address
+    /// that can be used for it.
     #[must_use]
     pub fn is_complete(&self) -> bool {
         !self.instances.is_empty() && self.missing().next().is_none()
@@ -489,6 +527,8 @@ impl Collector {
                         addresses.push(src);
                     }
                     addresses.sort_by_key(|a| address_rank(*a));
+                    // With the source, the list can be one over the limit.
+                    addresses.truncate(MAX_ADDRESSES);
                     devices.push(Device {
                         host: host.clone(),
                         addresses,
@@ -777,9 +817,9 @@ mod tests {
         let question_len = 11 + 21 + 4;
         let fit = (MAX_QUERY_LEN - 12) / question_len;
 
-        // SRV and TXT are missing for each instance. The large case has
-        // more missing records than a `u16` question count can hold.
-        for instances in [100, 40_000] {
+        // SRV and TXT are missing for each instance. The large case fills
+        // the collector.
+        for instances in [100, MAX_INSTANCES] {
             let c = collector(instances);
             let missing = instances * 2;
             assert_eq!(c.missing().count(), missing);
@@ -807,6 +847,128 @@ mod tests {
         assert_eq!(questions(&queries[0]), 6);
         assert_eq!(c.missing().count(), 6);
         assert_eq!(dns::parse(&queries[0]).unwrap(), []);
+    }
+
+    #[test]
+    fn instances_past_the_limit_are_ignored() {
+        let name = |i: usize| format!("Room {i:05}._airplay._tcp.local");
+        let count = MAX_INSTANCES + 100;
+        let mut c = Collector::new();
+        // 100 PTR records per response keep each response small.
+        for start in (0..count).step_by(100) {
+            let mut r = Response::new();
+            for i in start..count.min(start + 100) {
+                r.ptr("_airplay._tcp.local", &name(i));
+            }
+            c.add(&r.finish(), None).unwrap();
+        }
+        assert_eq!(c.instances.len(), MAX_INSTANCES);
+        assert_eq!(c.missing().count(), MAX_INSTANCES * 2);
+
+        // SRV and TXT of a new instance are ignored. A known instance
+        // still takes them.
+        let mut r = Response::new();
+        r.srv(&name(MAX_INSTANCES), 7000, HOST)
+            .txt(&name(MAX_INSTANCES), &[])
+            .srv(&name(0), 7000, HOST)
+            .txt(&name(0), &[]);
+        c.add(&r.finish(), None).unwrap();
+        assert_eq!(c.instances.len(), MAX_INSTANCES);
+        let devices = c.devices();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].services.len(), 1);
+        assert_eq!(devices[0].name(), "Room 00000");
+    }
+
+    #[test]
+    fn hosts_past_the_limit_are_ignored() {
+        let host = |i: usize| format!("host-{i}.local");
+        let count = MAX_HOSTS + 100;
+        let mut c = Collector::new();
+        for start in (0..count).step_by(100) {
+            let mut r = Response::new();
+            for i in start..count.min(start + 100) {
+                r.a(&host(i), Ipv4Addr::new(10, 0, 0, 1));
+            }
+            c.add(&r.finish(), None).unwrap();
+        }
+        assert_eq!(c.addresses.len(), MAX_HOSTS);
+        assert!(c.addresses.contains_key(&host(0)));
+        assert!(!c.addresses.contains_key(&host(MAX_HOSTS)));
+
+        // A known host still takes a new address.
+        let mut r = Response::new();
+        r.a(&host(0), Ipv4Addr::new(10, 0, 0, 2));
+        c.add(&r.finish(), None).unwrap();
+        assert_eq!(c.addresses[&host(0)].len(), 2);
+
+        // A service on a host that is not kept is complete with a source:
+        // no A question, and the source is the address.
+        let source: SocketAddr = "10.0.0.9:5353".parse().unwrap();
+        let mut r = Response::new();
+        r.srv(CL, 49153, "new-host.local")
+            .txt(CL, &[])
+            .a("new-host.local", Ipv4Addr::new(10, 0, 0, 3));
+        c.add(&r.finish(), Some(source)).unwrap();
+        assert_eq!(c.addresses.len(), MAX_HOSTS);
+        assert!(c.missing().all(|(_, ty)| ty != RecordType::A));
+        assert!(c.is_complete());
+        let devices = c.complete_devices();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].host, "new-host.local");
+        assert_eq!(devices[0].addresses, [Address::from(source.ip())]);
+
+        // Without a source, the A question stays and the service is not
+        // complete.
+        let mut r = Response::new();
+        r.srv(AP, 7000, "other-host.local")
+            .txt(AP, &[])
+            .a("other-host.local", Ipv4Addr::new(10, 0, 0, 4));
+        c.add(&r.finish(), None).unwrap();
+        assert_eq!(c.addresses.len(), MAX_HOSTS);
+        let missing: Vec<_> = c.missing().collect();
+        assert_eq!(missing, [("other-host.local", RecordType::A)]);
+        assert!(!c.is_complete());
+        let devices = c.complete_devices();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].host, "new-host.local");
+        assert_eq!(c.devices().len(), 2);
+    }
+
+    #[test]
+    fn addresses_past_the_limit_are_ignored() {
+        let ll = |i: u16| Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, i);
+        let limit = u16::try_from(MAX_ADDRESSES).unwrap();
+        let host = HOST.to_ascii_lowercase();
+        // Link-local addresses from an IPv4 packet have no scope id.
+        let mut r = Response::new();
+        r.srv(CL, 49153, HOST).txt(CL, &[]);
+        for i in 1..=limit + 4 {
+            r.aaaa(HOST, ll(i));
+        }
+        let mut c = Collector::new();
+        c.add(&r.finish(), Some("10.0.0.2:5353".parse().unwrap()))
+            .unwrap();
+        let first: Vec<Address> = (1..=limit).map(|i| IpAddr::V6(ll(i)).into()).collect();
+        assert_eq!(c.addresses[&host], first);
+
+        // The source is added, and the device has no more addresses than
+        // the limit.
+        let d = &c.devices()[0];
+        assert_eq!(d.addresses.len(), MAX_ADDRESSES);
+        assert_eq!(d.addresses[0].to_string(), "10.0.0.2");
+        assert_eq!(d.addresses[1..], first[..MAX_ADDRESSES - 1]);
+
+        // A scope id for a known address is still stored. The address
+        // past the limit stays out.
+        let mut r = Response::new();
+        r.aaaa(HOST, ll(1)).aaaa(HOST, ll(limit + 4));
+        let src = SocketAddr::V6(SocketAddrV6::new(ll(1), MDNS_PORT, 0, 5));
+        c.add(&r.finish(), Some(src)).unwrap();
+        let list = &c.addresses[&host];
+        assert_eq!(list.len(), MAX_ADDRESSES);
+        assert_eq!(list[0].scope_id, 5);
+        assert!(list.iter().all(|a| a.ip != IpAddr::V6(ll(limit + 4))));
     }
 
     #[test]

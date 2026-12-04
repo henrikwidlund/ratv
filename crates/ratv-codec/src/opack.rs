@@ -263,6 +263,9 @@ pub struct Encoder<'b> {
     out: &'b mut Vec<u8>,
     // Byte ranges in `out` of values in the object table.
     objects: Table<(usize, usize)>,
+    // Values written in the open container. Only in debug builds.
+    #[cfg(debug_assertions)]
+    values: usize,
 }
 
 impl<'b> Encoder<'b> {
@@ -271,17 +274,34 @@ impl<'b> Encoder<'b> {
         Self {
             out,
             objects: Table::new((0, 0)),
+            #[cfg(debug_assertions)]
+            values: 0,
+        }
+    }
+
+    /// Counts one written value. Does nothing in release builds.
+    #[inline]
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(clippy::unused_self, clippy::needless_pass_by_ref_mut)
+    )]
+    const fn count(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.values += 1;
         }
     }
 
     /// Writes `null`.
     pub fn null(&mut self) -> &mut Self {
+        self.count();
         self.out.push(0x04);
         self
     }
 
     /// Writes a boolean.
     pub fn bool(&mut self, v: bool) -> &mut Self {
+        self.count();
         self.out.push(if v { 0x01 } else { 0x02 });
         self
     }
@@ -291,6 +311,7 @@ impl<'b> Encoder<'b> {
     /// Then the value is the same for signed and unsigned readers.
     /// Negative values keep their 64-bit pattern.
     pub fn int(&mut self, v: i64) -> &mut Self {
+        self.count();
         if (0..0x28).contains(&v) {
             self.out.push(0x08 + v.cast_unsigned() as u8);
             return self;
@@ -316,6 +337,7 @@ impl<'b> Encoder<'b> {
     /// # Panics
     /// Panics if `width` is not 1, 2, 4 or 8.
     pub fn sized_int(&mut self, v: u64, width: usize) -> &mut Self {
+        self.count();
         let tag = match width {
             1 => 0x30,
             2 => 0x31,
@@ -332,6 +354,7 @@ impl<'b> Encoder<'b> {
 
     /// Writes a 64-bit float.
     pub fn float(&mut self, v: f64) -> &mut Self {
+        self.count();
         let start = self.out.len();
         self.out.push(0x36);
         self.out.extend_from_slice(&v.to_le_bytes());
@@ -341,6 +364,7 @@ impl<'b> Encoder<'b> {
 
     /// Writes an absolute time in seconds since 2001-01-01 UTC.
     pub fn date(&mut self, v: f64) -> &mut Self {
+        self.count();
         let start = self.out.len();
         self.out.push(0x06);
         self.out.extend_from_slice(&v.to_le_bytes());
@@ -350,6 +374,7 @@ impl<'b> Encoder<'b> {
 
     /// Writes a UUID.
     pub fn uuid(&mut self, v: &[u8; 16]) -> &mut Self {
+        self.count();
         let start = self.out.len();
         self.out.push(0x05);
         self.out.extend_from_slice(v);
@@ -359,6 +384,7 @@ impl<'b> Encoder<'b> {
 
     /// Writes a string.
     pub fn str(&mut self, v: &str) -> &mut Self {
+        self.count();
         let start = self.out.len();
         self.sized(v.as_bytes(), 0x40, 0x61, [1, 2, 3, 4]);
         self.track(start);
@@ -367,6 +393,7 @@ impl<'b> Encoder<'b> {
 
     /// Writes raw bytes.
     pub fn data(&mut self, v: &[u8]) -> &mut Self {
+        self.count();
         let start = self.out.len();
         self.sized(v, 0x70, 0x91, [1, 2, 4, 8]);
         self.track(start);
@@ -374,13 +401,19 @@ impl<'b> Encoder<'b> {
     }
 
     /// Writes an array of `len` items. `f` must write exactly `len` values.
+    ///
+    /// # Panics
+    /// Panics in debug builds if `f` writes another number of values.
     pub fn array(&mut self, len: usize, f: impl FnOnce(&mut Self)) -> &mut Self {
-        self.container(0xD0, len, f)
+        self.container(0xD0, len, 1, f)
     }
 
     /// Writes a dictionary of `len` entries. `f` must write `len` key/value pairs.
+    ///
+    /// # Panics
+    /// Panics in debug builds if `f` writes another number of values.
     pub fn dict(&mut self, len: usize, f: impl FnOnce(&mut Self)) -> &mut Self {
-        self.container(0xE0, len, f)
+        self.container(0xE0, len, 2, f)
     }
 
     /// Writes any [`Value`].
@@ -407,9 +440,30 @@ impl<'b> Encoder<'b> {
         }
     }
 
-    fn container(&mut self, base: u8, len: usize, f: impl FnOnce(&mut Self)) -> &mut Self {
+    /// `f` must write `per_item` values for each of the `len` items. This is
+    /// checked in debug builds only.
+    #[cfg_attr(not(debug_assertions), expect(unused_variables))]
+    fn container(
+        &mut self,
+        base: u8,
+        len: usize,
+        per_item: usize,
+        f: impl FnOnce(&mut Self),
+    ) -> &mut Self {
+        self.count();
         self.out.push(base + len.min(ENDLESS) as u8);
+        #[cfg(debug_assertions)]
+        let outer = std::mem::take(&mut self.values);
         f(self);
+        #[cfg(debug_assertions)]
+        {
+            debug_assert_eq!(
+                self.values,
+                len.saturating_mul(per_item),
+                "values written in the container"
+            );
+            self.values = outer;
+        }
         if len >= ENDLESS {
             self.out.push(TERMINATOR);
         }
@@ -827,6 +881,40 @@ mod tests {
     }
 
     #[test]
+    fn container_value_count_is_right() {
+        // Nested containers count as one value each.
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(2, |e| {
+            e.str("a").array(3, |e| {
+                e.null().bool(true).dict(0, |_| {});
+            });
+            e.int(1).sized_int(1, 2);
+        });
+        assert_eq!(out, hex("e24161d30401e009310100"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "values written in the container")]
+    fn dict_with_a_missing_value_panics() {
+        Encoder::new(&mut Vec::new()).dict(2, |e| {
+            e.str("a").int(1).str("b");
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "values written in the container")]
+    fn array_with_an_extra_value_panics() {
+        Encoder::new(&mut Vec::new()).array(1, |e| {
+            e.array(1, |e| {
+                e.int(1);
+            });
+            e.int(2);
+        });
+    }
+
+    #[test]
     fn u64_max_roundtrip() {
         let v = Value::Int(u64::MAX.cast_signed());
         let out = enc(&v);
@@ -1055,7 +1143,7 @@ mod tests {
         // linear search (20 values) and the hash set (40 values).
         for (count, copy) in [(20u8, 18u8), (40, 35)] {
             let mut out = Vec::new();
-            Encoder::new(&mut out).array(usize::from(count) + 2, |e| {
+            Encoder::new(&mut out).array(usize::from(count), |e| {
                 for i in 0..count {
                     e.str(&format!("s{i}"));
                 }

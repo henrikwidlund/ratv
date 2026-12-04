@@ -424,6 +424,7 @@ pub fn decode(data: &[u8]) -> Result<Value<'_>, Error> {
     };
     let mut budget = Budget {
         values: MAX_VALUES,
+        slots: MAX_VALUES,
         string_bytes: data
             .len()
             .saturating_mul(STRING_BYTES_PER_INPUT_BYTE)
@@ -447,10 +448,21 @@ pub fn resolve<'v, 'a>(objects: &'v [Value<'a>], v: &'v Value<'a>) -> Option<&'v
 /// Work that one decode call can still do.
 struct Budget {
     values: usize,
+    /// Container capacity that can still be reserved before the items are
+    /// read.
+    slots: usize,
     string_bytes: usize,
 }
 
 impl Budget {
+    /// Capacity to reserve for a container of `len` items. A container that
+    /// gets less than `len` grows while its items are read.
+    fn capacity(&mut self, len: usize) -> usize {
+        let cap = len.min(self.slots);
+        self.slots -= cap;
+        cap
+    }
+
     /// Counts `len` input bytes of one string.
     fn string(&mut self, len: usize) -> Result<(), Error> {
         self.string_bytes = self
@@ -525,7 +537,7 @@ impl<'a> Reader<'a> {
                     pos,
                     len.checked_mul(self.ref_size).ok_or(Error::UnexpectedEof)?,
                 )?;
-                let mut items = Vec::with_capacity(len.min(budget.values));
+                let mut items = Vec::with_capacity(budget.capacity(len));
                 for r in refs.chunks_exact(self.ref_size) {
                     items.push(self.value(read_uint(r), depth, budget)?);
                 }
@@ -537,7 +549,7 @@ impl<'a> Reader<'a> {
                 let size = len.checked_mul(self.ref_size).ok_or(Error::UnexpectedEof)?;
                 let refs = self.bytes(pos, size.checked_mul(2).ok_or(Error::UnexpectedEof)?)?;
                 let (keys, values) = refs.split_at(size);
-                let mut entries = Vec::with_capacity(len.min(budget.values));
+                let mut entries = Vec::with_capacity(budget.capacity(len));
                 for (k, v) in keys
                     .chunks_exact(self.ref_size)
                     .zip(values.chunks_exact(self.ref_size))

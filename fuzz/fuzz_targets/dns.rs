@@ -96,12 +96,17 @@ fuzz_target!(|data: &[u8]| {
         }
         // A complete device always has an address.
         assert!(c.complete_devices().iter().all(|d| !d.addresses.is_empty()));
-        for device in c.devices().iter().chain(&c.complete_devices()) {
+        let devices = c.devices();
+        // Same value as `MAX_INSTANCES` in crates/ratv-discovery/src/collector.rs.
+        assert!(devices.iter().map(|d| d.services.len()).sum::<usize>() <= 1024);
+        for device in devices.iter().chain(&c.complete_devices()) {
             let _ = (device.name(), device.model(), device.identifier());
             let _ = device.is_apple_tv();
             assert_eq!(device.identifiers().next(), device.identifier());
             let _ = device.socket_addr(ServiceKind::Companion);
             let addrs = &device.addresses;
+            // Same value as `MAX_ADDRESSES` in crates/ratv-discovery/src/collector.rs.
+            assert!(addrs.len() <= 16);
             for (i, a) in addrs.iter().enumerate() {
                 let _ = (a.socket_addr(1), a.to_string());
                 // IPv4-mapped addresses are stored as IPv4.

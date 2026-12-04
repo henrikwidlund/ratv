@@ -58,6 +58,8 @@ pub struct DataStreamSetup<'a> {
     /// Random UUID, upper case.
     pub client_uuid: &'a str,
     /// Random seed. Also used in [`keys::data_stream`](crate::keys::data_stream).
+    /// A seed above `i64::MAX` is sent as a negative 8-byte plist integer.
+    /// The key salt always uses the unsigned decimal form.
     pub seed: u64,
 }
 
@@ -221,12 +223,6 @@ impl Session {
     }
 }
 
-/// Checks the status and returns the decoded plist body.
-fn plist_body(resp: &Message) -> Result<Value<'static>, Error> {
-    check(resp)?;
-    Ok(bplist::decode(&resp.body())?.into_owned())
-}
-
 /// Returns an error unless the response status is 200.
 pub fn check(resp: &Message) -> Result<(), Error> {
     match resp.status() {
@@ -238,7 +234,10 @@ pub fn check(resp: &Message) -> Result<(), Error> {
 
 /// Event port from the [`Session::setup_events`] response.
 pub fn event_port(resp: &Message) -> Result<u16, Error> {
-    plist_body(resp)?
+    check(resp)?;
+    let body = resp.body();
+    let plist = bplist::decode(&body)?;
+    plist
         .get("eventPort")
         .and_then(Value::as_u64)
         .and_then(|p| u16::try_from(p).ok())
@@ -247,8 +246,10 @@ pub fn event_port(resp: &Message) -> Result<u16, Error> {
 
 /// Data port and stream id from the [`Session::setup_data_stream`] response.
 pub fn data_stream_port(resp: &Message) -> Result<(u16, Option<u64>), Error> {
-    let body = plist_body(resp)?;
-    let stream = body
+    check(resp)?;
+    let body = resp.body();
+    let plist = bplist::decode(&body)?;
+    let stream = plist
         .get("streams")
         .and_then(Value::as_array)
         .and_then(<[_]>::first)

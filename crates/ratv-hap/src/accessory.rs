@@ -154,17 +154,35 @@ impl PairSetupServer {
         let own_ltpk = self.ltpk();
         let info = [&x[..], &self.id, &own_ltpk].concat();
         let signature = self.signing.sign(&info).to_bytes();
-        let mut sub = Writer::new()
+        let sub = Writer::new()
             .item(tag::IDENTIFIER, &self.id)
             .item(tag::PUBLIC_KEY, &own_ltpk)
             .item(tag::SIGNATURE, &signature)
             .finish();
-        seal_message(&enc_key, label::PS_MSG06, &mut sub);
-        Ok(Writer::new()
-            .byte(tag::STATE, 6)
-            .item(tag::ENCRYPTED_DATA, &sub)
-            .finish())
+        Ok(sealed_m6(&enc_key, sub))
     }
+
+    /// Builds a pair-setup M6. The encrypted part holds `sub` as it is, so a
+    /// test can send any content in it. None before a valid M3, which gives
+    /// the session key.
+    #[must_use]
+    pub fn pair_setup_m6(&self, sub: &[u8]) -> Option<Vec<u8>> {
+        let enc_key: [u8; 32] = hkdf_sha512(
+            label::PAIR_SETUP_ENCRYPT_SALT,
+            label::PAIR_SETUP_ENCRYPT_INFO,
+            self.key.as_ref()?,
+        );
+        Some(sealed_m6(&enc_key, sub.to_vec()))
+    }
+}
+
+/// Builds a pair-setup M6 with `sub` as the content of the encrypted part.
+fn sealed_m6(enc_key: &[u8; 32], mut sub: Vec<u8>) -> Vec<u8> {
+    seal_message(enc_key, label::PS_MSG06, &mut sub);
+    Writer::new()
+        .byte(tag::STATE, 6)
+        .item(tag::ENCRYPTED_DATA, &sub)
+        .finish()
 }
 
 /// Accessory side of pair-verify.
@@ -417,6 +435,43 @@ mod tests {
         let last = m6.len() - 1;
         m6[last] ^= 1;
         assert_eq!(st.handle_m6(&m6).unwrap_err(), Error::Decrypt);
+    }
+
+    /// Runs pair-setup up to M5. Returns the client state that waits for M6.
+    fn awaiting_m6(server: &mut PairSetupServer, rng: &mut TestRng) -> pair_setup::AwaitingM6 {
+        let (m1, st) = pair_setup::start(false);
+        let st = st.handle_m2(&server.handle(&m1).unwrap()).unwrap();
+        let (m3, st) = st.submit_pin("1234", rng).unwrap();
+        let verified = st.handle_m4(&server.handle(&m3).unwrap()).unwrap();
+        let identity = ClientIdentity {
+            id: b"c",
+            metadata: None,
+        };
+        verified.exchange(identity, rng).1
+    }
+
+    #[test]
+    fn pair_setup_m6_holds_the_given_content() {
+        let mut rng = TestRng(10);
+        let mut server = server();
+        // No session key before M3.
+        assert_eq!(server.pair_setup_m6(&[]), None);
+
+        // The client can open the message and reads the content.
+        let st = awaiting_m6(&mut server, &mut rng);
+        let m6 = server.pair_setup_m6(&[]).unwrap();
+        assert_eq!(
+            st.handle_m6(&m6).unwrap_err(),
+            Error::MissingField(tag::IDENTIFIER)
+        );
+        let st = awaiting_m6(&mut server, &mut rng);
+        let sub = Writer::new()
+            .item(tag::IDENTIFIER, DEVICE_ID)
+            .item(tag::PUBLIC_KEY, &server.ltpk())
+            .item(tag::SIGNATURE, &[0; 64])
+            .finish();
+        let m6 = server.pair_setup_m6(&sub).unwrap();
+        assert_eq!(st.handle_m6(&m6).unwrap_err(), Error::BadSignature);
     }
 
     #[test]

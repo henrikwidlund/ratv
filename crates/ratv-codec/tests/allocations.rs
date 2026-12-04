@@ -145,3 +145,42 @@ fn bplist() {
         black_box(bplist::decode(black_box(&bytes)).unwrap());
     });
 }
+
+/// Plist with one container that holds `len` references to itself.
+/// `marker` is `0xA0` for an array and `0xD0` for a dictionary.
+fn bplist_self_reference(marker: u8, len: u32) -> Vec<u8> {
+    let refs = len as usize * if marker == 0xD0 { 2 } else { 1 };
+    let mut data = b"bplist00".to_vec();
+    data.extend_from_slice(&[marker | 0xF, 0x12]);
+    data.extend_from_slice(&len.to_be_bytes());
+    data.resize(data.len() + refs, 0);
+    let table = data.len() as u64;
+    // The offset table: the container is object 0, at offset 8.
+    data.push(8);
+    let mut trailer = [0u8; 32];
+    trailer[6] = 1;
+    trailer[7] = 1;
+    trailer[15] = 1;
+    trailer[24..].copy_from_slice(&table.to_be_bytes());
+    data.extend_from_slice(&trailer);
+    data
+}
+
+#[test]
+fn bplist_container_capacity_is_limited() {
+    let item = size_of::<bplist::Value<'_>>();
+    let entry = size_of::<(Cow<'_, str>, bplist::Value<'_>)>();
+    for (marker, size) in [(0xA0, item), (0xD0, entry)] {
+        // Each nesting level reads the same container again.
+        let data = bplist_self_reference(marker, 90_000);
+        let mut result = None;
+        let info = measure(|| result = Some(bplist::decode(black_box(&data))));
+        assert_eq!(result, Some(Err(bplist::Error::TooDeep)));
+        // All levels together reserve at most `MAX_VALUES` items.
+        let max = (bplist::MAX_VALUES * size) as u64;
+        assert!(
+            info.bytes_total <= max,
+            "marker {marker:#x} allocated {info:?}, expected at most {max} bytes"
+        );
+    }
+}
