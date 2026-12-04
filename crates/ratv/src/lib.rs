@@ -125,7 +125,7 @@ const fn finite(value: f64, argument: Argument) -> Result<f64, Error> {
 }
 
 #[cfg(all(doctest, feature = "companion", feature = "mrp", feature = "discovery"))]
-#[doc = include_str!("../../../README.md")]
+#[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 pub use ratv_hap::{Credentials, ExposeSecret, SecretString};
 

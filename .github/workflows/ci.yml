@@ -54,7 +54,7 @@ jobs:
       - name: Checks per feature
         shell: bash
         run: |
-          for f in "" companion mrp discovery companion,mrp mrp,opus; do
+          for f in "" companion mrp discovery companion,mrp mrp,opus companion,mrp,discovery; do
             echo "::group::features '$f'"
             cargo clippy --locked -p ratv --no-default-features --features "$f" --all-targets
             # Without dev-dependencies, which turn on more tokio and ratv-hap features.
@@ -109,11 +109,13 @@ jobs:
       - name: Run tests
         run: cargo test --locked --workspace --all-features --no-fail-fast
 
-      # The tests above turn on sensitive-logs. This checks that the logs hide
-      # personal data without it. The logs are the same on each system.
-      - name: Run log tests without sensitive-logs
+      # The tests above turn on all features. This runs the tests of ratv with
+      # the default features. The log tests then check that the logs hide
+      # personal data without sensitive-logs. The logs are the same on each
+      # system.
+      - name: Run tests with default features
         if: matrix.name == 'linux x64'
-        run: cargo test --locked -p ratv --test logs
+        run: cargo test --locked -p ratv
 
   msrv:
     name: Minimum Rust version

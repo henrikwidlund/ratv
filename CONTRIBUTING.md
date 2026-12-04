@@ -54,7 +54,7 @@ Describe breaking changes in the PR and explain why they are needed.
     cargo fmt --all --check
     RUSTFLAGS="-D warnings" cargo clippy --locked --workspace --all-targets --all-features
     cargo test --locked --workspace --all-features --no-fail-fast
-    cargo test --locked -p ratv --test logs
+    cargo test --locked -p ratv
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
     cargo deny check
     cargo deny --manifest-path fuzz/Cargo.toml check
@@ -63,7 +63,7 @@ Describe breaking changes in the PR and explain why they are needed.
     cargo run --locked -p proto-gen && git diff --exit-code crates/ratv-mrp/src/generated.rs crates/ratv-mrp/src/payloads.rs
     cargo fmt --manifest-path fuzz/Cargo.toml --check
     RUSTFLAGS="-D warnings" cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets
-    for f in "" companion mrp discovery companion,mrp mrp,opus; do
+    for f in "" companion mrp discovery companion,mrp mrp,opus companion,mrp,discovery; do
       RUSTFLAGS="-D warnings" cargo clippy --locked -p ratv --no-default-features --features "$f" --all-targets
       RUSTFLAGS="-D warnings" cargo check --locked -p ratv --no-default-features --features "$f"
       cargo test --locked -p ratv --no-default-features --features "$f" --doc
@@ -117,6 +117,9 @@ CI runs the build, tests and checks for each PR. They must pass.
 
 If CI fails, fix your changes or ask for help.
 
+The workflow `.github/workflows/fuzz.yml` runs each fuzz target for 60 s
+one time each week.
+
 ## PR Feedback
 
 Maintainers and community members review PRs. Community feedback is valued. At least one maintainer reviews every PR before merge.
@@ -126,7 +129,8 @@ Be clear and explicit in your feedback. Be patient with people who do not unders
 ## Release
 
 The workflow `.github/workflows/release.yml` runs when a tag like `v1.2.3`
-is pushed. It checks that the tag commit is on `main`, checks the crate
+is pushed. It checks that the tag commit is on `main` and that the CI
+workflow passed for it on `main`, checks the crate
 versions and `CHANGELOG.md`, and builds the crates with
 `cargo publish --dry-run`. Then it publishes the crates to crates.io without a
 build (`--no-verify`), so that no build code runs while the token is set.
@@ -145,7 +149,8 @@ Steps for each release:
    commit the changed `Cargo.lock` and `fuzz/Cargo.lock` too. CI uses
    `--locked`.
 3. Merge these changes to `main` and wait until CI passes.
-4. Tag the merged commit on `main` and push the tag:
+4. Tag the merged commit on `main` and push the tag. CI must have passed
+   for this commit, so tag the last commit of the push or merge:
    `git tag vX.Y.Z <commit>` and `git push origin vX.Y.Z`.
    Push one tag at a time. GitHub cancels a waiting release run when a newer
    one starts to wait. If a tag run shows as canceled, run it again.
@@ -159,8 +164,9 @@ Setup for the first release:
 1. On GitHub, create the environment `release` with a deployment tag rule
    `v*`.
 2. Do release steps 1 to 3. In the same change, replace the git dependency
-   in the "Install" section of `README.md` with the crates.io version, for
-   example `ratv = "0.1"`. The README is part of the published crate.
+   in the "Install" section of `crates/ratv/README.md` with the crates.io
+   version, for example `ratv = "0.1"`. The README is part of the published
+   crate. `README.md` in the repository root is a symlink to it.
 3. From a clean checkout of that commit on `main`, publish the first version
    of each crate by hand with a crates.io API token. Trusted publishing works
    only for crates that are already on crates.io. Do not store the token with

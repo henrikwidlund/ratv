@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-readme = "../../README.md"
+readme = "README.md"
 keywords = ["apple-tv", "airplay", "companion", "remote", "homekit"]
 categories = ["network-programming", "api-bindings"]
 
@@ -16,6 +16,7 @@ companion = [
     "dep:bytes",
     "dep:getrandom",
     "dep:rand_core",
+    "dep:ratv-codec",
     "dep:ratv-companion",
     "dep:socket2",
     "dep:tracing",
@@ -56,12 +57,10 @@ socket2 = { version = "0.6.5", features = ["all"], optional = true }
 [dev-dependencies]
 ratv-codec.workspace = true
 ratv-hap = { workspace = true, features = ["accessory"] }
-ratv-companion.workspace = true
 tokio = { version = "1.50", features = ["full", "test-util"] }
 ed25519-dalek.workspace = true
 allocation-counter.workspace = true
 prost.workspace = true
-tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [[example]]
