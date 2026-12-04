@@ -101,7 +101,12 @@ async fn session() {
         Error::CommandFailed { send_error, .. } => assert_eq!(send_error, 1),
         other => panic!("unexpected {other}"),
     }
-    match client.command(Command::NextTrack).await.unwrap_err() {
+    let err = client.command(Command::NextTrack).await.unwrap_err();
+    assert_eq!(
+        err.mrp_device_code(),
+        Some(mrp::ErrorCodes::UnsupportedOperation as i32)
+    );
+    match err {
         Error::Mrp(ratv_mrp::Error::Device { code, .. }) => assert_eq!(code, 6),
         other => panic!("unexpected {other}"),
     }

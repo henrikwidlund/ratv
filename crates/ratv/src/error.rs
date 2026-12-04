@@ -467,6 +467,21 @@ impl Error {
         }
     }
 
+    /// The code of an MRP device error, see
+    /// [`ErrorCodes`](crate::mrp::ErrorCodes). `None` for every other error.
+    /// Compare it with a code as `i32`, for example
+    /// `ErrorCodes::CouldNotFindNowPlayingClient as i32`.
+    /// The code can be a value that `ErrorCodes` does not have, for example
+    /// after a failed voice input registration.
+    #[cfg(feature = "mrp")]
+    #[must_use]
+    pub const fn mrp_device_code(&self) -> Option<i32> {
+        match self {
+            Self::Mrp(ratv_mrp::Error::Device { code, .. }) => Some(*code),
+            _ => None,
+        }
+    }
+
     /// True if a Companion message was too large. From a call on an open
     /// connection: our message, for example a very long text or URL. Nothing was
     /// sent and the connection stays open. From `closed`: a frame from the device.
@@ -724,6 +739,27 @@ mod tests {
             assert!(failed.is_rejected());
             assert!(Error::Airplay(ratv_airplay::Error::Status(403)).is_rejected());
         }
+    }
+
+    #[cfg(feature = "mrp")]
+    #[test]
+    fn mrp_device_code() {
+        let code = ratv_mrp::proto::ErrorCodes::CouldNotFindNowPlayingClient as i32;
+        let device = ratv_mrp::Error::Device {
+            code,
+            description: String::new(),
+        };
+        assert_eq!(Error::Mrp(device).mrp_device_code(), Some(code));
+        assert_eq!(
+            Error::Mrp(ratv_mrp::Error::Truncated).mrp_device_code(),
+            None
+        );
+        let failed = Error::CommandFailed {
+            send_error: 0,
+            handler_status: 35,
+        };
+        assert_eq!(failed.mrp_device_code(), None);
+        assert_eq!(Error::Disconnected.mrp_device_code(), None);
     }
 
     #[test]

@@ -98,6 +98,9 @@ First release, version 0.1.0.
 - `Error::is_not_reading` is true when the device does not read what is
   sent (`SendTimeout` or `QueueFull`), also as the cause of a failed
   pairing step.
+- `Error::mrp_device_code` gives the code of an MRP device error, and
+  `mrp::ErrorCodes` names the codes, for example
+  `CouldNotFindNowPlayingClient` from `artwork` when no app plays.
 - Pairing fails with `Error::InvalidArgument(Argument::Name)` if
   `PairOptions::name` has a control character.
 - `MediaControlFlags::is_empty`, and `NowPlaying::known_duration` (MRP and

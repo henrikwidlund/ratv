@@ -80,7 +80,7 @@ impl Envelope {
             .and_then(|b| str::from_utf8(b).ok())
     }
 
-    /// `ErrorCode` value, 0 for no error.
+    /// Usually an [`ErrorCodes`](crate::proto::ErrorCodes) value, 0 for no error.
     #[must_use]
     pub const fn error_code(&self) -> i32 {
         self.error_code

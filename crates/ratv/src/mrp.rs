@@ -30,7 +30,7 @@ use bytes::{Bytes, BytesMut};
 #[cfg(feature = "sensitive-logs")]
 use ratv_mrp::Fields;
 pub use ratv_mrp::hid::Button;
-pub use ratv_mrp::proto::{AudioFormat, Command, LanguageOption};
+pub use ratv_mrp::proto::{AudioFormat, Command, ErrorCodes, LanguageOption};
 pub use ratv_mrp::proto::{
     audio_tier::Enum as AudioTier, repeat_mode::Enum as RepeatMode,
     shuffle_mode::Enum as ShuffleMode,
@@ -1036,6 +1036,10 @@ impl Client {
     ///
     /// Right after connect the device may not answer with an image yet.
     /// Wait until [`NowPlaying::artwork_id`] is set, and fetch again when it changes.
+    ///
+    /// When no app plays, the device can answer with
+    /// [`ErrorCodes::CouldNotFindNowPlayingClient`], see
+    /// [`Error::mrp_device_code`].
     pub async fn artwork(&self, width: u32, height: u32) -> Result<Option<Artwork>, Error> {
         // The device keeps the aspect ratio for -1.
         let size = |v: u32| if v == 0 { -1.0 } else { f64::from(v) };

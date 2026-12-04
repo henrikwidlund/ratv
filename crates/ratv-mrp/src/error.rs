@@ -28,7 +28,7 @@ pub enum Error {
     /// The device returned an error code.
     #[error("device error {code}: {description:?}")]
     Device {
-        /// `ErrorCode` value.
+        /// Usually an [`ErrorCodes`](crate::proto::ErrorCodes) value.
         code: i32,
         /// Error text, may be empty.
         description: String,
