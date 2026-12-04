@@ -1222,6 +1222,75 @@ async fn volume_uses_uid_of_last_device_info() {
     device.log.assert_closes(3).await;
 }
 
+/// After a device info with another output device UID, the client asks for
+/// the level, the mute state and the capabilities of that UID. The same UID
+/// and a missing UID cause no query.
+#[tokio::test]
+async fn volume_asked_again_after_uid_change() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    let mut volume = client.volume();
+    let wait_level = async |volume: &mut tokio::sync::watch::Receiver<mrp::Volume>, level| {
+        tokio::time::timeout(WAIT_LIMIT, volume.wait_for(|v| v.level == Some(level)))
+            .await
+            .unwrap()
+            .unwrap();
+    };
+    wait_level(&mut volume, 0.3).await;
+    // The three queries for each UID, in the order they are sent.
+    let queries = |uids: &[&str]| -> Vec<(&str, String)> {
+        let kinds = ["level", "muted", "capabilities"];
+        uids.iter()
+            .flat_map(|uid| kinds.map(|kind| (kind, (*uid).to_owned())))
+            .collect()
+    };
+    device.log.wait(|l| l.volume_queries.len() == 3).await;
+    assert_eq!(
+        device.log.lock().unwrap().volume_queries,
+        queries(&["UID-1"])
+    );
+
+    // The device joins a group.
+    let mut messages = client.messages();
+    let mut info = proto::DeviceInfoMessage {
+        name: "Fake TV".into(),
+        device_uid: Some("UID-1".into()),
+        cluster_id: Some("GROUP-1".into()),
+        ..Default::default()
+    };
+    push_device_info(&client, &device.log, &mut messages, &info).await;
+    device.log.wait(|l| l.volume_queries.len() == 6).await;
+    wait_level(&mut volume, 0.45).await;
+
+    // The same UID again. A query would reach the fake before the mute
+    // message, because the task sends it first.
+    push_device_info(&client, &device.log, &mut messages, &info).await;
+    client.set_muted(true).await.unwrap();
+    device.log.wait(|l| l.volume_uids.len() == 1).await;
+    assert_eq!(
+        device.log.lock().unwrap().volume_queries,
+        queries(&["UID-1", "GROUP-1"])
+    );
+
+    // No UID, then the UID of the device: one query, for that UID.
+    info.cluster_id = None;
+    info.device_uid = None;
+    push_device_info(&client, &device.log, &mut messages, &info).await;
+    info.device_uid = Some("UID-1".into());
+    push_device_info(&client, &device.log, &mut messages, &info).await;
+    device.log.wait(|l| l.volume_queries.len() == 9).await;
+    wait_level(&mut volume, 0.3).await;
+    client.set_muted(false).await.unwrap();
+    device.log.wait(|l| l.volume_uids.len() == 2).await;
+    assert_eq!(
+        device.log.lock().unwrap().volume_queries,
+        queries(&["UID-1", "GROUP-1", "UID-1"])
+    );
+    drop(volume);
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
 /// Makes the fake device send `info`, and waits until the client has
 /// applied it.
 async fn push_device_info(

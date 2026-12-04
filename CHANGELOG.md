@@ -115,7 +115,8 @@ First release, version 0.1.0.
   needs a wildcard arm.
 - `ratv_mrp::Error` implements `Clone`, `PartialEq` and `Eq`.
 - `mrp::Client::set_volume` and `set_muted` use the output device id of
-  the last device info that the device sent.
+  the last device info that the device sent. When that id changes to
+  another id, the client asks the device for the volume again.
 - An empty frame on an encrypted Companion connection is accepted.
 - `ratv_discovery::Collector` keeps at most 1024 instances, 1024 hosts and
   16 addresses for each host. More entries are ignored.

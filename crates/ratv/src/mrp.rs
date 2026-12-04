@@ -48,6 +48,7 @@ use tokio::time::Instant;
 use tracing::{Instrument, Span};
 
 use ratv_airplay::Channel;
+use ratv_airplay::datastream::DataStream;
 use ratv_airplay::http::Message;
 use ratv_airplay::rtsp::{self, Session};
 use ratv_codec::opack::Encoder;
@@ -560,14 +561,15 @@ impl Shared {
     }
 
     /// Stores the output device UID if it differs from the stored one.
-    fn set_output_uid(&self, uid: Option<&str>) {
+    /// True if it differed.
+    fn set_output_uid(&self, uid: Option<&str>) -> bool {
         {
             let mut cur = self
                 .output_uid
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if cur.as_deref() == uid {
-                return;
+                return false;
             }
             match (cur.as_mut(), uid) {
                 // Keeps the buffer of the stored UID.
@@ -577,7 +579,20 @@ impl Shared {
         }
         // Logged after the lock is released.
         tracing::debug!("output device UID changed");
+        true
     }
+}
+
+/// Encodes the volume queries for the output device `uid`. The replies
+/// update the volume state.
+fn encode_volume_queries(uid: &str, out: &mut BytesMut) {
+    encode(&messages::get_volume(uid), Some("3"), out);
+    encode(&messages::get_volume_muted(uid), Some("4"), out);
+    encode(
+        &messages::get_volume_control_capabilities(uid),
+        Some("5"),
+        out,
+    );
 }
 
 /// Formats a request identifier without allocating.
@@ -682,15 +697,9 @@ impl Client {
             Some("2"),
             &mut out,
         );
-        // Initial volume. The replies update the volume state.
+        // Initial volume.
         if let Some(uid) = state.volume.output_device_uid() {
-            encode(&messages::get_volume(uid), Some("3"), &mut out);
-            encode(&messages::get_volume_muted(uid), Some("4"), &mut out);
-            encode(
-                &messages::get_volume_control_capabilities(uid),
-                Some("5"),
-                &mut out,
-            );
+            encode_volume_queries(uid, &mut out);
         }
         conns.stream.send(&out);
 
@@ -757,6 +766,12 @@ impl Client {
 
     /// Volume and mute state. Updated by the background task. After the
     /// connection closes, the receiver keeps the last value and closes.
+    ///
+    /// When the output device UID changes to another UID, for example when
+    /// the device joins or leaves a group, the task asks the device for the
+    /// volume again.
+    /// Until the answer arrives, the level, mute state and capabilities are
+    /// those of the old output device.
     #[must_use]
     pub fn volume(&self) -> watch::Receiver<Volume> {
         self.inner.volume.clone()
@@ -1361,6 +1376,9 @@ struct State {
     now_playing_changed: bool,
     /// Volume changed since the last `publish`.
     volume_changed: bool,
+    /// The output device UID changed to another UID, and the volume was not
+    /// asked for it yet.
+    volume_query: bool,
 }
 
 impl State {
@@ -1379,6 +1397,7 @@ impl State {
             item_requested: None,
             now_playing_changed: false,
             volume_changed: false,
+            volume_query: false,
         }
     }
 
@@ -1407,11 +1426,15 @@ impl State {
     }
 
     /// Like [`apply`](Self::apply). After a device info message, also
-    /// stores the output device UID in `shared`.
+    /// stores the output device UID in `shared`. A change to another UID
+    /// sets `volume_query`. A change to no UID clears it.
     fn apply_shared(&mut self, env: &Envelope, shared: &Shared) {
         self.apply(env);
         if env.is::<proto::DeviceInfoMessage>() {
-            shared.set_output_uid(self.volume.output_device_uid());
+            let uid = self.volume.output_device_uid();
+            if shared.set_output_uid(uid) {
+                self.volume_query = uid.is_some();
+            }
         }
     }
 
@@ -1448,6 +1471,36 @@ impl State {
         }
         self.item_requested = Some((bundle_id.to_owned(), player_id.to_owned()));
         true
+    }
+
+    /// Sends the requests that the last state changes need. `buf` is a
+    /// work buffer.
+    fn send_requests(&mut self, stream: &mut DataStream, buf: &mut BytesMut) {
+        // Pushed items often lack languages, chapters and next items.
+        if self.item_changed() {
+            buf.clear();
+            encode(
+                &messages::playback_queue_details(QUEUE_LENGTH),
+                Some("details"),
+                buf,
+            );
+            stream.send(buf);
+        }
+        // A new connection gets no item for a paused player in the background.
+        // Also asked later, when the active player has no item.
+        if self.item_missing() {
+            buf.clear();
+            encode(&messages::playback_queue_item(), Some("item"), buf);
+            stream.send(buf);
+        }
+        // The volume state still has the values of the old output device.
+        if std::mem::take(&mut self.volume_query)
+            && let Some(uid) = self.volume.output_device_uid()
+        {
+            buf.clear();
+            encode_volume_queries(uid, buf);
+            stream.send(buf);
+        }
     }
 
     /// Publishes what changed since the last call.
@@ -1570,23 +1623,7 @@ async fn run_inner(
     let mut unanswered: Option<Instant> = None;
 
     loop {
-        // Pushed items often lack languages, chapters and next items.
-        if state.item_changed() {
-            details.clear();
-            encode(
-                &messages::playback_queue_details(QUEUE_LENGTH),
-                Some("details"),
-                &mut details,
-            );
-            conns.stream.send(&details);
-        }
-        // A new connection gets no item for a paused player in the background.
-        // Also asked later, when the active player has no item.
-        if state.item_missing() {
-            details.clear();
-            encode(&messages::playback_queue_item(), Some("item"), &mut details);
-            conns.stream.send(&details);
-        }
+        state.send_requests(&mut conns.stream, &mut details);
         if conns.stream.has_transmit() {
             let bytes = conns.stream.take_transmit();
             tcp::write_all(&mut conns.data, &bytes, conns.write_timeout).await?;

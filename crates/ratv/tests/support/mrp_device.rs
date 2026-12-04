@@ -48,6 +48,9 @@ struct Log {
     volume: Option<f32>,
     /// Output device UID of each set volume and mute message.
     volume_uids: Vec<String>,
+    /// Kind and output device UID of each volume query. The UID is empty
+    /// for a query without one.
+    volume_queries: Vec<(&'static str, String)>,
     event_acks: usize,
     feedback: usize,
     teardown: bool,
@@ -750,15 +753,40 @@ fn handle_volume(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> O
     }
     if env.is::<proto::GetVolumeMessage>() {
         let r: proto::GetVolumeMessage = env.payload().unwrap();
-        assert_eq!(r.output_device_uid.as_deref(), Some("UID-1"));
-        let result = proto::GetVolumeResultMessage { volume: Some(0.3) };
+        // Another output device has another level.
+        let volume = if r.output_device_uid.as_deref() == Some("UID-1") {
+            0.3
+        } else {
+            0.45
+        };
+        log.lock()
+            .unwrap()
+            .volume_queries
+            .push(("level", r.output_device_uid.unwrap_or_default()));
+        let result = proto::GetVolumeResultMessage {
+            volume: Some(volume),
+        };
         return Some(mrp(&result, id, 0));
     }
     if env.is::<proto::GetVolumeMutedMessage>() {
+        let r: proto::GetVolumeMutedMessage = env.payload().unwrap();
+        log.lock()
+            .unwrap()
+            .volume_queries
+            .push(("muted", r.output_device_uid.unwrap_or_default()));
         let result = proto::GetVolumeMutedResultMessage {
             is_muted: Some(false),
         };
         return Some(mrp(&result, id, 0));
+    }
+    if env.is::<proto::GetVolumeControlCapabilitiesMessage>() {
+        // Not answered.
+        let r: proto::GetVolumeControlCapabilitiesMessage = env.payload().unwrap();
+        log.lock()
+            .unwrap()
+            .volume_queries
+            .push(("capabilities", r.output_device_uid.unwrap_or_default()));
+        return None;
     }
     if env.is::<proto::SetVolumeMutedMessage>() {
         let m: proto::SetVolumeMutedMessage = env.payload().unwrap();
