@@ -76,6 +76,10 @@ name = "item_probe"
 required-features = ["mrp"]
 
 [[example]]
+name = "refresh_probe"
+required-features = ["companion", "mrp", "discovery"]
+
+[[example]]
 name = "voice_probe"
 required-features = ["companion", "mrp", "discovery"]
 
