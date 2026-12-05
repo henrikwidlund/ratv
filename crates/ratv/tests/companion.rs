@@ -1618,6 +1618,7 @@ async fn state_read_when_connecting() {
 #[tokio::test]
 async fn refresh_reads_state_again() {
     let (client, log) = connect().await;
+    assert!(client.refresh_checks_connection());
     let mut events = client.events();
     assert_eq!(client.media_controls(), Some(MediaControlFlags(0x103)));
     assert_eq!(
@@ -1722,6 +1723,90 @@ async fn refresh_no_answer_fails() {
     log.lock().unwrap().no_now_playing = true;
     let err = client.refresh().await.unwrap_err();
     assert!(matches!(err, Error::NoAnswer(_)), "{err}");
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// Connects to a fake device that does not answer the now playing fetch.
+/// `timeout` is the limit of each request after the connect.
+async fn connect_no_now_playing(mut log: Log, timeout: Duration) -> (companion::Client, Fake) {
+    let (creds, controller) = pair().await;
+    log.no_now_playing = true;
+    let log = Fake::new(log);
+    let addr = listen(controller, log.clone()).await;
+    let mut options = no_now_playing_options();
+    options.timeout = timeout;
+    let client = companion::Client::connect(addr, &creds, &options)
+        .await
+        .unwrap();
+    (client, log)
+}
+
+/// When the now playing fetch of the connect got no answer, a refresh asks
+/// for the power state and not for now playing. An error answer counts as
+/// success. No answer fails with `NoAnswer`.
+#[tokio::test]
+async fn refresh_asks_power_state_without_now_playing_answer() {
+    // Short, so the last refresh ends soon.
+    let (client, log) = connect_no_now_playing(Log::default(), Duration::from_secs(1)).await;
+    assert!(client.refresh_checks_connection());
+    {
+        let mut l = log.lock().unwrap();
+        assert_eq!((l.now_playing_fetches, l.attention_fetches), (1, 1));
+        l.media_flags = Some(0x603);
+    }
+    client.refresh().await.unwrap();
+    assert_eq!(client.media_controls(), Some(MediaControlFlags(0x603)));
+    assert_eq!(client.now_playing().borrow().title, None);
+    {
+        let mut l = log.lock().unwrap();
+        assert_eq!((l.now_playing_fetches, l.attention_fetches), (1, 2));
+        assert_eq!(l.interests, 2);
+        l.fail_attention = true;
+    }
+    client.refresh().await.unwrap();
+    {
+        let mut l = log.lock().unwrap();
+        assert_eq!((l.now_playing_fetches, l.attention_fetches), (1, 3));
+        l.no_attention = true;
+    }
+    let err = client.refresh().await.unwrap_err();
+    assert!(
+        matches!(err, Error::NoAnswer("FetchAttentionState")),
+        "{err}"
+    );
+    {
+        let l = log.lock().unwrap();
+        assert_eq!((l.now_playing_fetches, l.attention_fetches), (1, 4));
+    }
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// When both fetches of the connect got no answer, a refresh only registers
+/// the media control event.
+#[tokio::test]
+async fn refresh_without_fetch_answers_only_registers() {
+    let log = Log {
+        no_attention: true,
+        ..Log::default()
+    };
+    let (client, log) = connect_no_now_playing(log, WAIT_LIMIT).await;
+    assert!(!client.refresh_checks_connection());
+    log.lock().unwrap().media_flags = Some(0x603);
+    let mut events = client.events();
+    client.refresh().await.unwrap();
+    // The refresh waits for no answer, so wait for the flags.
+    let event = tokio::time::timeout(WAIT_LIMIT, events.recv()).await;
+    assert_eq!(
+        event.unwrap().unwrap(),
+        Event::MediaControl(MediaControlFlags(0x603))
+    );
+    {
+        let l = log.lock().unwrap();
+        assert_eq!((l.now_playing_fetches, l.attention_fetches), (1, 1));
+        assert_eq!(l.interests, 2);
+    }
     client.close().await.unwrap();
     log.assert_closes(1).await;
 }

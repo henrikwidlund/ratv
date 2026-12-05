@@ -207,7 +207,9 @@ async fn control() -> Result<(), Box<dyn std::error::Error>> {
   example after a timeout, a closed connection or while the network is down.
 - `AppleTv::refresh` asks the device again for now playing and, over
   Companion, the media control flags. Use it to check that the connections
-  still work, for example after the host was asleep.
+  still work, for example after the host was asleep. If
+  `companion::Client::refresh_checks_connection` is false, it does not
+  check the Companion connection.
 - `AppleTv::closed` returns when one of its connections closes.
   `AppleTv::closed_protocol` waits only on open connections and says which
   one closed. After either returns, close all and connect again, or call

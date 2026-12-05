@@ -35,7 +35,11 @@ First release, version 0.1.0.
 - `refresh` on `AppleTv`, `companion::Client` and `mrp::Client`: asks the
   device for its state again, for example after the host was asleep.
   Companion asks for the media control flags and now playing, MRP for the
-  current item. An error answer from the device counts as success.
+  current item. An error answer from the device counts as success. If the
+  device did not answer the Companion now playing fetch during connect,
+  `refresh` asks for the power state and not for now playing. If the
+  power state fetch got no answer either, `refresh` only asks for the
+  flags and `companion::Client::refresh_checks_connection` is false.
 - Audio and subtitle languages: turn on and off, turn off subtitles.
 - Play queue (`NowPlaying::up_next`): read the items after the current one
   and play one with `play_queue_item`.

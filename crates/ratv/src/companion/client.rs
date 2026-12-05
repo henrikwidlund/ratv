@@ -33,6 +33,16 @@ const NP_KNOWN: u8 = 1;
 /// Value of `Shared::now_playing_known`: a now playing event came that could
 /// not be read. A later fetch answer then does not make the value known.
 const NP_UNREADABLE: u8 = 2;
+/// Value of `Shared::refresh_probe`: [`Client::refresh`] waits for the answer
+/// to the now playing fetch.
+const PROBE_NOW_PLAYING: u8 = 0;
+/// Value of `Shared::refresh_probe`: the device did not answer the now
+/// playing fetch of the connect, so [`Client::refresh`] waits for the answer
+/// to the power state fetch.
+const PROBE_POWER: u8 = 1;
+/// Value of `Shared::refresh_probe`: the device answered neither fetch of the
+/// connect, so [`Client::refresh`] waits for no answer.
+const PROBE_NONE: u8 = 2;
 /// Time for the clean close of the stream when the connection ends or
 /// pair-verify fails ([`tcp::close_gracefully`]). A stream from
 /// [`Client::connect_stream`] could otherwise keep the task alive while a
@@ -149,6 +159,8 @@ struct Shared {
     /// [`NP_KNOWN`] when the device answered the now playing fetch or sent now
     /// playing that could be read, so an empty value means that nothing plays.
     now_playing_known: AtomicU8,
+    /// Request that [`Client::refresh`] waits for, see [`PROBE_NOW_PLAYING`].
+    refresh_probe: AtomicU8,
     /// When the device started to sleep: the last `turn_off` that succeeded,
     /// or an asleep event when no sleep was known. `None` while it is awake.
     asleep_at: Mutex<Option<tokio::time::Instant>>,
@@ -298,6 +310,18 @@ impl Shared {
             self.set_now_playing(NP_UNKNOWN, NP_KNOWN);
         }
         self.screen_fetch_done.fetch_or(!screen, Ordering::Relaxed);
+    }
+
+    /// After the connect fetches. `no_now_playing` and `no_power` are true
+    /// if that fetch got no answer in time. Picks the request that
+    /// [`Client::refresh`] waits for.
+    fn set_refresh_probe(&self, no_now_playing: bool, no_power: bool) {
+        let probe = match (no_now_playing, no_power) {
+            (false, _) => PROBE_NOW_PLAYING,
+            (true, false) => PROBE_POWER,
+            (true, true) => PROBE_NONE,
+        };
+        self.refresh_probe.store(probe, Ordering::Relaxed);
     }
 
     /// After the power state fetch of the connect.
@@ -486,6 +510,7 @@ impl Client {
         let _ = flag.compare_exchange(0, to_flag(siri), Ordering::Relaxed, Ordering::Relaxed);
         // If the device sent the now playing event, it came before this reply.
         shared.fetches_answered(playing.is_ok(), actions.is_ok());
+        shared.set_refresh_probe(unanswered(&playing), unanswered(&power));
         shared.power_answered(power);
         // Older tvOS versions may not support these.
         for (id, result) in [
@@ -974,21 +999,47 @@ impl Client {
     /// Home Screen is in front, see [`media_controls`](Self::media_controls).
     ///
     /// Fails like [`request`](Self::request), for example with
-    /// [`Error::Closed`] or [`Error::NoAnswer`]. A device that does not answer
-    /// the now playing fetch, for example an older tvOS version, always gives
-    /// [`Error::NoAnswer`].
-    /// An error answer to the now playing fetch counts as success, because
-    /// the device answered.
+    /// [`Error::Closed`] or [`Error::NoAnswer`].
+    /// An error answer to the fetch counts as success, because the device
+    /// answered.
+    ///
+    /// Some devices, for example with an older tvOS version, do not answer
+    /// the now playing fetch. If that fetch got no answer in time during
+    /// connect, this call does not send it. It asks for the power state to
+    /// check the connection, and [`now_playing`](Self::now_playing) stays as
+    /// it was. If the power state fetch of the connect got no answer either,
+    /// this call only asks for the flags and does not check the connection,
+    /// see [`refresh_checks_connection`](Self::refresh_checks_connection).
+    /// The flags are then usually not set when it returns.
+    /// An answer that came after the time limit of the connect step counts
+    /// as no answer. That limit is [`ClientOptions::stall_timeout`] on the
+    /// first connect try if it is used, else
+    /// [`ClientOptions::connect_timeout`] (or `timeout`). The choice holds
+    /// until the next connect.
     pub async fn refresh(&self) -> Result<(), Error> {
         self.send_event(&Interest {
             register: &[event::MEDIA_CONTROL],
             deregister: &[],
         })
         .await?;
-        match self.request(&FetchNowPlaying).await {
+        let result = match self.inner.shared.refresh_probe.load(Ordering::Relaxed) {
+            PROBE_NOW_PLAYING => self.request(&FetchNowPlaying).await,
+            PROBE_POWER => self.request(&FetchAttentionState).await,
+            _ => return Ok(()),
+        };
+        match result {
             Err(err) if err.is_rejected() => Ok(()),
             result => result.map(drop),
         }
+    }
+
+    /// True if [`refresh`](Self::refresh) waits for an answer from the
+    /// device, so it fails when the device does not answer. False if the
+    /// device answered neither the now playing fetch nor the power state
+    /// fetch in time during connect. Does not change after the connect.
+    #[must_use]
+    pub fn refresh_checks_connection(&self) -> bool {
+        self.inner.shared.refresh_probe.load(Ordering::Relaxed) != PROBE_NONE
     }
 
     /// Last known power state, without a request. Read when connecting and
@@ -1324,6 +1375,11 @@ struct Touching<'a> {
     /// The last point sent.
     at: (f64, f64),
     armed: bool,
+}
+
+/// True if a connect request from [`within`] got no answer in time.
+const fn unanswered<T>(result: &Result<T, Error>) -> bool {
+    matches!(result, Err(Error::Timeout))
 }
 
 /// Waits at most `limit` for `f`.
@@ -1693,6 +1749,22 @@ mod tests {
         shared.power_answered(Ok(attention_reply(3)));
         let code = shared.attention.load(Ordering::Relaxed);
         assert_eq!(attention_from(code), AttentionState::Unknown);
+    }
+
+    #[test]
+    fn refresh_probe_from_connect_fetches() {
+        let shared = Shared::default();
+        let probe = || shared.refresh_probe.load(Ordering::Relaxed);
+        assert_eq!(probe(), PROBE_NOW_PLAYING);
+        shared.set_refresh_probe(true, false);
+        assert_eq!(probe(), PROBE_POWER);
+        shared.set_refresh_probe(true, true);
+        assert_eq!(probe(), PROBE_NONE);
+        shared.set_refresh_probe(false, true);
+        assert_eq!(probe(), PROBE_NOW_PLAYING);
+        assert!(unanswered::<()>(&Err(Error::Timeout)));
+        assert!(!unanswered(&Ok(())));
+        assert!(!unanswered::<()>(&Err(Error::Closed)));
     }
 
     #[test]

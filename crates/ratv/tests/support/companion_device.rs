@@ -94,6 +94,10 @@ struct Log {
     send_paused: bool,
     /// Does not answer a Menu press.
     hold_menu: bool,
+    /// Does not answer `FetchAttentionState`.
+    no_attention: bool,
+    /// Number of `FetchAttentionState` requests.
+    attention_fetches: usize,
     /// Answers the next `FetchAttentionState` with an error.
     fail_attention: bool,
     /// `state` in the answer to the next `FetchAttentionState`, before
@@ -484,6 +488,9 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
         if id == "FetchCurrentNowPlayingInfoEvent" {
             log.lock().unwrap().now_playing_fetches += 1;
         }
+        if id == "FetchAttentionState" {
+            log.lock().unwrap().attention_fetches += 1;
+        }
         let reply = match id.as_str() {
             "_interest" => {
                 let reg = msg.field("_regEvents").and_then(Value::as_array).unwrap();
@@ -546,6 +553,7 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
             }
             "_hidC" => hid_command(&mut s, &mut conn, &log, &msg, xid, &id, &mut after_reply).await,
             "_mcc" => Some(media_control(&log, &msg, xid, &id)),
+            "FetchAttentionState" if log.lock().unwrap().no_attention => None,
             "FetchAttentionState" if std::mem::take(&mut log.lock().unwrap().fail_attention) => {
                 Some(error_response(xid, -6714, "Not ready"))
             }
@@ -890,7 +898,6 @@ fn options() -> ClientOptions {
 }
 
 /// Accepts TCP connections and runs a device session on each.
-#[cfg(feature = "mrp")]
 async fn listen(controller: PairedController, log: Arc<Watched<Log>>) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

@@ -1627,6 +1627,9 @@ impl AppleTv {
     /// [`companion::Client::refresh`].
     /// An error answer from the device counts as success. A protocol that did
     /// not connect is not asked.
+    /// Companion may ask for the power state and not for now playing, or
+    /// wait for no answer, see [`companion::Client::refresh`] and
+    /// [`companion::Client::refresh_checks_connection`].
     ///
     /// The values are what the device reports. They do not show whether the
     /// Home Screen is in front, see [`companion::Client::media_controls`] and
