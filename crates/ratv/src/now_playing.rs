@@ -92,9 +92,11 @@ pub(crate) struct Fields {
     rate: Option<f32>,
     elapsed: Option<f64>,
     elapsed_timestamp: Option<f64>,
+    duration: Option<f64>,
     artwork_data: Option<bytes::Bytes>,
     captions_enabled: Option<bool>,
-    /// After Home, MRP may name an older app that plays nothing.
+    /// After Home, MRP may name an older app that plays nothing. When set,
+    /// [`Merger::fields`] sets state, rate, position and duration to `None`.
     clear_app: bool,
 }
 
@@ -135,6 +137,7 @@ impl Fields {
         changed |= set(&mut np.rate, self.rate);
         changed |= set(&mut np.elapsed, self.elapsed);
         changed |= set(&mut np.elapsed_timestamp, self.elapsed_timestamp);
+        changed |= set(&mut np.duration, self.duration);
         changed |= set(&mut np.captions_enabled, self.captions_enabled);
         if !same_image(np.artwork_data.as_ref(), self.artwork_data.as_ref()) {
             np.artwork_data.clone_from(&self.artwork_data);
@@ -222,6 +225,12 @@ impl Merger {
             f.elapsed = Some(elapsed);
             f.elapsed_timestamp = Some(ts);
         }
+        // Without the app, nothing plays: no state, rate, position or duration.
+        if f.clear_app {
+            (f.state, f.rate, f.elapsed, f.elapsed_timestamp, f.duration) =
+                (None, None, None, None, None);
+            self.held = None;
+        }
         self.last = (f.elapsed, f.elapsed_timestamp, f.rate);
         f
     }
@@ -255,6 +264,7 @@ impl Merger {
             rate: mrp.rate,
             elapsed: mrp.elapsed,
             elapsed_timestamp: mrp.elapsed_timestamp,
+            duration: mrp.duration,
             artwork_data: mrp.artwork_data.clone(),
             captions_enabled: mrp.captions_enabled,
             clear_app: false,
@@ -894,10 +904,70 @@ mod tests {
         let mut home = NowPlaying::default();
         home.app = playing.app.clone();
         home.state = Some(PlaybackState::Paused);
-        assert_eq!(merge(&mut m, Some(&home), &stopped).app, None);
+        let np = merge(&mut m, Some(&home), &stopped);
+        assert_eq!((np.app, np.state, np.rate), (None, None, None));
         // Only the MRP state changes, the app is the same.
         home.state = None;
         assert_eq!(merge(&mut m, Some(&home), &stopped).app, None);
+    }
+
+    #[test]
+    fn cleared_app_has_no_state_position_or_duration() {
+        // A paused item stays in the background while Home shows.
+        // When the video opens again, Companion is idle for a short time
+        // and MRP names the default player of the same app, which has a
+        // paused item without a title.
+        let mut m = Merger::default();
+        let paused = mrp("Bad Monkey", PlaybackState::Paused, 0.0, 10.0);
+        merge(
+            &mut m,
+            Some(&paused),
+            &comp(Some("Bad Monkey"), C::Paused, 0.0, 10.0),
+        );
+        let idle = companion::NowPlaying::default();
+        let mut default_player = paused.clone();
+        default_player.title = None;
+        default_player.duration = Some(3000.0);
+        let np = merge(&mut m, Some(&default_player), &idle);
+        assert_eq!(
+            (np.app, np.state, np.rate, np.elapsed, np.elapsed_timestamp),
+            (None, None, None, None, None)
+        );
+        assert_eq!(np.duration, None);
+        // A position held before the clear is not shown after it.
+        let mut m = Merger::default();
+        let playing = mrp("Nocturne", PlaybackState::Playing, 1.0, 10.0);
+        merge(
+            &mut m,
+            Some(&playing),
+            &comp(Some("Nocturne"), C::Playing, 1.0, 10.0),
+        );
+        merge(&mut m, Some(&playing), &idle);
+        // A rate change without a new position holds the position.
+        let paused = mrp("Nocturne", PlaybackState::Paused, 0.0, 10.0);
+        let np = merge(&mut m, Some(&paused), &idle);
+        assert_eq!(
+            (np.elapsed, np.elapsed_timestamp),
+            (Some(12.0), Some(102.0))
+        );
+        let mut home = paused.clone();
+        home.title = None;
+        let np = merge(&mut m, Some(&home), &idle);
+        assert_eq!(
+            (np.app, np.state, np.rate, np.elapsed, np.elapsed_timestamp),
+            (None, None, None, None, None)
+        );
+        // The same app with a title again shows its own position.
+        let np = merge(&mut m, Some(&paused), &idle);
+        assert_eq!(
+            (np.app, np.state, np.elapsed, np.elapsed_timestamp),
+            (
+                paused.app,
+                paused.state,
+                paused.elapsed,
+                paused.elapsed_timestamp
+            )
+        );
     }
 
     #[test]
@@ -1420,17 +1490,41 @@ mod tests {
         changed(&mut rx).await.unwrap();
         let mut other_app = NowPlaying::default();
         other_app.app = Some("com.teliasonera.playplus.telia".into());
+        other_app.state = Some(PlaybackState::Paused);
+        other_app.rate = Some(0.0);
+        other_app.elapsed = Some(5.0);
+        other_app.elapsed_timestamp = Some(100.0);
+        other_app.duration = Some(3000.0);
         mrp_tx.send_replace(other_app.clone());
         changed(&mut rx).await.unwrap();
         assert_eq!(*rx.borrow_and_update(), other_app);
-        // Companion stops: the app is cleared in place.
+        // Companion stops: the app, state, position and duration are cleared in place.
         comp_tx.send_replace(comp(Some("Nocturne"), C::Stopped, 0.0, 10.0));
         changed(&mut rx).await.unwrap();
-        assert_eq!(rx.borrow_and_update().app, None);
-        // Companion plays again: the app is shown again.
+        {
+            let np = rx.borrow_and_update();
+            assert_eq!(
+                (&np.app, np.state, np.rate, np.elapsed, np.elapsed_timestamp),
+                (&None, None, None, None, None)
+            );
+            assert_eq!(np.duration, None);
+        }
+        // Companion plays again: the app, state, position and duration are shown again.
         comp_tx.send_replace(comp(Some("Other"), C::Playing, 1.0, 0.0));
         changed(&mut rx).await.unwrap();
-        assert_eq!(rx.borrow().app, other_app.app);
+        {
+            let np = rx.borrow();
+            assert_eq!(
+                (&np.app, np.state, np.elapsed, np.elapsed_timestamp),
+                (
+                    &other_app.app,
+                    other_app.state,
+                    other_app.elapsed,
+                    other_app.elapsed_timestamp
+                )
+            );
+            assert_eq!(np.duration, other_app.duration);
+        }
         drop(task);
     }
 
@@ -1509,5 +1603,13 @@ mod tests {
         assert!(info.count_total <= 1, "Companion only allocated {info:?}");
         assert_eq!(rx.borrow().elapsed, Some(30.0));
         assert_eq!(rx.borrow().app, None);
+        // A Companion duration change reaches the value in place and by copy.
+        for (base_changed, duration) in [(false, 99.0), (true, 100.0)] {
+            let before = rx.borrow().duration;
+            comp_tx.send_modify(|c| c.duration = Some(duration));
+            run(&mut m, None, base_changed, true);
+            assert_ne!(rx.borrow().duration, before);
+            assert_eq!(rx.borrow().duration, Some(duration));
+        }
     }
 }

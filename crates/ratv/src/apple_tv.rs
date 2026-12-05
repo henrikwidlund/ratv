@@ -669,13 +669,14 @@ impl AppleTv {
     /// MRP data. With Companion, state and position change about 0.5 s
     /// sooner, and [`NowPlaying::artwork_data`] and
     /// [`NowPlaying::captions_enabled`] are set when both name the same item.
-    /// Without MRP, only the
-    /// Companion data: title, state, rate, position, duration, artwork and
-    /// subtitles on or off, and the app only for the Apple TV app. With both, the
-    /// app is cleared after Home when MRP has no title and Companion says
-    /// that nothing plays. A first value that is not empty counts as a
-    /// change. When MRP closes, only the Companion data stays; when Companion
-    /// closes, only the MRP data. When all its protocols have closed, the
+    /// Without MRP, only the Companion data: title, state, rate, position,
+    /// duration, artwork and subtitles on or off, and the app only for the
+    /// Apple TV app. With both, the app is cleared after Home when MRP has no
+    /// title and Companion says that nothing plays; state, rate, position and
+    /// duration are then `None`; artist, album, artwork and captions stay. A
+    /// first value that is not empty counts as a change. When MRP closes, only
+    /// the Companion data stays; when Companion closes, only the MRP data.
+    /// When all its protocols have closed, the
     /// receiver keeps the last value and closes. A merged receiver also
     /// closes when all clones of this handle are dropped. Keep each
     /// `borrow()` short, and do not borrow another now playing receiver
