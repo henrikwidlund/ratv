@@ -1599,8 +1599,8 @@ impl AppleTv {
         self.open_companion()?.guide_supported()
     }
 
-    /// Media controls that the app in front supports. Not zero while an app
-    /// shows a player, also when it is paused. Only Companion sends this.
+    /// Media controls that the now playing app supports, see
+    /// [`companion::Client::media_controls`]. Only Companion sends this.
     /// `None` without an open Companion connection or if the device did not
     /// say.
     #[must_use]
@@ -1615,6 +1615,44 @@ impl AppleTv {
             .as_ref()
             .is_none_or(companion::Client::is_connected)
             && self.mrp.as_ref().is_none_or(mrp::Client::is_connected)
+    }
+
+    /// Asks each protocol of this handle for now playing again, and Companion
+    /// also for the media control flags, see [`companion::Client::refresh`] and
+    /// [`mrp::Client::refresh`]. Use it to check that the connections still
+    /// work, for example after the host was asleep.
+    /// [`now_playing`](Self::now_playing) gets the answers shortly after. For
+    /// [`media_controls`](Self::media_controls), see
+    /// [`companion::Client::refresh`].
+    /// An error answer from the device counts as success. A protocol that did
+    /// not connect is not asked.
+    ///
+    /// The values are what the device reports. They do not show whether the
+    /// Home Screen is in front, see [`companion::Client::media_controls`] and
+    /// [`mrp::Client::refresh`].
+    ///
+    /// Fails if a protocol fails, for example with [`Error::Closed`] for a
+    /// protocol that has closed. The other protocol is still asked. If both
+    /// fail, returns the Companion error. Use [`is_open`](Self::is_open) to
+    /// find a closed protocol. After another error, for example
+    /// [`Error::NoAnswer`], both protocols can still be open; see
+    /// [`Error::is_transient`].
+    pub async fn refresh(&self) -> Result<(), Error> {
+        let (a, b) = tokio::join!(
+            async {
+                match &self.companion {
+                    Some(c) => c.refresh().await,
+                    None => Ok(()),
+                }
+            },
+            async {
+                match &self.mrp {
+                    Some(m) => m.refresh().await,
+                    None => Ok(()),
+                }
+            }
+        );
+        a.and(b)
     }
 
     /// Waits until one of the connected protocols closes. Returns the error

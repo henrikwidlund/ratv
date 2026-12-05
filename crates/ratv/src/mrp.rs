@@ -764,6 +764,26 @@ impl Client {
         self.inner.now_playing.clone()
     }
 
+    /// Asks the device for the current item of the active player. Use it to
+    /// check that the connection still works, for example after the host was
+    /// asleep. Unless the device answered with an error,
+    /// [`now_playing`](Self::now_playing) has the answer when this returns.
+    /// An answer without an item clears the item.
+    ///
+    /// The values are what the device reports. With a paused app in the
+    /// background, now playing can keep the paused item while the Home Screen
+    /// is in front.
+    ///
+    /// Fails like [`request`](Self::request), for example with
+    /// [`Error::Closed`] or [`Error::NoAnswer`]. An error answer counts as
+    /// success, because the device answered.
+    pub async fn refresh(&self) -> Result<(), Error> {
+        match self.request(&messages::playback_queue_item()).await {
+            Err(err) if err.is_rejected() => Ok(()),
+            result => result.map(drop),
+        }
+    }
+
     /// Volume and mute state. Updated by the background task. After the
     /// connection closes, the receiver keeps the last value and closes.
     ///

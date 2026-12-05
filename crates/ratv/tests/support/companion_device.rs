@@ -56,6 +56,12 @@ struct Log {
     siri_off: bool,
     /// Does not answer `FetchCurrentNowPlayingInfoEvent`.
     no_now_playing: bool,
+    /// Answers `FetchCurrentNowPlayingInfoEvent` with an error.
+    fail_now_playing: bool,
+    /// Answers `FetchCurrentNowPlayingInfoEvent` without a now playing event.
+    silent_now_playing: bool,
+    /// Number of `FetchCurrentNowPlayingInfoEvent` requests.
+    now_playing_fetches: usize,
     /// Sends a now playing event that cannot be read before the answer to
     /// `FetchCurrentNowPlayingInfoEvent`, and one before the answer to
     /// `FetchUserAccountsEvent`, empty unless `late_title`.
@@ -102,6 +108,10 @@ struct Log {
     /// The now playing event that answers `FetchCurrentNowPlayingInfoEvent`
     /// says paused.
     paused: bool,
+    /// `_mcF` in the `_iMC` event that answers `_interest`: 0x103 when `None`.
+    media_flags: Option<i64>,
+    /// Number of `_interest` events.
+    interests: usize,
     /// `_tiD` in the answer to `_tiStart`, if set. Else the archive of the
     /// focused text field.
     text_data: Option<Vec<u8>>,
@@ -451,6 +461,7 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
     let mut text = String::from("hel");
     // tvOS 26 ignores `Fetch*` requests until a TV Remote session is started.
     let mut tv_remote = false;
+    let mut interest_seen = false;
     while let Some(frame) = read_frame(&mut s, &mut conn).await {
         assert_eq!(frame.ty, FrameType::E_OPACK);
         let msg = Message::decode(&frame.payload).unwrap();
@@ -470,17 +481,31 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
         }
         // Sent after the reply.
         let mut after_reply = None;
+        if id == "FetchCurrentNowPlayingInfoEvent" {
+            log.lock().unwrap().now_playing_fetches += 1;
+        }
         let reply = match id.as_str() {
             "_interest" => {
                 let reg = msg.field("_regEvents").and_then(Value::as_array).unwrap();
-                assert!(reg.iter().any(|v| v.as_str() == Some("_siriEndpoint")));
+                let has = |name: &str| reg.iter().any(|v| v.as_str() == Some(name));
+                // The first one of a session is from the connect.
+                if !interest_seen {
+                    assert!(has("_siriEndpoint"));
+                    interest_seen = true;
+                }
+                let flags = {
+                    let mut log = log.lock().unwrap();
+                    log.interests += 1;
+                    log.media_flags.unwrap_or(0x103)
+                };
+                assert!(has("_iMC"));
                 let mut ev = Vec::new();
                 Encoder::new(&mut ev).dict(4, |e| {
                     e.str("_i").str("_iMC");
                     e.str("_x").int(1);
                     e.str("_t").int(MessageType::Event as i64);
                     e.str("_c").dict(1, |e| {
-                        e.str("_mcF").int(0x103);
+                        e.str("_mcF").int(flags);
                     });
                 });
                 Some(ev)
@@ -543,6 +568,12 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                 Some(response(xid, &id, empty))
             }
             "FetchCurrentNowPlayingInfoEvent" if log.lock().unwrap().no_now_playing => None,
+            "FetchCurrentNowPlayingInfoEvent" if log.lock().unwrap().fail_now_playing => {
+                Some(error_response(xid, -6714, "Not ready"))
+            }
+            "FetchCurrentNowPlayingInfoEvent" if log.lock().unwrap().silent_now_playing => {
+                Some(response(xid, &id, empty))
+            }
             "FetchCurrentNowPlayingInfoEvent" if log.lock().unwrap().late_now_playing => {
                 let ev = now_playing_event_with(b"not a plist");
                 send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;

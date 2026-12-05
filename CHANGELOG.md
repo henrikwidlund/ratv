@@ -32,6 +32,10 @@ First release, version 0.1.0.
   `power_state`) sets it only while there was no event and no known
   answer; an unknown answer is not stored, so a later answer can still set
   it. An unknown state from an event counts as set.
+- `refresh` on `AppleTv`, `companion::Client` and `mrp::Client`: asks the
+  device for its state again, for example after the host was asleep.
+  Companion asks for the media control flags and now playing, MRP for the
+  current item. An error answer from the device counts as success.
 - Audio and subtitle languages: turn on and off, turn off subtitles.
 - Play queue (`NowPlaying::up_next`): read the items after the current one
   and play one with `play_queue_item`.

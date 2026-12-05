@@ -1613,6 +1613,119 @@ async fn state_read_when_connecting() {
     log.assert_closes(1).await;
 }
 
+/// A refresh registers the media control event again and fetches now
+/// playing. Both answers replace the stored values.
+#[tokio::test]
+async fn refresh_reads_state_again() {
+    let (client, log) = connect().await;
+    let mut events = client.events();
+    assert_eq!(client.media_controls(), Some(MediaControlFlags(0x103)));
+    assert_eq!(
+        client.now_playing().borrow().state,
+        Some(companion::PlaybackState::Playing)
+    );
+    {
+        let mut l = log.lock().unwrap();
+        l.media_flags = Some(0x603);
+        l.paused = true;
+    }
+    client.refresh().await.unwrap();
+    // Both answers came before the reply to the fetch.
+    assert_eq!(
+        client.now_playing().borrow().state,
+        Some(companion::PlaybackState::Paused)
+    );
+    assert_eq!(client.media_controls(), Some(MediaControlFlags(0x603)));
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::MediaControl(MediaControlFlags(0x603))
+    );
+    assert_eq!(log.lock().unwrap().interests, 2);
+    assert_eq!(log.lock().unwrap().now_playing_fetches, 2);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// An answer without a now playing event keeps the value.
+#[tokio::test]
+async fn refresh_answer_without_event_keeps_value() {
+    let (client, log) = connect().await;
+    assert_eq!(
+        client.now_playing().borrow().state,
+        Some(companion::PlaybackState::Playing)
+    );
+    {
+        let mut l = log.lock().unwrap();
+        l.silent_now_playing = true;
+        // An event would now say paused.
+        l.paused = true;
+    }
+    client.refresh().await.unwrap();
+    {
+        let l = log.lock().unwrap();
+        assert_eq!(l.now_playing_fetches, 2);
+        assert_eq!(l.interests, 2);
+    }
+    assert_eq!(
+        client.now_playing().borrow().state,
+        Some(companion::PlaybackState::Playing)
+    );
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// An error answer to the now playing fetch counts as success. A closed
+/// connection fails.
+#[tokio::test]
+async fn refresh_error_answer_and_closed() {
+    let (client, log) = connect().await;
+    assert_eq!(
+        client.now_playing().borrow().state,
+        Some(companion::PlaybackState::Playing)
+    );
+    {
+        let mut l = log.lock().unwrap();
+        l.fail_now_playing = true;
+        // A normal answer would now say paused.
+        l.paused = true;
+    }
+    client.refresh().await.unwrap();
+    {
+        let l = log.lock().unwrap();
+        assert_eq!(l.now_playing_fetches, 2);
+        assert_eq!(l.interests, 2);
+    }
+    assert_eq!(
+        client.now_playing().borrow().state,
+        Some(companion::PlaybackState::Playing)
+    );
+    client.close().await.unwrap();
+    let err = client.refresh().await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    log.assert_closes(1).await;
+}
+
+/// A fetch without an answer fails with `NoAnswer`, not `Ok`.
+#[tokio::test]
+async fn refresh_no_answer_fails() {
+    let (creds, controller) = pair().await;
+    let log = Fake::default();
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let mut options = options();
+    options.connect_timeout = Some(WAIT_LIMIT);
+    // Short, so the fetch without an answer ends soon.
+    options.timeout = Duration::from_millis(300);
+    let client = companion::Client::connect_stream(client_io, &creds, &options)
+        .await
+        .unwrap();
+    log.lock().unwrap().no_now_playing = true;
+    let err = client.refresh().await.unwrap_err();
+    assert!(matches!(err, Error::NoAnswer(_)), "{err}");
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
 #[tokio::test]
 async fn now_playing_read_when_connecting() {
     let (client, log) = connect().await;
@@ -2278,8 +2391,22 @@ async fn apple_tv_from_companion_client() {
     let err = tv.seek(1.0).await.unwrap_err();
     assert!(matches!(err, Error::NotConnected(Protocol::Mrp)), "{err}");
     assert_eq!(tv.power_state().await.unwrap(), AttentionState::Awake);
-    let np = tv.now_playing();
+    let mut np = tv.now_playing();
     assert_eq!(np.borrow().title.as_deref(), Some("Nocturne"));
+    assert_eq!(np.borrow().state, Some(ratv::mrp::PlaybackState::Playing));
+    // Without an MRP client, only Companion is asked.
+    let fetches = log.lock().unwrap().now_playing_fetches;
+    assert_eq!(log.lock().unwrap().interests, 1);
+    log.lock().unwrap().paused = true;
+    tv.refresh().await.unwrap();
+    assert_eq!(log.lock().unwrap().interests, 2);
+    assert_eq!(log.lock().unwrap().now_playing_fetches, fetches + 1);
+    // The merged value gets the answer shortly after.
+    let paused = np.wait_for(|n| n.state == Some(ratv::mrp::PlaybackState::Paused));
+    tokio::time::timeout(WAIT_LIMIT, paused)
+        .await
+        .unwrap()
+        .unwrap();
     tv.close().await.unwrap();
     log.assert_closes(1).await;
 }

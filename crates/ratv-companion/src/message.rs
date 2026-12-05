@@ -898,7 +898,9 @@ impl Outgoing for SiriEndpointReply {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Event {
-    /// Supported media controls changed.
+    /// Media controls that the now playing app supports. Sent on a change,
+    /// and also after each interest registration that includes it, even
+    /// without a change.
     MediaControl(MediaControlFlags),
     /// Power state changed.
     SystemStatus(AttentionState),

@@ -51,8 +51,8 @@ What each protocol gives. This matters for a build with one protocol only
 - Companion: keys, touch, power, apps, accounts, text input, volume,
   playback commands (play, pause, next, previous, skip, fast forward,
   rewind), now playing (title, state, rate, position, duration, artwork,
-  subtitles on or off), which media controls the app in front supports, Guide
-  button support, Siri voice input.
+  subtitles on or off), which media controls the now playing app supports,
+  Guide button support, Siri voice input.
 - MRP: keys, now playing (all fields except the artwork image and
   subtitles on or off), artwork, playback commands, languages, chapters, play
   queue, volume, output devices, Siri voice input.
@@ -79,7 +79,7 @@ What you can do:
 - Play queue of the player (`NowPlaying::up_next`), and play an item from
   it.
 - Volume and mute, AirPlay output devices.
-- Which media controls the app in front supports, and whether the Guide
+- Which media controls the now playing app supports, and whether the Guide
   button does something on the current screen.
 - Siri voice input.
 
@@ -205,6 +205,9 @@ async fn control() -> Result<(), Box<dyn std::error::Error>> {
   connection is closed; connect again.
 - `Error::is_transient` is true when the same call can work later, for
   example after a timeout, a closed connection or while the network is down.
+- `AppleTv::refresh` asks the device again for now playing and, over
+  Companion, the media control flags. Use it to check that the connections
+  still work, for example after the host was asleep.
 - `AppleTv::closed` returns when one of its connections closes.
   `AppleTv::closed_protocol` waits only on open connections and says which
   one closed. After either returns, close all and connect again, or call

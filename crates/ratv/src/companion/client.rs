@@ -786,10 +786,13 @@ impl Client {
         from_flag(self.inner.shared.guide_supported.load(Ordering::Relaxed))
     }
 
-    /// Media controls that the app in front supports. Usually read when
-    /// connecting and updated with [`Event::MediaControl`]. Not zero while an
-    /// app shows a player, also when it is paused. `None` if the device did
-    /// not say. Keeps the last value after the connection closes.
+    /// Media controls that the now playing app supports. Usually read when
+    /// connecting and updated with [`Event::MediaControl`]. Not zero while a
+    /// player is in front, also when it is paused. With a paused app in the
+    /// background and the Home Screen in front, it can stay not zero or be 0,
+    /// so a value that is not zero does not mean that a player is in front.
+    /// `None` if the device did not say. Keeps the last value after the
+    /// connection closes.
     #[must_use]
     pub fn media_controls(&self) -> Option<MediaControlFlags> {
         let v = self.inner.shared.media_controls.load(Ordering::Relaxed);
@@ -956,6 +959,36 @@ impl Client {
         let state = message::attention_response(&Message::decode(&reply)?)?;
         self.inner.shared.power_fetched(state);
         Ok(state)
+    }
+
+    /// Asks the device to send its media control flags and now playing
+    /// again. Use it to check that the connection still works, for example
+    /// after the host was asleep. Unless the device answered with an error,
+    /// [`now_playing`](Self::now_playing) has the answer when this returns.
+    /// The device may not send a paused item; then the value stays as it was.
+    /// The flags come as an [`Event::MediaControl`]. The device sends them
+    /// before the fetch answer, so they are usually set when this returns, but
+    /// this call does not wait for them.
+    ///
+    /// The values are what the device reports. They do not show whether the
+    /// Home Screen is in front, see [`media_controls`](Self::media_controls).
+    ///
+    /// Fails like [`request`](Self::request), for example with
+    /// [`Error::Closed`] or [`Error::NoAnswer`]. A device that does not answer
+    /// the now playing fetch, for example an older tvOS version, always gives
+    /// [`Error::NoAnswer`].
+    /// An error answer to the now playing fetch counts as success, because
+    /// the device answered.
+    pub async fn refresh(&self) -> Result<(), Error> {
+        self.send_event(&Interest {
+            register: &[event::MEDIA_CONTROL],
+            deregister: &[],
+        })
+        .await?;
+        match self.request(&FetchNowPlaying).await {
+            Err(err) if err.is_rejected() => Ok(()),
+            result => result.map(drop),
+        }
     }
 
     /// Last known power state, without a request. Read when connecting and

@@ -823,6 +823,95 @@ async fn paused_item_requested_once() {
     assert_eq!(client.now_playing().borrow().title, None);
 }
 
+/// A refresh asks for the item again. When it returns, now playing has the
+/// answer.
+#[tokio::test]
+async fn refresh_requests_item() {
+    let device = start_device().await;
+    device.log.lock().unwrap().no_item = NoItem::Reply;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    device.log.wait(|l| l.item_requests >= 1).await;
+    // Waits until the empty reply is handled.
+    client.refresh().await.unwrap();
+    assert_eq!(client.now_playing().borrow().duration, None);
+    device.log.lock().unwrap().no_item = NoItem::None;
+    client.refresh().await.unwrap();
+    assert!(client.now_playing().borrow().duration.is_some());
+    assert_eq!(device.log.lock().unwrap().item_requests, 3);
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
+/// An answer without an item clears the known item.
+#[tokio::test]
+async fn refresh_answer_without_item_clears_it() {
+    let device = start_device().await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    // After a refresh, the item is known.
+    client.refresh().await.unwrap();
+    assert!(client.now_playing().borrow().duration.is_some());
+    let requests = device.log.lock().unwrap().item_requests;
+    device.log.lock().unwrap().no_item = NoItem::Reply;
+    client.refresh().await.unwrap();
+    assert_eq!(client.now_playing().borrow().duration, None);
+    // The player then has no item, so the client asks for it once more.
+    device.log.wait(|l| l.item_requests >= requests + 2).await;
+    assert_eq!(device.log.lock().unwrap().item_requests, requests + 2);
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
+/// An error answer counts as success. A closed connection fails.
+#[tokio::test]
+async fn refresh_error_answer_and_closed() {
+    let device = start_device().await;
+    device.log.lock().unwrap().no_item = NoItem::Reply;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    device.log.wait(|l| l.item_requests >= 1).await;
+    assert_eq!(client.now_playing().borrow().duration, None);
+    {
+        let mut l = device.log.lock().unwrap();
+        // A normal answer would now bring the item.
+        l.no_item = NoItem::None;
+        l.fail_queue = true;
+    }
+    client.refresh().await.unwrap();
+    assert_eq!(device.log.lock().unwrap().item_requests, 2);
+    assert_eq!(client.now_playing().borrow().duration, None);
+    client.close().await.unwrap();
+    let err = client.refresh().await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    device.log.assert_closes(3).await;
+}
+
+/// A queue request without an answer fails with `NoAnswer`, not `Ok`.
+#[tokio::test]
+async fn refresh_no_answer_fails() {
+    let device = start_device().await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let mut options = options();
+    options.connect_timeout = Some(WAIT_LIMIT);
+    // Short, so the request without an answer ends soon.
+    options.timeout = Duration::from_millis(300);
+    let client = Client::connect(addr, &credentials(), &options)
+        .await
+        .unwrap();
+    device.log.lock().unwrap().no_queue_answer = true;
+    let err = client.refresh().await.unwrap_err();
+    assert!(matches!(err, Error::NoAnswer(_)), "{err}");
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
 /// Voice message with 64 KiB of audio, to fill the socket buffers.
 fn filler() -> proto::SendVoiceInputMessage {
     proto::SendVoiceInputMessage {
@@ -1665,6 +1754,33 @@ async fn closed_protocol_names_protocol() {
     device.log.assert_closes(3).await;
 }
 
+/// On a handle with only MRP, `refresh` brings the item into the now
+/// playing value of the handle.
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn apple_tv_refresh_mrp_only() {
+    use ratv::AppleTv;
+
+    let device = start_device().await;
+    device.log.lock().unwrap().no_item = NoItem::Reply;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    device.log.wait(|l| l.item_requests >= 1).await;
+    let tv = AppleTv::from_clients(None, Some(client), &options()).unwrap();
+    // Waits until the empty reply is handled.
+    tv.refresh().await.unwrap();
+    assert_eq!(tv.now_playing().borrow().duration, None);
+    device.log.lock().unwrap().no_item = NoItem::None;
+    tv.refresh().await.unwrap();
+    assert!(tv.now_playing().borrow().duration.is_some());
+    // The connect request and two refreshes.
+    assert_eq!(device.log.lock().unwrap().item_requests, 3);
+    tv.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
 #[cfg(feature = "companion")]
 #[tokio::test]
 async fn from_clients_uses_given_client() {
@@ -1680,6 +1796,10 @@ async fn from_clients_uses_given_client() {
     assert!(tv.is_open(Protocol::Mrp));
     assert!(!tv.is_open(Protocol::Companion));
     assert!(tv.connect_error(Protocol::Mrp).is_none());
+    // Without a Companion client, only MRP is asked.
+    let requests = device.log.lock().unwrap().item_requests;
+    tv.refresh().await.unwrap();
+    assert_eq!(device.log.lock().unwrap().item_requests, requests + 1);
     tv.pause().await.unwrap();
     tv.close().await.unwrap();
     device.log.assert_closes(3).await;

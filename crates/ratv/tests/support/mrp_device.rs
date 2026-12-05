@@ -64,6 +64,10 @@ struct Log {
     no_item: NoItem,
     /// Queue requests for one item without artwork.
     item_requests: usize,
+    /// Answers queue requests with an error.
+    fail_queue: bool,
+    /// Does not answer queue requests.
+    no_queue_answer: bool,
     /// Sent on the data stream after the next read.
     push: Option<Vec<u8>>,
     /// Sent on the data stream as soon as it is set.
@@ -469,6 +473,12 @@ fn handle(env: &Envelope, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
         let mut l = log.lock().unwrap();
         if r.length == Some(1) && r.artwork_width.is_none() {
             l.item_requests += 1;
+        }
+        if l.no_queue_answer {
+            return None;
+        }
+        if l.fail_queue {
+            return Some(mrp(&proto::SetStateMessage::default(), id, 1));
         }
         let artwork = r.return_content_item_assets_in_user_completion == Some(true);
         if l.no_item == NoItem::Reply && !artwork {
