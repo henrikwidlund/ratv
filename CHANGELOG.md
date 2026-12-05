@@ -50,7 +50,8 @@ First release, version 0.1.0.
   audio and subtitle languages, chapters, and the extra fields of the Apple
   TV app (genre, age rating, season, episode, episode title). MRP data
   merged with state and position from Companion, which change sooner.
-  Companion data only when MRP is not connected.
+  Companion data only when MRP is not connected. Empty after Home when
+  nothing plays.
 - Now playing helpers for callers that keep their own fields:
   `mrp::position` (position at a time; a timestamp after that time counts
   as that time; `None` if `now` is not finite), `mrp::subtitle_state`,

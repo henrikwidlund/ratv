@@ -46,11 +46,14 @@ pub(crate) struct Merger {
     last: (Option<f64>, Option<f64>, Option<f32>),
     /// Position fixed at a rate change that came without a new position.
     held: Option<(f64, f64)>,
+    /// The last [`fields`](Self::fields) call set [`Fields::nothing_plays`].
+    was_empty: bool,
 }
 
 impl Merger {
     /// At the start, the Companion value is data from the device. It counts
-    /// as newer than `mrp_app`, so an empty value clears the app after Home.
+    /// as newer than `mrp_app`, so an empty Companion value makes the merged
+    /// value empty after Home.
     /// If MRP has no app yet, this also holds for the first MRP app, if it
     /// comes within [`FIRST_MRP_APP_WINDOW`].
     fn companion_known(&mut self, mrp_app: Option<&str>) {
@@ -85,7 +88,8 @@ impl Merger {
 const FIRST_MRP_APP_WINDOW: Duration = Duration::from_secs(2);
 
 /// Fields that the merge sets on top of the MRP data. Small, so a
-/// Companion change does not copy the whole [`NowPlaying`].
+/// Companion change does not copy the whole [`NowPlaying`], except after an
+/// empty value.
 #[derive(Debug)]
 pub(crate) struct Fields {
     state: Option<PlaybackState>,
@@ -96,42 +100,18 @@ pub(crate) struct Fields {
     artwork_data: Option<bytes::Bytes>,
     captions_enabled: Option<bool>,
     /// After Home, MRP may name an older app that plays nothing. When set,
-    /// [`Merger::fields`] sets state, rate, position and duration to `None`.
-    clear_app: bool,
+    /// the merged value is empty and the other fields are not used.
+    nothing_plays: bool,
+    /// The merged value before this one was empty. The merged value then
+    /// needs a copy of the base.
+    after_empty: bool,
 }
 
 impl Fields {
-    /// Sets the fields on `np`, which holds the MRP data of `base`.
-    /// Returns true if something changed.
-    fn apply(&self, base: &NowPlaying, np: &mut NowPlaying) -> bool {
-        let mut changed = self.apply_values(np);
-        let (app, app_name) = if self.clear_app {
-            (None, None)
-        } else {
-            (base.app.as_deref(), base.app_name.as_deref())
-        };
-        if np.app.as_deref() != app {
-            np.app = app.map(str::to_owned);
-            changed = true;
-        }
-        if np.app_name.as_deref() != app_name {
-            np.app_name = app_name.map(str::to_owned);
-            changed = true;
-        }
-        changed
-    }
-
-    /// Sets the fields on `np`, which is the base itself.
-    fn apply_to_base(&self, np: &mut NowPlaying) {
-        self.apply_values(np);
-        if self.clear_app {
-            np.app = None;
-            np.app_name = None;
-        }
-    }
-
-    /// Sets all fields but the app. Returns true if something changed.
-    fn apply_values(&self, np: &mut NowPlaying) -> bool {
+    /// Sets the fields on `np`, which holds the data of the base. Returns
+    /// true if something changed. Not for an empty merged value, see
+    /// [`nothing_plays`](Self::nothing_plays).
+    fn apply(&self, np: &mut NowPlaying) -> bool {
         let mut changed = false;
         changed |= set(&mut np.state, self.state);
         changed |= set(&mut np.rate, self.rate);
@@ -165,7 +145,8 @@ fn same_image(a: Option<&bytes::Bytes>, b: Option<&bytes::Bytes>) -> bool {
 
 impl Merger {
     /// MRP data, with state and position from Companion when Companion
-    /// changed them last for the same item. `now` is MRP time.
+    /// changed them last for the same item. Empty when nothing plays after
+    /// Home. `now` is MRP time.
     #[cfg(test)]
     pub(crate) fn merge(
         &mut self,
@@ -174,8 +155,11 @@ impl Merger {
         now: f64,
     ) -> NowPlaying {
         let mut np = mrp.cloned().unwrap_or_else(|| from_companion(comp));
-        self.fields(&np, mrp.is_some(), comp, now)
-            .apply_to_base(&mut np);
+        let fields = self.fields(&np, mrp.is_some(), comp, now);
+        if fields.nothing_plays {
+            return NowPlaying::default();
+        }
+        fields.apply(&mut np);
         np
     }
 
@@ -225,13 +209,14 @@ impl Merger {
             f.elapsed = Some(elapsed);
             f.elapsed_timestamp = Some(ts);
         }
-        // Without the app, nothing plays: no state, rate, position or duration.
-        if f.clear_app {
-            (f.state, f.rate, f.elapsed, f.elapsed_timestamp, f.duration) =
-                (None, None, None, None, None);
+        // Nothing plays: no position to hold at a later rate change.
+        if f.nothing_plays {
             self.held = None;
+            self.last = (None, None, None);
+        } else {
+            self.last = (f.elapsed, f.elapsed_timestamp, f.rate);
         }
-        self.last = (f.elapsed, f.elapsed_timestamp, f.rate);
+        f.after_empty = std::mem::replace(&mut self.was_empty, f.nothing_plays);
         f
     }
 
@@ -267,7 +252,8 @@ impl Merger {
             duration: mrp.duration,
             artwork_data: mrp.artwork_data.clone(),
             captions_enabled: mrp.captions_enabled,
-            clear_app: false,
+            nothing_plays: false,
+            after_empty: false,
         };
         if comp.title.is_some() && comp.title == mrp.title {
             f.artwork_data.clone_from(&comp.artwork);
@@ -285,11 +271,11 @@ impl Merger {
                 f.elapsed_timestamp = comp.elapsed_timestamp;
             }
         } else if has_mrp && mrp.title.is_none() {
-            // After Home, MRP keeps an app that plays nothing. Clear it when
-            // Companion stops, or when Companion, after it sent real data, has
-            // no state and no title (idle on Home). Not when MRP names a new
-            // app after that.
-            f.clear_app = match comp.state {
+            // After Home, MRP keeps an app that plays nothing, and may keep
+            // parts of its last item. Nothing plays when Companion stops, or
+            // when Companion, after it sent real data, has no state and no
+            // title (idle on Home). Not when MRP names a new app after that.
+            f.nothing_plays = match comp.state {
                 Some(companion::PlaybackState::Stopped) => self.app_from == Source::Companion,
                 None => {
                     self.companion_seen
@@ -419,9 +405,10 @@ pub(crate) fn spawn(
                     None => std::future::pending().await,
                 }
             };
-            // A new MRP value is copied, also when the Companion change comes
-            // first (see `update`). Else a Companion change only sets the
-            // merged fields in place.
+            // A new MRP value is copied, unless nothing plays, also when the
+            // Companion change comes first (see `update`). Else a Companion
+            // change sets the merged fields in place, sends an empty value
+            // when nothing plays, or copies the MRP data after an empty value.
             let (base_changed, comp_changed) = tokio::select! {
                 ok = mrp_changed => {
                     // `changed` marked the value as seen, so `update` cannot
@@ -528,7 +515,8 @@ impl Known {
     }
 }
 
-/// Merges the current values and sends the result if it changed.
+/// Merges the current values and sends the result if it changed. Sends an
+/// empty value when nothing plays after Home.
 /// `comp_changed`: the task woke for a Companion change.
 fn update(
     merger: &mut Merger,
@@ -551,29 +539,22 @@ fn update(
     // From the same borrow, so a Companion change that comes during this turn
     // is not marked as seen without this check.
     known.check(merger, mrp.as_deref(), comp_changed || comp.has_changed());
-    // A new MRP value is copied, also when the Companion change came first,
-    // so the fields are not set on the old item.
+    // A new MRP value is copied, unless nothing plays, also when the
+    // Companion change came first, so the fields are not set on the old item.
     let base_changed = base_changed || mrp.as_ref().is_some_and(watch::Ref::has_changed);
     let base = mrp
         .as_deref()
         .map_or_else(|| Cow::Owned(from_companion(&comp)), Cow::Borrowed);
     let fields = merger.fields(&base, mrp.is_some(), &comp, now);
-    if base_changed {
-        let np = match base {
-            Cow::Borrowed(b) => {
-                let mut np = b.clone();
-                fields.apply(b, &mut np);
-                np
-            }
-            // Companion data without MRP: no second copy.
-            Cow::Owned(mut np) => {
-                fields.apply_to_base(&mut np);
-                np
-            }
-        };
+    if fields.nothing_plays {
+        publish(tx, NowPlaying::default());
+    } else if base_changed || fields.after_empty {
+        // Companion data without MRP is moved: no second copy.
+        let mut np = base.into_owned();
+        fields.apply(&mut np);
         publish(tx, np);
     } else {
-        tx.send_if_modified(|np| fields.apply(&base, np));
+        tx.send_if_modified(|np| fields.apply(np));
     }
 }
 
@@ -824,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn stopped_after_home_clears_the_app() {
+    fn stopped_after_home_gives_an_empty_value() {
         let mut m = Merger::default();
         let playing = mrp("Nocturne", PlaybackState::Playing, 1.0, 10.0);
         merge(
@@ -838,14 +819,18 @@ mod tests {
         merge(&mut m, Some(&playing), &paused);
         let mut other_app = NowPlaying::default();
         other_app.app = Some("com.teliasonera.playplus.telia".into());
+        // Parts of an old item that MRP keeps.
+        other_app.artist = Some("Artist".into());
+        other_app.album = Some("Album".into());
+        other_app.artwork_id = Some("id".into());
+        other_app.artwork_url = Some("https://example.com/a.jpg".into());
         assert_eq!(merge(&mut m, Some(&other_app), &paused), other_app);
         let np = merge(
             &mut m,
             Some(&other_app),
             &comp(Some("Nocturne"), C::Stopped, 0.0, 10.0),
         );
-        assert_eq!(np.app, None);
-        assert_eq!(np.title, None);
+        assert_eq!(np, NowPlaying::default());
         // Without a stop from Companion, MRP keeps its app.
         let mut m = Merger::default();
         assert_eq!(
@@ -855,7 +840,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_home_clears_the_app() {
+    fn idle_home_gives_an_empty_value() {
         let mut m = Merger::default();
         let playing = mrp("Nocturne", PlaybackState::Playing, 1.0, 10.0);
         merge(
@@ -870,7 +855,7 @@ mod tests {
         let mut home = NowPlaying::default();
         home.app = playing.app.clone();
         let np = merge(&mut m, Some(&home), &idle);
-        assert_eq!((np.app, np.title, np.state), (None, None, None));
+        assert_eq!(np, NowPlaying::default());
         // Also when MRP changes first.
         let mut m = Merger::default();
         merge(
@@ -883,7 +868,7 @@ mod tests {
             Some(&home),
             &comp(Some("Nocturne"), C::Playing, 1.0, 10.0),
         );
-        assert_eq!(merge(&mut m, Some(&home), &idle).app, None);
+        assert_eq!(merge(&mut m, Some(&home), &idle), NowPlaying::default());
         // A new app after that is shown.
         let mut other = NowPlaying::default();
         other.app = Some("com.apple.TVMusic".into());
@@ -892,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn mrp_state_after_stop_keeps_the_app_cleared() {
+    fn mrp_state_after_stop_keeps_the_value_empty() {
         let mut m = Merger::default();
         let playing = mrp("Nocturne", PlaybackState::Playing, 1.0, 10.0);
         merge(
@@ -905,14 +890,14 @@ mod tests {
         home.app = playing.app.clone();
         home.state = Some(PlaybackState::Paused);
         let np = merge(&mut m, Some(&home), &stopped);
-        assert_eq!((np.app, np.state, np.rate), (None, None, None));
+        assert_eq!(np, NowPlaying::default());
         // Only the MRP state changes, the app is the same.
         home.state = None;
-        assert_eq!(merge(&mut m, Some(&home), &stopped).app, None);
+        assert_eq!(merge(&mut m, Some(&home), &stopped), NowPlaying::default());
     }
 
     #[test]
-    fn cleared_app_has_no_state_position_or_duration() {
+    fn nothing_plays_gives_an_empty_value() {
         // A paused item stays in the background while Home shows.
         // When the video opens again, Companion is idle for a short time
         // and MRP names the default player of the same app, which has a
@@ -928,13 +913,10 @@ mod tests {
         let mut default_player = paused.clone();
         default_player.title = None;
         default_player.duration = Some(3000.0);
+        assert!(default_player.artist.is_some());
         let np = merge(&mut m, Some(&default_player), &idle);
-        assert_eq!(
-            (np.app, np.state, np.rate, np.elapsed, np.elapsed_timestamp),
-            (None, None, None, None, None)
-        );
-        assert_eq!(np.duration, None);
-        // A position held before the clear is not shown after it.
+        assert_eq!(np, NowPlaying::default());
+        // A position held before the empty value is not shown after it.
         let mut m = Merger::default();
         let playing = mrp("Nocturne", PlaybackState::Playing, 1.0, 10.0);
         merge(
@@ -953,31 +935,19 @@ mod tests {
         let mut home = paused.clone();
         home.title = None;
         let np = merge(&mut m, Some(&home), &idle);
-        assert_eq!(
-            (np.app, np.state, np.rate, np.elapsed, np.elapsed_timestamp),
-            (None, None, None, None, None)
-        );
-        // The same app with a title again shows its own position.
-        let np = merge(&mut m, Some(&paused), &idle);
-        assert_eq!(
-            (np.app, np.state, np.elapsed, np.elapsed_timestamp),
-            (
-                paused.app,
-                paused.state,
-                paused.elapsed,
-                paused.elapsed_timestamp
-            )
-        );
+        assert_eq!(np, NowPlaying::default());
+        // The same app with a title again shows its own item and position.
+        assert_eq!(merge(&mut m, Some(&paused), &idle), paused);
     }
 
     #[test]
-    fn known_empty_companion_at_start_clears_the_app() {
+    fn known_empty_companion_at_start_gives_an_empty_value() {
         let mut m = Merger::default();
         let mut home = NowPlaying::default();
         home.app = Some("com.apple.TVWatchList".into());
         m.companion_known(home.app.as_deref());
         let idle = companion::NowPlaying::default();
-        assert_eq!(merge(&mut m, Some(&home), &idle).app, None);
+        assert_eq!(merge(&mut m, Some(&home), &idle), NowPlaying::default());
         // A new app after that is shown.
         let mut other = NowPlaying::default();
         other.app = Some("com.apple.TVMusic".into());
@@ -985,15 +955,18 @@ mod tests {
     }
 
     #[test]
-    fn known_empty_companion_before_mrp_app_clears_the_app() {
+    fn known_empty_companion_before_mrp_app_gives_an_empty_value() {
         let mut m = Merger::default();
         m.companion_known(None);
         let idle = companion::NowPlaying::default();
-        assert_eq!(merge(&mut m, Some(&NowPlaying::default()), &idle).app, None);
+        // MRP has no app yet, but keeps a part of an old item.
+        let mut old_item = NowPlaying::default();
+        old_item.artist = Some("Artist".into());
+        assert_eq!(merge(&mut m, Some(&old_item), &idle), NowPlaying::default());
         // The first MRP app comes after the start.
         let mut home = NowPlaying::default();
         home.app = Some("com.apple.TVWatchList".into());
-        assert_eq!(merge(&mut m, Some(&home), &idle).app, None);
+        assert_eq!(merge(&mut m, Some(&home), &idle), NowPlaying::default());
         // A new app after that is shown.
         let mut other = NowPlaying::default();
         other.app = Some("com.apple.TVMusic".into());
@@ -1009,9 +982,9 @@ mod tests {
         let mut app = NowPlaying::default();
         app.app = Some("com.apple.TVMusic".into());
         assert_eq!(merge(&mut m, Some(&app), &title_only), app);
-        // Companion goes idle after that: the app is cleared.
+        // Companion goes idle after that: the value is empty.
         let idle = companion::NowPlaying::default();
-        assert_eq!(merge(&mut m, Some(&app), &idle).app, None);
+        assert_eq!(merge(&mut m, Some(&app), &idle), NowPlaying::default());
     }
 
     #[test]
@@ -1058,7 +1031,10 @@ mod tests {
         let mut m = Merger::default();
         m.companion_known(None);
         let idle = companion::NowPlaying::default();
-        assert_eq!(merge(&mut m, Some(&NowPlaying::default()), &idle).app, None);
+        assert_eq!(
+            merge(&mut m, Some(&NowPlaying::default()), &idle),
+            NowPlaying::default()
+        );
         // The first MRP app comes at the end of the window, with a state but
         // no title.
         let mut loading = NowPlaying::default();
@@ -1165,7 +1141,7 @@ mod tests {
         home.app = Some("com.teliasonera.playplus.telia".into());
         let stopped = comp(Some("Nocturne"), C::Stopped, 0.0, 10.0);
         merge(&mut m, Some(&home), &companion::NowPlaying::default());
-        assert_eq!(merge(&mut m, Some(&home), &stopped).app, None);
+        assert_eq!(merge(&mut m, Some(&home), &stopped), NowPlaying::default());
         // Another app with the same (empty) state.
         let mut other = NowPlaying::default();
         other.app = Some("com.apple.TVMusic".into());
@@ -1228,7 +1204,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_home_at_connect_clears_the_app() {
+    async fn idle_home_at_connect_gives_an_empty_value() {
         // MRP connect returns before the device sends its app.
         let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
         let (_comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
@@ -1249,7 +1225,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_first_companion_event_clears_the_app() {
+    async fn late_first_companion_event_gives_an_empty_value() {
         // The Companion now playing fetch timed out at connect. The first
         // event comes later and is empty, as on the idle Home Screen.
         let mut home = NowPlaying::default();
@@ -1261,7 +1237,7 @@ mod tests {
         // The client sends the first event as a change, also when it is empty.
         comp_tx.send_modify(|_| {});
         changed(&mut rx).await.unwrap();
-        assert_eq!(rx.borrow().app, None);
+        assert_eq!(*rx.borrow(), NowPlaying::default());
         drop(task);
     }
 
@@ -1269,7 +1245,7 @@ mod tests {
     async fn app_after_late_first_companion_event_is_shown() {
         // The first Companion event comes late and MRP has no app yet. An app
         // that MRP sends after it is newer, so an empty Companion value does
-        // not clear it.
+        // not make the merged value empty.
         let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
         let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
         let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, false);
@@ -1321,7 +1297,7 @@ mod tests {
             mrp_tx.send_modify(|_| {});
             comp_tx.send_modify(|_| {});
             changed(&mut rx).await.unwrap();
-            assert_eq!(rx.borrow().app, None);
+            assert_eq!(*rx.borrow(), NowPlaying::default());
             drop(task);
         }
     }
@@ -1333,7 +1309,7 @@ mod tests {
         let (_mrp_tx, mrp_rx) = watch::channel(home.clone());
         let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
         let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, true);
-        assert_eq!(rx.borrow_and_update().app, None);
+        assert_eq!(*rx.borrow_and_update(), NowPlaying::default());
         // Companion closes: the MRP value is sent without a new MRP change.
         drop(comp_tx);
         changed(&mut rx).await.unwrap();
@@ -1480,7 +1456,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_clears_and_shows_the_app() {
+    async fn task_gives_an_empty_value_and_shows_the_app() {
         let playing = mrp("Nocturne", PlaybackState::Playing, 1.0, 10.0);
         let (mrp_tx, mrp_rx) = watch::channel(playing);
         let (comp_tx, comp_rx) = watch::channel(comp(Some("Nocturne"), C::Playing, 1.0, 10.0));
@@ -1495,41 +1471,26 @@ mod tests {
         other_app.elapsed = Some(5.0);
         other_app.elapsed_timestamp = Some(100.0);
         other_app.duration = Some(3000.0);
+        // Parts of an old item that MRP keeps.
+        other_app.artist = Some("Artist".into());
+        other_app.artwork_id = Some("id".into());
         mrp_tx.send_replace(other_app.clone());
         changed(&mut rx).await.unwrap();
         assert_eq!(*rx.borrow_and_update(), other_app);
-        // Companion stops: the app, state, position and duration are cleared in place.
+        // Companion stops: the value is empty, without an MRP change.
         comp_tx.send_replace(comp(Some("Nocturne"), C::Stopped, 0.0, 10.0));
         changed(&mut rx).await.unwrap();
-        {
-            let np = rx.borrow_and_update();
-            assert_eq!(
-                (&np.app, np.state, np.rate, np.elapsed, np.elapsed_timestamp),
-                (&None, None, None, None, None)
-            );
-            assert_eq!(np.duration, None);
-        }
-        // Companion plays again: the app, state, position and duration are shown again.
+        assert_eq!(*rx.borrow_and_update(), NowPlaying::default());
+        // Companion plays again: the MRP data is shown again, without an MRP change.
         comp_tx.send_replace(comp(Some("Other"), C::Playing, 1.0, 0.0));
         changed(&mut rx).await.unwrap();
-        {
-            let np = rx.borrow();
-            assert_eq!(
-                (&np.app, np.state, np.elapsed, np.elapsed_timestamp),
-                (
-                    &other_app.app,
-                    other_app.state,
-                    other_app.elapsed,
-                    other_app.elapsed_timestamp
-                )
-            );
-            assert_eq!(np.duration, other_app.duration);
-        }
+        assert_eq!(*rx.borrow_and_update(), other_app);
         drop(task);
     }
 
-    /// With MRP, the merge copies only when MRP changes. Without MRP, it
-    /// copies the Companion data. The counter is per thread.
+    /// With MRP, the merge copies only when MRP changes or after an empty
+    /// value. Without MRP, it copies the Companion data. The counter is per
+    /// thread.
     #[test]
     fn update_allocations() {
         use allocation_counter::measure;
@@ -1593,6 +1554,35 @@ mod tests {
         // A Companion wake that also sees an MRP change: the same copy.
         assert!(info.count_total <= 4, "Companion wake allocated {info:?}");
         assert_eq!(rx.borrow().artist.as_deref(), Some("Other"));
+
+        // Nothing plays: the empty value needs no copy. An MRP change keeps
+        // the value empty.
+        mrp_tx.send_modify(|np| np.title = None);
+        comp_tx.send_modify(|c| c.state = Some(C::Stopped));
+        assert_ne!(*rx.borrow(), NowPlaying::default());
+        let info = measure(|| run(&mut m, Some(&mut mrp_rx), false, true));
+        assert_eq!(info.count_total, 0, "empty value allocated {info:?}");
+        assert_eq!(*rx.borrow(), NowPlaying::default());
+        mrp_tx.send_modify(|np| np.artist = Some("Third".into()));
+        run(&mut m, Some(&mut mrp_rx), true, false);
+        assert_eq!(*rx.borrow(), NowPlaying::default());
+        // Something plays again: a Companion change copies the MRP data.
+        comp_tx.send_modify(|c| c.state = Some(C::Playing));
+        let info = measure(|| run(&mut m, Some(&mut mrp_rx), false, true));
+        // App, app name and artist.
+        assert!(info.count_total <= 3, "copy after empty allocated {info:?}");
+        assert_eq!(rx.borrow().artist.as_deref(), Some("Third"));
+        assert_eq!(rx.borrow().app, mrp_rx.borrow().app);
+        // With a title again, a Companion change sets the fields in place.
+        mrp_tx.send_modify(|np| np.title = Some("Nocturne".into()));
+        run(&mut m, Some(&mut mrp_rx), true, false);
+        assert_ne!(rx.borrow().elapsed, Some(40.0));
+        let info = measure(|| {
+            comp_tx.send_modify(|c| c.elapsed = Some(40.0));
+            run(&mut m, Some(&mut mrp_rx), false, true);
+        });
+        assert_eq!(info.count_total, 0, "change after empty allocated {info:?}");
+        assert_eq!(rx.borrow().elapsed, Some(40.0));
 
         m.mrp_closed();
         let info = measure(|| {

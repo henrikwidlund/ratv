@@ -671,12 +671,12 @@ impl AppleTv {
     /// [`NowPlaying::captions_enabled`] are set when both name the same item.
     /// Without MRP, only the Companion data: title, state, rate, position,
     /// duration, artwork and subtitles on or off, and the app only for the
-    /// Apple TV app. With both, the app is cleared after Home when MRP has no
-    /// title and Companion says that nothing plays; state, rate, position and
-    /// duration are then `None`; artist, album, artwork and captions stay. A
-    /// first value that is not empty counts as a change. When MRP closes, only
-    /// the Companion data stays; when Companion closes, only the MRP data.
-    /// When all its protocols have closed, the
+    /// Apple TV app. With both, the value is empty (equal to
+    /// `NowPlaying::default()`) after Home when MRP has no title and
+    /// Companion says that nothing plays, also if MRP still names an app or
+    /// parts of an item. A first value that is not empty counts as a change.
+    /// When MRP closes, only the Companion data stays; when Companion closes,
+    /// only the MRP data. When all its protocols have closed, the
     /// receiver keeps the last value and closes. A merged receiver also
     /// closes when all clones of this handle are dropped. Keep each
     /// `borrow()` short, and do not borrow another now playing receiver
@@ -945,7 +945,8 @@ impl AppleTv {
     /// playback calls do (see [`ClientOptions::state_wait`]), so that the
     /// now playing state is current. If playback is paused, it then resumes
     /// it as [`play`](Self::play) does. Otherwise only Menu is sent, also
-    /// when the device sends no now playing data.
+    /// when the device sends no now playing data. When nothing plays, the
+    /// wait lasts until the end of `state_wait`.
     ///
     /// From the start of the wake, `last_power_state` is
     /// [`AttentionState::Awake`] until the device sends a state, so only one

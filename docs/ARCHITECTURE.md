@@ -146,6 +146,8 @@ stateDiagram-v2
   name the same item, Companion sets the state, rate and position if it
   changed them last, and gives the artwork and whether subtitles are on.
   Companion reports state changes about 0.5 s sooner.
+- After Home, when MRP has no title and Companion says that nothing
+  plays, the merged value is empty.
 - With Companion only, the merged value is the Companion data.
 - When Companion closes, the merged value has MRP data only.
 - When MRP closes, the merged value has Companion data only.

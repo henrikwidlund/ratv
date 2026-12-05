@@ -227,6 +227,8 @@ async fn control() -> Result<(), Box<dyn std::error::Error>> {
 Companion, which change about 0.5 s sooner. The artwork image and whether
 subtitles are on also come from Companion, when both protocols name the
 same item.
+After Home, when MRP has no title and Companion says that nothing plays,
+the value is empty (equal to `NowPlaying::default()`).
 
 The Apple TV app sends some fields in a separate archive, not in the normal
 metadata fields. `NowPlaying` reads them too: genre and age rating for
