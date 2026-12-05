@@ -349,6 +349,25 @@ mod mrp_device {
                 assert_graceful(&mrp_log, &comp_log).await;
             }
 
+            /// When both protocols fail, `refresh` returns the Companion
+            /// error.
+            #[tokio::test]
+            async fn refresh_returns_companion_error_first() {
+                let mut options = mrp::options();
+                options.connect_timeout = Some(mrp::WAIT_LIMIT);
+                // Short, so the fetch without an answer ends soon.
+                options.timeout = std::time::Duration::from_millis(300);
+                let (mrp_log, comp_log, tv) = connect_with(|_| {}, &options).await;
+                let fetches = comp_log.lock().unwrap().now_playing_fetches;
+                comp_log.lock().unwrap().no_now_playing = true;
+                tv.mrp().unwrap().close().await.unwrap();
+                let err = tv.refresh().await.unwrap_err();
+                assert!(matches!(err, ratv::Error::NoAnswer(_)), "{err}");
+                assert_eq!(comp_log.lock().unwrap().now_playing_fetches, fetches + 1);
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+            }
+
             /// `close` and a drop of the last clone end the sessions and
             /// close all connections gracefully.
             #[tokio::test]

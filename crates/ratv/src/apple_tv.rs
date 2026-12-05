@@ -1626,6 +1626,11 @@ impl AppleTv {
     /// [`now_playing`](Self::now_playing) gets the answers shortly after. For
     /// [`media_controls`](Self::media_controls), see
     /// [`companion::Client::refresh`].
+    /// The answer to the Companion now playing fetch of this call alone does
+    /// not make [`now_playing_known`](Self::now_playing_known) true. A now
+    /// playing event that can be read does, also one that the device sends
+    /// for this fetch. A now playing change from MRP does too. An MRP answer
+    /// that changes nothing does not.
     /// An error answer from the device counts as success. A protocol that did
     /// not connect is not asked.
     /// Companion may ask for the power state and not for now playing, or

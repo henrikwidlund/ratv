@@ -495,11 +495,15 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
             "_interest" => {
                 let reg = msg.field("_regEvents").and_then(Value::as_array).unwrap();
                 let has = |name: &str| reg.iter().any(|v| v.as_str() == Some(name));
-                // The first one of a session is from the connect.
-                if !interest_seen {
+                // The first one of a session is from the connect. A later
+                // one is from a refresh.
+                if interest_seen {
+                    assert_eq!(reg.len(), 1);
+                } else {
                     assert!(has("_siriEndpoint"));
                     interest_seen = true;
                 }
+                assert!(msg.field("_deregEvents").is_none());
                 let flags = {
                     let mut log = log.lock().unwrap();
                     log.interests += 1;

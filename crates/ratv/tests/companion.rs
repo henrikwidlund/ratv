@@ -332,6 +332,8 @@ async fn disconnect_fails_pending_requests() {
         .unwrap();
     assert!(reason.is_some());
     assert!(!client.is_connected());
+    let err = client.refresh().await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
     log.no_close_check("the fake device is stopped, so it sees no close");
 }
 
@@ -1808,6 +1810,8 @@ async fn refresh_without_fetch_answers_only_registers() {
         assert_eq!(l.interests, 2);
     }
     client.close().await.unwrap();
+    let err = client.refresh().await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
     log.assert_closes(1).await;
 }
 
@@ -2461,6 +2465,38 @@ async fn apple_tv_now_playing_wait_ends_on_data() {
         tv.close().await.unwrap();
         log.assert_closes(1).await;
     }
+}
+
+/// A fetch answer of a refresh does not make now playing known. A now
+/// playing event does, also an empty one.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn apple_tv_refresh_answer_alone_is_not_known() {
+    use ratv::AppleTv;
+
+    let (client, log) = connect_with(Log {
+        fail_now_playing: true,
+        ..Log::default()
+    })
+    .await;
+    let tv = AppleTv::from_clients(Some(client), None, &options()).unwrap();
+    assert!(!tv.now_playing_known());
+    {
+        let mut l = log.lock().unwrap();
+        l.fail_now_playing = false;
+        l.silent_now_playing = true;
+    }
+    tv.refresh().await.unwrap();
+    assert_eq!(log.lock().unwrap().now_playing_fetches, 2);
+    assert!(!tv.wait_now_playing_known(Duration::from_millis(100)).await);
+    // The fake sends an empty event before the accounts answer.
+    log.lock().unwrap().late_now_playing = true;
+    let (known, accounts) = tokio::join!(tv.wait_now_playing_known(WAIT_LIMIT), tv.accounts());
+    accounts.unwrap();
+    assert!(known);
+    assert_eq!(tv.now_playing().borrow().title, None);
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
 }
 
 /// A handle from a Companion client that was connected on its own.

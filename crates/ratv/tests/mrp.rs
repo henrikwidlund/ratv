@@ -368,6 +368,8 @@ async fn closed_by_device() {
     let err = client.press(Button::Select).await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
     assert!(err.is_not_sent());
+    let err = client.refresh().await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
     // Nothing to close any more.
     client.close().await.unwrap();
     // Control and events. The device closed the data connection first.
