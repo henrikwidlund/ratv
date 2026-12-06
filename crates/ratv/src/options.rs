@@ -86,8 +86,8 @@ pub struct ClientOptions {
     )]
     /// forward and rewind but do not handle them well. For these apps,
     /// `begin_fast_forward` and `begin_rewind` skip instead when the app
-    /// lists skip. The default has Disney+, which goes back to the start
-    /// position when fast forward or rewind ends.
+    /// lists skip. The default has Disney+, which does not stop when asked:
+    /// it continues, or goes back to the start position.
     pub skip_only_apps: Vec<String>,
 }
 

@@ -300,7 +300,7 @@ impl Scrubs {
 /// | Feature | Protocol |
 /// |---------|----------|
 /// | buttons | Companion, else MRP |
-/// | play, pause, next, previous, skip, fast forward, rewind | MRP, else Companion |
+/// | play, pause, play/pause, next, previous, skip, fast forward, rewind | MRP, else Companion |
 /// | seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, artwork, volume state, mute | MRP |
 /// | now playing | MRP, with Companion merged in, else Companion |
 /// | volume | MRP, else Companion |
@@ -666,7 +666,7 @@ impl AppleTv {
 
     /// What the device plays.
     ///
-    /// MRP data. With Companion, state and position change about 0.5 s
+    /// MRP data. With Companion, state, rate and position change about 0.5 s
     /// sooner, and [`NowPlaying::artwork_data`] and
     /// [`NowPlaying::captions_enabled`] are set when both name the same item.
     /// Without MRP, only the Companion data: title, state, rate, position,

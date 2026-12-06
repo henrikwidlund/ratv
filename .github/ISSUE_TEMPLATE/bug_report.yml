@@ -74,7 +74,7 @@ body:
         Add any other context about the problem. Attach debug logs from when the issue happens.
         The library logs with `tracing`. With `tracing-subscriber`, set `RUST_LOG=ratv=debug`.
         Use `RUST_LOG=ratv=trace` to also log each message.
-        The logs do not contain credentials, keys or PINs. Do not enable the `sensitive-logs` feature for logs you share.
+        The logs do not contain credentials, keys, PINs, text, account data or audio. Do not enable the `sensitive-logs` feature for logs you share.
 
         Tip: Click this area and drag in images or log files.
     validations:
