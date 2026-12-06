@@ -15,23 +15,23 @@ First release, version 0.1.0.
   connects a closed protocol again, or one that did not connect.
 - Discovery: mDNS scan over IPv4 and IPv6, scan of given addresses when
   multicast is blocked, `scan_until` to end early.
-- Pairing with the PIN that the TV shows. One set of credentials works for
-  Companion and MRP.
+- Pairing with the PIN that the TV shows. On recent tvOS versions,
+  credentials from Companion pairing also work for MRP.
 - Remote control: buttons, playback, seek, skip, fast forward and rewind,
   playback speed, shuffle and repeat, chapters, rating, like and dislike,
   app switcher, control center, power, volume, text input, touch.
-- `AppleTv::play_pause` in the screensaver wakes the device with Menu at
-  once and does not toggle. Right after the MRP connect, it then waits for
-  the app's command list (`ClientOptions::state_wait`), so that the now
-  playing state is current. If playback is paused, it then resumes it as
-  `play` does. This needs an open Companion connection. Of several calls
-  at the same time, only one wakes the device; the others toggle.
-- `last_power_state` on `AppleTv` and `companion::Client`: the power state
-  read when connecting and updated with each power state event, also an
-  unknown one, without a request. A fetch answer (at connect or from
-  `power_state`) sets it only while there was no event and no known
-  answer; an unknown answer is not stored, so a later answer can still set
-  it. An unknown state from an event counts as set.
+- `AppleTv::play_pause` in the screensaver, with an open Companion
+  connection: sends Menu at once to wake the device and does not toggle.
+  Right after the MRP connect, it then waits for the app's command list
+  (`ClientOptions::state_wait`), so that the now playing state is current.
+  If playback is paused, it then resumes it as `play` does. If several
+  calls run at the same time, only one wakes the device; the others toggle.
+- `last_power_state` on `AppleTv` and `companion::Client`: the last known
+  power state. Reading it sends no request. Each power state event sets it,
+  also an event with an unknown state. A fetch answer (at connect or from
+  `power_state`) sets it only if no event and no known answer came before.
+  An unknown fetch answer is not stored, so a later answer can still set
+  it.
 - `refresh` on `AppleTv`, `companion::Client` and `mrp::Client`: asks the
   device for its state again, for example after the host was asleep.
   Companion asks for the media control flags and now playing, MRP for the
@@ -52,14 +52,14 @@ First release, version 0.1.0.
   merged with state and position from Companion, which change sooner.
   Companion data only when MRP is not connected. Empty after Home when
   nothing plays.
-- Now playing helpers for callers that keep their own fields:
-  `mrp::position` (position at a time; a timestamp after that time counts
-  as that time; `None` if `now` is not finite), `mrp::subtitle_state`,
-  `mrp::listed` (whether the app's command list has a command, `None`
-  without a list) and `mrp::same_rate` (true if two rates differ by less
-  than 0.01).
-  The `NowPlaying` methods `position`, `subtitle_state` and `listed` call
-  them.
+- Now playing helpers for callers that keep their own fields. The
+  `NowPlaying` methods `position`, `subtitle_state` and `listed` call them.
+  - `mrp::position`: the position at the time `now`. A timestamp after `now`
+    counts as `now`. `None` if `now` is not finite.
+  - `mrp::subtitle_state`.
+  - `mrp::listed`: whether the app's command list has a command, `None`
+    without a list.
+  - `mrp::same_rate`: true if two rates differ by less than 0.01.
 - `mrp::skip_interval` and `NowPlaying::skip_interval`: the app's skip
   interval only if it is in the range of positive normal 32-bit floats:
   from `f32::MIN_POSITIVE` to `f32::MAX`. Else 10 s.
@@ -91,31 +91,36 @@ First release, version 0.1.0.
   `ClientOptions` is zero (`Argument::Timeout`, `ConnectTimeout`,
   `StallTimeout`, `WriteTimeout`), and pairing if `PairOptions::timeout`
   is zero.
-- `Error::is_transient`: true if the same call can work when it is tried
-  again later. `Error::is_closed`, `is_refused`, `is_network_down`,
-  `is_timeout`, `is_transient`, `is_auth` and `is_other_device` also check
-  the cause of a failed pairing step. `Error::root_cause` gives that cause.
-  `is_network_down` is also true when the system reports that the device is
-  down (`EHOSTDOWN`), for example on macOS when it sleeps.
+- `Error` helpers: `is_closed`, `is_refused`, `is_network_down`,
+  `is_timeout`, `is_not_reading`, `is_transient`, `is_auth`,
+  `is_other_device`, `is_rejected`, `is_too_large` and `is_not_sent`.
+  - `is_transient`: true if the same call can work when it is tried again
+    later.
+  - `is_not_reading`: true when the device does not read what is sent
+    (`SendTimeout` or `QueueFull`).
+  - `is_network_down`: also true when the system reports that the device is
+    down (`EHOSTDOWN`), for example on macOS when the device sleeps.
+  - `is_closed`, `is_refused`, `is_network_down`, `is_timeout`,
+    `is_not_reading`, `is_transient`, `is_auth` and `is_other_device` also
+    check the cause of a failed pairing step. `Error::root_cause` gives that
+    cause.
+- `Error::mrp_device_code` gives the code of an MRP device error.
+  `mrp::ErrorCodes` names the codes, for example
+  `CouldNotFindNowPlayingClient` from `artwork` when no app plays.
 - `ClientOptions::write_timeout` limits each write on an open connection
   (default 10 s).
 - A Companion connect that fails because the connection closed during
   the requests after pair-verify gives the reason of the close, for
   example `Error::Timeout` for a write that hit `write_timeout`. The
   `stall_timeout` retry then works as with MRP.
-- `Error::is_not_reading` is true when the device does not read what is
-  sent (`SendTimeout` or `QueueFull`), also as the cause of a failed
-  pairing step.
-- `Error::mrp_device_code` gives the code of an MRP device error, and
-  `mrp::ErrorCodes` names the codes, for example
-  `CouldNotFindNowPlayingClient` from `artwork` when no app plays.
 - Pairing fails with `Error::InvalidArgument(Argument::Name)` if
   `PairOptions::name` has a control character.
-- `companion` exports `Message`, `MessageType`, `Outgoing` and the OPACK
-  module as `companion::opack`, and `mrp` exports `Payload` and `proto`,
-  for `request`, `send` and `send_event` of the clients with your own
-  messages. Own Companion messages write with `opack::Encoder`, and
-  `Message::field` returns an `opack::Value`.
+- Own messages: `companion::Client::request` and `send_event` take any
+  `companion::Outgoing`. `companion` exports `Message`, `MessageType`,
+  `Outgoing` and the OPACK module (`companion::opack`); write the content
+  with `opack::Encoder`, and `Message::field` returns an `opack::Value`.
+  `mrp::Client::request` and `send` take any `mrp::Payload`; the message
+  types are in `mrp::proto`.
 - `ended` of `Siri` and `companion::Siri` takes `&self`. `Debug` of
   `Siri`, `companion::Siri` and `mrp::Siri` shows counts and flags, not
   the audio.
@@ -123,19 +128,20 @@ First release, version 0.1.0.
   `Endpoints::new`; a struct literal does not compile. A `match` on `Siri`
   needs a wildcard arm.
 - `ratv_mrp::Error` implements `Clone`, `PartialEq` and `Eq`.
-- `mrp::Client::set_volume` and `set_muted` use the output device id of
-  the last device info that the device sent. When that id changes to
-  another id, the client asks the device for the volume again.
+- `mrp::Client::set_volume` and `set_muted` use the output device UID of
+  the last device info that the device sent. When the UID changes to
+  another UID, the client asks the device for the volume again.
 - An empty frame on an encrypted Companion connection is accepted.
 - `ratv_discovery::Collector` keeps at most 1024 instances, 1024 hosts and
   16 addresses for each host. More entries are ignored.
 - `MediaControlFlags::is_empty`, and `NowPlaying::known_duration` (MRP and
   Companion): the duration only if it is above 0.
-- Limits for data from the device: a binary plist with more string bytes
-  than 16 times its size (at least 64 KiB) is refused
-  (`bplist::Error::TooManyStringBytes`), an OPACK string is
-  checked one time also when it is referenced many times, and mDNS records
-  with TTL 0 are not used.
+- Limits for data from the device:
+  - A binary plist can use string bytes up to 16 times its size, or up to
+    64 KiB if that is more. More gives `bplist::Error::TooManyStringBytes`.
+  - An OPACK string is checked one time, also when it is referenced many
+    times.
+  - mDNS records with TTL 0 are not used.
 - An archived field that is not sent (`$null`) reads as not set, not as
   the text `$null`.
 - A unicast scan waits up to 100 ms after an answer before it asks for
@@ -149,11 +155,11 @@ First release, version 0.1.0.
   `FrameTooLarge`.
 - `Debug` of `ratv_companion::Connection`, `ratv_airplay::Channel` and
   `ratv_airplay::DataStream` shows buffer lengths, not content.
-- API docs on docs.rs show the features that each item needs.
+- API docs of `ratv` and `ratv-mrp` on docs.rs show the features that each
+  item needs.
 - Sans-IO protocol crates: `ratv-codec`, `ratv-hap`, `ratv-companion`,
   `ratv-airplay`, `ratv-mrp`, `ratv-discovery`.
-- Platforms: Linux, macOS and Windows on x64 and arm64, including
-  ARM Linux boards (aarch64).
-  Minimum supported Rust version 1.100.
+- Platforms: Linux, macOS and Windows, on x64 and arm64.
+- Minimum supported Rust version: 1.100.
 
 [Unreleased]: https://github.com/henrikwidlund/ratv/commits/main

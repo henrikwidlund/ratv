@@ -5,6 +5,7 @@ Apple TV for the Companion protocol and AirPlay 2.
 
 - Pair-setup: first pairing with a PIN (SRP), or transient pairing.
 - Pair-verify: key agreement for each connection with stored credentials.
+- `Credentials`: the result of pairing, with a text form to store.
 - ChaCha20-Poly1305 frame encryption.
 
 The crate does no I/O. Functions take received bytes and return bytes to send.

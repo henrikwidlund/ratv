@@ -1,4 +1,5 @@
 **Copyright notice**
+
 This template is based on https://github.com/dotnet/runtime/blob/main/CONTRIBUTING.md
 
 # Contributing to `ratv`
@@ -21,7 +22,7 @@ Please do:
 
 - **DO** follow the style of the file you change, even if it differs from the general guidelines.
 - **DO** run `cargo fmt` and `cargo clippy` before you push.
-- **DO** use `tcp::connect`, `tcp::write_all` and `tcp::close_gracefully` (`crates/ratv/src/tcp.rs`) for TCP connections. `clippy.toml` blocks the direct connect, write and shutdown calls.
+- **DO** use `tcp::connect`, `tcp::write_all` and `tcp::close_gracefully` (`crates/ratv/src/tcp.rs`) for TCP connections. `clippy.toml` blocks the direct connect, write, flush and shutdown calls.
 - **DO** keep discussions focused. For a new topic, open a new issue.
 
 Please do not:
@@ -46,13 +47,14 @@ Describe breaking changes in the PR and explain why they are needed.
 2. Create a fork of the repository on GitHub, if you do not have one.
 3. In your fork, create a branch from `main` (`git checkout -b mybranch`).
     - Use a name that shows the purpose, for example `githubhandle/bug-description` or `githubhandle/feat-issue_id`.
-4. Make and commit your changes to the branch.
-    - Follow [Commit Messages](#commit-messages).
+4. Make your changes on the branch.
 5. Add tests for your change, if applicable.
-6. Run the checks that CI runs:
+6. Run the checks that CI runs. `cargo deny` and `cargo audit` need
+   `cargo-deny` and `cargo-audit`:
     ```
+    export RUSTFLAGS="-D warnings"
     cargo fmt --all --check
-    RUSTFLAGS="-D warnings" cargo clippy --locked --workspace --all-targets --all-features
+    cargo clippy --locked --workspace --all-targets --all-features
     cargo test --locked --workspace --all-features --no-fail-fast
     cargo test --locked -p ratv
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
@@ -62,29 +64,32 @@ Describe breaking changes in the PR and explain why they are needed.
     cargo audit --file fuzz/Cargo.lock
     cargo run --locked -p proto-gen && git diff --exit-code crates/ratv-mrp/src/generated.rs crates/ratv-mrp/src/payloads.rs
     cargo fmt --manifest-path fuzz/Cargo.toml --check
-    RUSTFLAGS="-D warnings" cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets
+    cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets
     for f in "" companion mrp discovery companion,mrp mrp,opus companion,mrp,discovery; do
-      RUSTFLAGS="-D warnings" cargo clippy --locked -p ratv --no-default-features --features "$f" --all-targets
-      RUSTFLAGS="-D warnings" cargo check --locked -p ratv --no-default-features --features "$f"
+      cargo clippy --locked -p ratv --no-default-features --features "$f" --all-targets
+      cargo check --locked -p ratv --no-default-features --features "$f"
       cargo test --locked -p ratv --no-default-features --features "$f" --doc
       RUSTDOCFLAGS="-D warnings" cargo doc --locked -p ratv --no-deps --no-default-features --features "$f"
     done
     ```
     - All checks must pass.
-    - CI also runs these checks. Most need extra tools or toolchains:
+    - CI also runs these checks. Run them in the same shell, so that
+      `RUSTFLAGS` is set. The last three need an extra toolchain, target or
+      tool:
         ```
         cargo publish --workspace --dry-run --locked
-        export RUSTFLAGS="-D warnings"
         # The version is `rust-version` in `Cargo.toml`.
         cargo +1.100 check --locked --workspace --all-targets --all-features
         cargo build --locked -p ratv --profile embedded --target aarch64-unknown-linux-gnu
         cargo llvm-cov --locked --workspace --all-features --summary-only --ignore-filename-regex '(generated\.rs|tools/)' --fail-under-lines 90
         ```
-7. Create a PR against the **main** branch.
+7. Commit your changes to the branch.
+    - Follow [Commit Messages](#commit-messages).
+8. Create a PR against the **main** branch.
     - Describe the issue or improvement, the type of change and linked issues.
     - Check that all CI checks pass.
-8. Wait for feedback from the maintainers.
-9. When the maintainers approve and all checks pass, the PR is merged.
+9. Wait for feedback from the maintainers.
+10. When the maintainers approve and all checks pass, the PR is merged.
     - You can delete your branch after the merge.
 
 ## Testing with real devices
@@ -95,7 +100,7 @@ tested with.
 
 ## Commit Messages
 
-Format commit messages like this (based on [A Note About Git Commit Messages](http://tbaggery.com/2008/04/19/a-note-about-git-commit-messages.html)):
+Format commit messages like this (based on [A Note About Git Commit Messages](https://tbaggery.com/2008/04/19/a-note-about-git-commit-messages.html)):
 
 ```
 Summarize change in 50 characters or less
@@ -134,9 +139,11 @@ workflow passed for it on `main`, checks the crate
 versions and `CHANGELOG.md`, and builds the crates with
 `cargo publish --dry-run`. Then it publishes the crates to crates.io without a
 build (`--no-verify`), so that no build code runs while the token is set.
-It attests the build provenance of the published `.crate` files. Then it
-creates a GitHub release with the text of the `CHANGELOG.md`
-section. It skips crates that are already on crates.io.
+It skips crates that are already on crates.io. It attests the build
+provenance of the `.crate` files that it published. Then it creates a
+GitHub release with the text of the `CHANGELOG.md` section. On pull
+requests that change the crates, `Cargo.toml`, `Cargo.lock`, `README.md` or
+this workflow, it only runs `cargo publish --dry-run`.
 
 Steps for each release:
 
@@ -163,8 +170,9 @@ Setup for the first release:
 
 1. On GitHub, create the environment `release` with a deployment tag rule
    `v*`.
-2. Do release steps 1 to 3. In the same change, replace the git dependency
-   in the "Install" section of `crates/ratv/README.md` with the crates.io
+2. Do release steps 1 to 3. In the same change, update the "Install" section
+   of `crates/ratv/README.md`: remove the line "The crates are not on
+   crates.io yet. Use the repository:", and replace the git dependency with the crates.io
    version, for example `ratv = "0.1"`. The README is part of the published
    crate. `README.md` in the repository root is a symlink to it.
 3. From a clean checkout of that commit on `main`, publish the first version
@@ -186,4 +194,5 @@ Setup for the first release:
    `ratv-hap`, `ratv-mrp`): owner `henrikwidlund`, repository `ratv`,
    workflow `release.yml`, environment `release`.
 5. Do release step 4. All crates are already on crates.io, so the workflow
-   only creates the GitHub release.
+   publishes nothing and only creates the GitHub release. The first version
+   has no build provenance attestation.

@@ -27,18 +27,52 @@ Contents:
 
 ## What it does
 
+What you can do:
+
+- Discovery with mDNS, and pairing with the PIN that the TV shows.
+- Remote keys: arrows, select, menu, home, play/pause, volume, Siri, Guide,
+  channel up and down, screensaver and more (see `Key`). Double tap, hold,
+  and separate key down and up. `app_switcher`, `context_menu` and
+  `control_center` open those screens.
+- Touch: swipe and tap.
+- Power: wake, sleep and the power state.
+- Apps: list installed apps, launch an app, open a URL.
+- User accounts: list them and switch.
+- Text input: read, set, append and clear the focused text field.
+- Playback: play, pause, play/pause (with Companion, wakes the device from
+  the screensaver), stop, next, previous, seek, skip, fast forward,
+  rewind, playback speed, shuffle, repeat, chapters, audio and subtitle
+  languages, rating, like and dislike.
+- Now playing: title, artist, album, genre, age rating, season,
+  episode, state, rate, position, duration, artwork, subtitles on or off, and the
+  commands that the app supports. See [Now playing](#now-playing) for the
+  Apple TV app.
+- Play queue of the player (`NowPlaying::up_next`), and play an item from
+  it.
+- Volume and mute, AirPlay output devices.
+- Which media controls the now playing app supports, and whether the Guide
+  button does something on the current screen.
+- Siri voice input.
+
 `AppleTv` connects with two protocols, Companion and MRP over AirPlay 2.
-Each method uses the protocol that supports it:
+Each method uses the protocol that supports it. "A, else B" means: A is used
+when it is open, B when A is not open. When the app does not list a command over
+MRP, the calls in the second row use another way to do the same, for example
+Companion or a key press.
 
 | Feature                                                                                                   | Protocol                                      |
 |-----------------------------------------------------------------------------------------------------------|-----------------------------------------------|
 | buttons                                                                                                   | Companion, else MRP                           |
-| play, pause, next, previous, skip, fast forward, rewind                                                   | MRP, else Companion                           |
+| play, pause, play/pause, next, previous, skip, fast forward, rewind                                       | MRP, else Companion                           |
 | seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, artwork, volume state, mute | MRP                                           |
 | now playing                                                                                               | MRP, with Companion merged in, else Companion |
 | volume                                                                                                    | MRP, else Companion                           |
 | power, apps, accounts, text input, swipe, tap                                                             | Companion                                     |
 | Siri                                                                                                      | Companion, else MRP                           |
+
+Some keys work with one protocol only: `Key::TopMenu` needs MRP.
+`Key::Guide`, `PageUp`, `PageDown`, `Screensaver`, `ChannelUp` and
+`ChannelDown` need Companion.
 
 Some calls are only on the protocol clients from `AppleTv::companion` and
 `AppleTv::mrp`, for example Companion events and changes to the output
@@ -53,35 +87,11 @@ What each protocol gives. This matters for a build with one protocol only
   rewind), now playing (title, state, rate, position, duration, artwork,
   subtitles on or off), which media controls the now playing app supports,
   Guide button support, Siri voice input.
-- MRP: keys, now playing (all fields except the artwork image and
-  subtitles on or off), artwork, playback commands, languages, chapters, play
-  queue, volume, output devices, Siri voice input.
-
-What you can do:
-
-- Discovery with mDNS, and pairing with the PIN that the TV shows.
-- Remote keys: arrows, select, menu, home, play/pause, volume, Siri, Guide,
-  channel up and down, screensaver and more (see `Key`). Double tap, hold,
-  and separate key down and up. `app_switcher`, `context_menu` and
-  `control_center` open those screens.
-- Touch: swipe and tap.
-- Power: wake, sleep and the power state.
-- Apps: list installed apps, launch an app, open a URL.
-- User accounts: list them and switch.
-- Text input: read, set, append and clear the focused text field.
-- Playback: play, pause, stop, next, previous, seek, skip, fast forward,
-  rewind, playback speed, shuffle, repeat, chapters, audio and subtitle
-  languages, rating, like and dislike.
-- Now playing: title, artist, album, genre, age rating, season,
-  episode, state, rate, position, duration, artwork, subtitles on or off, and the
-  commands that the app supports. The Apple TV app sends some of them in a
-  separate archive, see [Now playing](#now-playing).
-- Play queue of the player (`NowPlaying::up_next`), and play an item from
-  it.
-- Volume and mute, AirPlay output devices.
-- Which media controls the now playing app supports, and whether the Guide
-  button does something on the current screen.
-- Siri voice input.
+- MRP: keys, now playing (all fields except the image in
+  `NowPlaying::artwork_data` and subtitles on or off), the artwork image on
+  request (`artwork`), all playback commands (also seek, stop, shuffle,
+  repeat, speed, rating, like and dislike), languages, chapters, play queue,
+  volume and mute, output devices, Siri voice input.
 
 The version is 0.1. The API can change.
 
@@ -118,6 +128,10 @@ ratv = { git = "https://github.com/henrikwidlund/ratv" }
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
+With these tokio features, use `#[tokio::main(flavor = "current_thread")]`
+on `main`. The default `#[tokio::main]` needs the tokio feature
+`rt-multi-thread`.
+
 `cargo doc -p ratv --open` shows the full API.
 
 ## Usage
@@ -125,7 +139,8 @@ tokio = { version = "1", features = ["macros", "rt"] }
 ### Pair
 
 Pair one time with the PIN that the TV shows. Save the credentials.
-`pair` uses Companion when the TV has it. Credentials from Companion pairing
+`pair` uses Companion when `endpoints` has a Companion address, else
+AirPlay. Credentials from Companion pairing
 work for Companion and MRP on recent tvOS versions. They contain a secret
 key, so make sure that only the owner can read the file. Get `endpoints`
 from `scan`, as in [Connect](#connect).
@@ -207,14 +222,20 @@ async fn control() -> Result<(), Box<dyn std::error::Error>> {
   example after a timeout, a closed connection or while the network is down.
 - `AppleTv::refresh` asks the device again for now playing and, over
   Companion, the media control flags. Use it to check that the connections
-  still work, for example after the host was asleep. If
-  `companion::Client::refresh_checks_connection` is false, it does not
-  check the Companion connection.
-- `AppleTv::closed` returns when one of its connections closes.
-  `AppleTv::closed_protocol` waits only on open connections and says which
-  one closed. After either returns, close all and connect again, or call
-  `connect_missing`. `connect_missing` also adds a protocol that did not
-  connect (`Error::NotConnected`).
+  still work, for example after the host was asleep: it fails when a
+  protocol does not answer or has closed. If
+  `companion::Client::refresh_checks_connection` is false, `refresh` does
+  not check the Companion connection.
+- `AppleTv::closed` returns when one of its connections closes, and at once
+  if one is already closed. `AppleTv::closed_protocol` waits only on open
+  connections and says which one closed. It returns `None` at once if none
+  is open.
+- After `closed` or `closed_protocol` returns, close all and connect again, or call
+  `connect_missing`. `connect_missing` returns a new handle: use it in place
+  of the old one, and do not call `close` on the old one. It also adds a
+  protocol that did not connect (`Error::NotConnected`). If
+  `connect_missing` fails, wait before the next try, because `closed`
+  returns at once.
 - Dropping the last clone closes the connections in the background, within
   1 s, while the runtime runs. Clones of the clients from `companion()` and
   `mrp()`, handles from `connect_missing` and a `Siri` keep the connection of
@@ -223,12 +244,17 @@ async fn control() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Now playing
 
-`AppleTv::now_playing` uses the MRP data, with state and position from
-Companion, which change about 0.5 s sooner. The artwork image and whether
-subtitles are on also come from Companion, when both protocols name the
-same item.
+`AppleTv::now_playing` uses the MRP data. When both protocols name the same
+item, Companion gives the state, rate and position if it changed them last
+(about 0.5 s sooner than MRP), and the artwork image and whether subtitles
+are on.
 After Home, when MRP has no title and Companion says that nothing plays,
 the value is empty (equal to `NowPlaying::default()`).
+
+`AppleTv::now_playing_known` is true when the value holds data from the
+device. Then an empty value means that nothing plays.
+`wait_now_playing_known` waits for it, at most for the time you pass. Over
+MRP alone, it can stay false when nothing plays.
 
 The Apple TV app sends some fields in a separate archive, not in the normal
 metadata fields. `NowPlaying` reads them too: genre and age rating for
@@ -244,16 +270,16 @@ Siri must be on, see [Apple TV setup](#apple-tv-setup). Audio is Opus,
 
 ```rust
 async fn ask_siri(tv: &ratv::AppleTv, packets: Vec<Vec<u8>>) -> Result<(), ratv::Error> {
-    let mut siri = tv.start_siri().await?; // presses Siri
+    let mut siri = tv.start_siri().await?; // holds the Siri key
     for packet in packets {
-        siri.send(packet).await?;          // send each packet after 20 ms
+        siri.send(packet).await?;          // one packet every 20 ms (wait not shown)
     }
     siri.finish().await                    // the TV then answers
 }
 ```
 
 Siri uses Companion, as the iPhone remote does, and MRP if Companion is not
-connected (see [Notes about the Apple TV](#notes-about-the-apple-tv)). With
+open (see [Notes about the Apple TV](#notes-about-the-apple-tv)). With
 feature `opus`, send 16-bit, 16 kHz, mono PCM in chunks of any size with
 `push_pcm` instead. `Siri` can move to another task.
 
@@ -278,7 +304,10 @@ Siri and then Back (`Key::Menu`) twice removed the Siri layer.
 | `opus`           | no      | Siri input as PCM (turns on `mrp`)                           |
 | `sensitive-logs` | no      | Full messages in logs. They can contain personal data.       |
 
-`AppleTv` needs `companion` and `mrp`. Small build for ARM boards:
+`AppleTv`, `pair`, `Endpoints`, `Key` and `Siri` need `companion` and `mrp`.
+With one protocol, use `ratv::companion` or `ratv::mrp` directly (`pair`,
+`Client::connect`). Small build for ARM boards, with Companion only and no
+mDNS scan:
 
 ```sh
 cargo build -p ratv --no-default-features --features companion --profile embedded --target aarch64-unknown-linux-gnu
@@ -309,9 +338,9 @@ cargo run --example remote -- tv.credentials play                        # send 
 cargo run --example remote -- tv.credentials watch                       # print now playing changes
 ```
 
-Each file in
+Each example file in
 [`crates/ratv/examples`](https://github.com/henrikwidlund/ratv/tree/main/crates/ratv/examples)
-lists its commands at the top.
+shows at the top how to run it, and the commands it takes.
 
 ## Logging
 
@@ -319,9 +348,10 @@ The library logs with [`tracing`](https://docs.rs/tracing).
 
 - `warn`: something went wrong, but the library continues, for example when
   frames were skipped while waiting for a pairing reply.
-- `debug`: connect, disconnect, handshake steps, failed or timed out
-  requests, Siri steps.
-- `trace`: each message sent and received, with kind, id and size.
+- `debug`: connect, disconnect, handshake and pairing steps, failed or timed
+  out requests, invalid or ignored messages, the end of a scan, Siri steps.
+- `trace`: each message sent and received, with its kind or id. Received
+  Companion messages also have the size.
 
 Errors are returned. Some are also logged at `debug`, for example a failed
 connect step.
@@ -349,7 +379,7 @@ level `ERROR`. See
 ## Tested
 
 - Apple TV 4K (AppleTV6,2) with tvOS 26.6.1: all commands of the `remote`
-  example, except `power` and the ones in [Not tested](#not-tested).
+  example, except `power` and `rate=<rating>`.
 - Apple TV 4K (AppleTV18,1) with tvOS 27.2.1: now playing, playback
   speed, fast forward and rewind, power, Guide, Siri over Companion, the play
   queue, separate key down and up, IPv6 for both protocols, and
@@ -382,14 +412,17 @@ level `ERROR`. See
 Apps decide how they handle commands. Check `NowPlaying::supports` before
 you show a control.
 
-- Fast forward and rewind: Disney+ does not stop when asked, so `AppleTv`
-  skips forward and back instead (list in `ClientOptions::skip_only_apps`).
+- Fast forward and rewind: Disney+ lists them, but does not stop when
+  asked: it continues, or goes back to the start position. So `AppleTv` skips
+  forward and back instead when the app lists skip (apps in
+  `ClientOptions::skip_only_apps`).
   HBO Max and Netflix do not list them. Skip works in all three.
 - Playback speed: some apps list `ChangePlaybackRate` without any rates, or
   with scan rates only. Apple Podcasts then skips to the next episode, and
   the Apple TV app changes its scan speed. So `set_playback_rate` sends only
-  rates that the app lists, and 1.0 with other listed speeds
-  (`NowPlaying::accepts_rate`). Other rates fail with `Error::NotListed`.
+  rates that the app lists. It also sends 1.0 when the app lists another
+  normal speed. `NowPlaying::accepts_rate` checks this. Other rates fail
+  with `Error::NotListed`.
   Show speeds from `NowPlaying::playback_speeds`, and only when it is not
   empty and `NowPlaying::supports` is true for `ChangePlaybackRate`.
 - Shuffle and repeat: `AppleTv` fails with `Error::NotListed` when the app
@@ -420,20 +453,24 @@ The iPhone remote can also do these over Companion. ratv does not do them:
   its scope id.
   With `[::]:0`, IPv4 targets can stay in the list, if the system allows IPv4
   on IPv6 sockets.
-- `discovery::scan_until` ends the scan when a test returns true, for
-  example when the wanted device has answered. With multicast, `scan` waits
-  for all of `ScanOptions::timeout`.
+- `discovery::scan_until` ends the scan when the function you pass returns
+  true, for example when the wanted device has answered. With a multicast
+  target, `scan` waits for all of `ScanOptions::timeout`. With only direct
+  targets, it ends when every target has answered with complete records, or
+  at the timeout.
 - `ClientOptions::connect_timeout` limits each connect step (default:
   `timeout`), and `timeout` limits each request after connect. Pairing uses
   `PairOptions::timeout`.
 - `ClientOptions::stall_timeout` starts a connect again, one time, when a
-  step gets no answer in that time. This helps when packets are lost, for
+  step gets no answer in that time. It is used only when it is shorter than
+  `connect_timeout` (or `timeout`). This helps when packets are lost, for
   example right after the network is ready.
-- A time limit of zero in `ClientOptions::timeout`, `connect_timeout` or
-  `stall_timeout` makes connect fail with `Error::InvalidArgument`. A zero
-  `PairOptions::timeout` makes pairing fail in the same way.
 - `ClientOptions::write_timeout` limits each write on an open connection
-  (default 10 s). Zero makes connect fail with `Error::InvalidArgument`.
+  (default 10 s).
+- A time limit of zero in `ClientOptions::timeout`, `connect_timeout`,
+  `stall_timeout` or `write_timeout` makes connect fail with
+  `Error::InvalidArgument`. A zero `PairOptions::timeout` makes pairing fail
+  in the same way.
 - `ClientOptions::device_id` sets the device id that the TV sees, as a
   `MacAddress`, for example `"AA:BB:CC:DD:EE:FF".parse()?`. By default it is
   made from the credentials.
@@ -456,8 +493,10 @@ has the full list that CI runs, with the checks for each feature setup.
 Fuzz targets:
 [`fuzz`](https://github.com/henrikwidlund/ratv/tree/main/fuzz), for example
 `cargo +nightly fuzz run opack`.
-`cargo run -p proto-gen` creates `generated.rs` and `payloads.rs` in
-`crates/ratv-mrp/src` from the `.proto` files.
+
+Run `cargo run -p proto-gen` in the repository root. It creates
+`generated.rs` and `payloads.rs` in `crates/ratv-mrp/src` from the `.proto`
+files.
 
 ## Credits
 

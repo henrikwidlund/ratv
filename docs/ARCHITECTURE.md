@@ -23,8 +23,11 @@ flowchart TD
     hap --> codec
 ```
 
-The `companion`, `discovery` and `mrp` features turn on the optional
-crates. `ratv-hap` is always used.
+Features of `ratv` turn on the optional crates: `companion` turns on
+`ratv-companion`, `mrp` turns on `ratv-airplay` and `ratv-mrp`, `discovery`
+turns on `ratv-discovery`. `companion` and `mrp` both turn on `ratv-codec`.
+`opus` turns on `mrp` and the Opus encoder of `ratv-mrp`. `ratv-hap` is
+always used.
 
 The protocol crates do no I/O. They take bytes and return bytes. The `ratv`
 crate runs them with tokio.
@@ -39,9 +42,13 @@ flowchart LR
     connect --> comp["Companion<br/>buttons, apps, power,<br/>volume, text, touch, Siri"]
     connect --> ap["AirPlay 2<br/>RTSP, data stream"]
     ap --> mrp["MRP<br/>now playing, playback,<br/>queue, volume, Siri"]
-    comp -->|state, position, artwork| np["AppleTv::now_playing"]
-    mrp -->|metadata| np
+    comp -->|"state, rate, position,<br/>artwork, subtitles"| np["AppleTv::now_playing"]
+    mrp -->|base value| np
 ```
+
+`AppleTv` picks the protocol for each call. When that protocol is closed, a
+call that the other protocol also supports uses the other one. The table is
+in the README.
 
 ## Tasks
 
@@ -49,20 +56,33 @@ flowchart LR
   The task owns the sockets. Clones of a client share it.
 - `AppleTv` with Companion starts one more task that merges MRP and
   Companion now playing (`now_playing::spawn` in
-  `crates/ratv/src/now_playing.rs`).
+  `crates/ratv/src/now_playing.rs`). Each handle from `connect`,
+  `from_clients` or `connect_missing` has its own merge task. It stops when
+  the last clone of that handle is dropped, or when all its protocols have
+  closed.
 - A call puts its encoded message in the outbox of the client and wakes the
   task. The task sends the outbox and gives each reply to the call that
   waits for it. Replies match by `xid` (Companion) or by identifier (MRP).
 - The outbox has a limit of 1 MiB. Above it, calls fail with
-  `Error::QueueFull`. These skip the limit: the releases that `press`,
-  `hold`, `swipe` and `tap` send, also when their future is dropped (MRP
-  `double_tap` uses `press`); the release that Companion `double_tap` sends
-  when its future is dropped; the Siri release; the screensaver key up; the
-  Companion session stop request of `close` and of the drop of the last
-  clone; and the Companion reply to `_siriEndpoint`. Releases sent with
-  `button` or `touch` do not skip it.
+  `Error::QueueFull`. These messages skip the limit (releases sent with
+  `button` or `touch` do not):
+  - the releases that `press`, `hold`, `swipe` and `tap` send, also when
+    the call fails or its future is dropped (MRP `double_tap` uses `press`)
+  - the release that Companion `double_tap` sends when it fails or its
+    future is dropped
+  - the Siri release
+  - the screensaver key up
+  - the Companion session stop request of `close` and of the drop of the
+    last clone
+  - the Companion reply to `_siriEndpoint`
 - A request that is still in the outbox at its time limit is removed and
-  fails with `Error::SendTimeout`.
+  fails with `Error::SendTimeout`. A request that was sent and gets no
+  answer within `timeout` fails with `Error::NoAnswer`. The connection stays
+  open, unless Companion closes it after silent timeouts (see "No answer,
+  Companion" below).
+- When the connection closes while a request waits, the request fails with
+  `Error::Closed` if it was still in the outbox, else with
+  `Error::Disconnected`.
 - Device data goes to the callers through `watch` channels (now playing,
   volume) and `broadcast` channels (Companion events, MRP messages).
 - Discovery does not start a task. `scan` runs in the task of the caller.
@@ -87,12 +107,17 @@ stateDiagram-v2
 ```
 
 - Connect steps of Companion: TCP connect, HAP pair verify, start the task,
-  then the start requests (system info, touch, session, TV remote, text
-  input, events, power state, supported actions, now playing). Optional
-  requests that fail do not fail the connect.
+  then the start requests, all sent at once (system info, touch, session,
+  TV remote, text input, events, power state, supported actions, now
+  playing). System info, session and events are required. The others are
+  optional: one that fails or gets no answer in time is skipped and does not
+  fail or restart the connect.
 - Connect steps of MRP: AirPlay control connection, HAP pair verify, SETUP
-  of the event and data connections, `DEVICE_INFO` and the start messages,
-  then the task starts.
+  of the event connection, RECORD and SETUP of the data connection,
+  `DEVICE_INFO` and its answer. Then the task starts and sends the start
+  messages (connection state, client updates, keyboard session, volume
+  queries). The connect
+  does not wait for their answers.
 - Each connect step has the time limit `ClientOptions::connect_timeout`
   (default: `timeout`). With `ClientOptions::stall_timeout` below that limit,
   the first try uses the stall limit. If a step stalls, the connect starts
@@ -101,44 +126,48 @@ stateDiagram-v2
 - `AppleTv::connect` connects both protocols in parallel and keeps the ones
   that connect. `AppleTv::connect_missing` connects only the protocols that
   are not open, and returns a new handle.
-- No answer, Companion: requests one after the other time out while the
-  device sends nothing (`ClientOptions::max_silent_timeouts`). The task
-  then ends with `Error::NoAnswer`.
+- No answer, Companion: when `ClientOptions::max_silent_timeouts` requests
+  in sequence (default 2) get no answer, and the device sends nothing in
+  that time, the task ends with `Error::NoAnswer`. `0` turns this off.
 - No answer, MRP: the task sends a feedback request every 2 s. When no
   control data comes for more than 10 s after the first feedback request
   without an answer, the task ends with `Error::NoAnswer`.
-- When the task ends, waiting requests fail at once, the value receivers
-  close, and `closed` returns the reason. This also happens when the task
-  panics or is dropped.
+- A write that the device does not read within
+  `ClientOptions::write_timeout` (default 10 s) ends the task with
+  `Error::Timeout`.
+- When the task ends, waiting requests fail at once, the `watch` and
+  `broadcast` receivers close (a `watch` receiver keeps the last value),
+  and `closed` returns the reason. This also happens when the task panics
+  or is dropped. `closed` then returns `None`, as after `close`.
+- A clean close shuts down the write side and reads until the device
+  closes. A socket that is closed with unread data sends a reset, and the
+  device can then lose data that it has not read yet.
+- `close` on Companion sends a session stop request and waits for the
+  answer (at most `timeout`). A stop request that is not sent within
+  `timeout` is queued again without a wait for the answer. Then the task
+  sends the rest of the outbox and does a clean close (at most 1 s). Then
+  `close` returns.
+- `close` on MRP sends the rest of the outbox, then TEARDOWN. Then it does
+  a clean close of the control, event and data connections at the same
+  time. TEARDOWN and the close take at most 1 s.
+- In both `close` calls, each write of the outbox takes at most
+  `write_timeout`. A write that already runs ends first.
+- When a task ends with an error, it first sets the reason, so `closed`
+  returns at once. Then it does a clean close (at most 1 s). MRP sends no
+  TEARDOWN here.
 - When the last clone of a client is dropped, the task closes as for
   `close`, in the background, while the runtime runs. It does not wait for
   the answer to the Companion session stop request. A task that still runs
   after 1 s (`CLOSE_LIMIT` in `crates/ratv/src/link.rs`) is dropped, which
   drops the sockets without a clean close.
-- `close` on Companion sends a session stop request and waits for the
-  answer (at most `timeout`). A stop request that is not sent within
-  `timeout` is queued again without a wait for the answer. Then `close`
-  sends the rest of the outbox. Then it
-  shuts down the write side and reads until the device closes (at most
-  1 s), before `close` returns. When the Companion task ends with an
-  error, it shuts down and reads in the same way after `closed` returns
-  the reason.
-- `close` on MRP sends the rest of the outbox, then TEARDOWN. Then it
-  shuts down the write side of the control, event and data connections at
-  the same time and reads until the device closes them. A socket closed
-  with unread data sends a reset, and the device can lose data that it has
-  not read yet. TEARDOWN and the close take at most 1 s.
-- When the MRP task ends with an error, it closes the open connections in
-  the same way, but without TEARDOWN, after `closed` returns the reason.
-  This takes at most 1 s.
-- A connect that fails before the task starts closes the open connections
-  in the same way, in at most 1 s, before it returns. MRP sends TEARDOWN
+- A connect that fails before the task starts does a clean close of the
+  open connections, in at most 1 s, before it returns. MRP sends TEARDOWN
   first if pair verify is done. When a step stalls, the connections are
   dropped at once, so that the new try does not wait. A Companion connect
-  that fails after the task started drops the client, as above; the close
-  runs in the task, so the new try does not wait for it.
-- A `Siri` holds a client clone, so the connection stays open while it
-  exists.
+  that fails after the task started drops the client. The task then closes
+  as when the last clone is dropped, so the new try does not wait for it.
+- A `Siri` holds a client clone, so dropping the other clones does not
+  close the connection while it exists.
 
 ## Now playing
 
@@ -146,15 +175,18 @@ stateDiagram-v2
   name the same item, Companion sets the state, rate and position if it
   changed them last, and gives the artwork and whether subtitles are on.
   Companion reports state changes about 0.5 s sooner.
-- After Home, when MRP has no title and Companion says that nothing
-  plays, the merged value is empty.
+- After Home, MRP can still name an app, but no title. The merged value is
+  then empty if Companion says that nothing plays (stopped, or no state and
+  no title after it sent data), unless MRP named another app after that.
 - With Companion only, the merged value is the Companion data.
 - When Companion closes, the merged value has MRP data only.
 - When MRP closes, the merged value has Companion data only.
 - The MRP task asks for the queue details when the item changes, because
   pushed items often lack languages, chapters and next items. It asks for
-  the item when the active player has none: a new connection gets no item
-  for a paused player in the background.
+  the item when the active player has a state but no item: a new connection
+  gets no item for a paused player in the background. It does not ask the
+  same player again until that player had an item or another player was
+  active. It asks for the volume again when the output device changes.
 
 ## Log spans
 

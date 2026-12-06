@@ -21,21 +21,24 @@ without registration do nothing.
 
 ## How to test again
 
-1. Add the code below to the crates.
+1. Add the code of the sections `ratv-mrp` and `touch_probe.rs` below. The
+   probe needs `TouchPhase` in `ratv::mrp` (see the `mrp.rs` section). The
+   other sections are only needed for `Client::swipe`.
 2. Run `cargo run --example touch_probe -- <ip:7000> <credentials file>`.
-3. Look at the focus on the TV after each line. Each swipe goes right.
+3. Look at the focus on the TV after each printed line. Each swipe goes right.
 
 ## ratv-mrp
 
-`lib.rs`:
+`crates/ratv-mrp/src/lib.rs`:
 
 ```rust
 /// Phase of a touch event.
 pub type TouchPhase = proto::virtual_touch_phase::Enum;
 ```
 
-`messages.rs` (imports `RegisterHidDeviceMessage`, `SendVirtualTouchEventMessage`,
-`VirtualTouchDeviceDescriptor`, `VirtualTouchEvent` from `crate::proto` and `crate::TouchPhase`):
+`crates/ratv-mrp/src/messages.rs` (add `RegisterHidDeviceMessage`,
+`SendVirtualTouchEventMessage`, `VirtualTouchDeviceDescriptor` and `VirtualTouchEvent` to
+the `use crate::proto::{...}` list, and add `use crate::TouchPhase;`):
 
 ```rust
 /// Registers a virtual touch device with a `width` x `height` touch area.
@@ -77,16 +80,19 @@ assert_eq!(t.virtual_device_id, Some(3));
 assert_eq!(t.event.unwrap().phase, Some(TouchPhase::Moved as i32));
 ```
 
-## ratv `src/mrp.rs`
+## `crates/ratv/src/mrp.rs`
 
-Also needs: `TouchPhase` in the `ratv_mrp` re-export, `touch` in `use crate::{...}`,
-and `mod touch` in `lib.rs` gated by `cfg(any(feature = "companion", feature = "mrp"))`.
+Also needs: `TouchPhase` added to `pub use ratv_mrp::{...}` and `touch` added to
+`use crate::{...}` in this file. In `crates/ratv/src/lib.rs`, change the gate of `mod touch`
+from `cfg(feature = "companion")` to `cfg(any(feature = "companion", feature = "mrp"))`.
+`touch::TAP_HOLD` is then not used without `companion`; gate it with
+`cfg(feature = "companion")`.
 
 ```rust
 /// Size of the virtual touch area.
 const TOUCH_SIZE: f64 = 1000.0;
 
-// Client field, set to `tokio::sync::OnceCell::new()` in connect:
+// Field of `Inner`, set to `tokio::sync::OnceCell::new()` in `Client::start`:
     /// Virtual touch device id, registered on first touch.
     touch_device: tokio::sync::OnceCell<u64>,
 
@@ -118,7 +124,7 @@ const TOUCH_SIZE: f64 = 1000.0;
     }
 
     async fn touch_device(&self) -> Result<u64, Error> {
-        self.touch_device
+        self.inner.touch_device
             .get_or_try_init(|| async {
                 #[allow(clippy::cast_possible_truncation)]
                 let size = TOUCH_SIZE as f32;
@@ -143,7 +149,7 @@ const TOUCH_SIZE: f64 = 1000.0;
 `AppleTv::swipe` fallback:
 
 ```rust
-match &self.companion {
+match self.open_companion() {
     Some(c) => c.swipe(from, to, duration).await,
     None => self.need_mrp()?.swipe(from, to, duration).await,
 }
@@ -187,7 +193,7 @@ match &self.companion {
     assert_eq!(touches, [(4, 700.0, 1), (4, 500.0, 2), (4, 300.0, 2), (4, 300.0, 4)]);
 ```
 
-## `examples/mrp.rs` swipe commands
+## `crates/ratv/examples/mrp.rs` swipe commands
 
 ```rust
     if let Some((from, to)) = command.strip_prefix("swipe_").and_then(swipe_points) {
@@ -196,9 +202,9 @@ match &self.companion {
     }
 ```
 
-`swipe_points` is the same helper as in `examples/remote.rs`.
+Copy `swipe_points` from `crates/ratv/examples/remote.rs` into this file.
 
-## `examples/touch_probe.rs`
+## `crates/ratv/examples/touch_probe.rs`
 
 Add to `crates/ratv/Cargo.toml`:
 
