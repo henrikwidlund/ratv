@@ -15,14 +15,17 @@ First release, version 0.1.0.
 - `AppleTv`: one handle that connects with Companion, and with MRP over
   AirPlay 2, and uses the protocol that supports each method. `connect_missing`
   connects a closed protocol again, or one that did not connect.
+- `AppleTv::from_clients` makes a handle from clients that were connected
+  on their own. `is_open` and `connect_error` give the state of one
+  protocol. `is_connected` is true until one of the connected protocols
+  closes.
 - Sans-IO protocol crates: `ratv-codec`, `ratv-hap`, `ratv-companion`,
   `ratv-airplay`, `ratv-mrp`, `ratv-discovery`.
 - Features `companion`, `mrp` and `discovery` (on by default), `opus` and
   `sensitive-logs`.
 - Platforms: Linux, macOS and Windows, on x64 and arm64.
 - Minimum supported Rust version: 1.100.
-- API docs of `ratv` and `ratv-mrp` on docs.rs show the features that each
-  item needs.
+- API docs on docs.rs show the features that each item needs.
 
 **Discovery and pairing**
 
@@ -51,6 +54,9 @@ First release, version 0.1.0.
   (`ClientOptions::state_wait`), so that the now playing state is current.
   If playback is paused, it then resumes it as `play` does. If several
   calls run at the same time, only one wakes the device; the others toggle.
+- `ClientOptions::skip_only_apps` (bundle ids): for these apps,
+  `begin_fast_forward` and `begin_rewind` skip when the app lists skip. The
+  default has Disney+.
 - Audio and subtitle languages: turn on and off, turn off subtitles.
 - Play queue (`NowPlaying::up_next`): read the items after the current one
   and play one with `play_queue_item`.
@@ -98,6 +104,14 @@ First release, version 0.1.0.
   a timestamp after `now` counts as `now`, `None` if `now` is not finite,
   and the position stops at a duration greater than 0.
 - `mrp::AudioTier` for `AudioFormat::tier`.
+- `AppleTv::now_playing_known`: true when now playing holds data from the
+  device. `wait_now_playing_known` waits for it, with a time limit.
+- `artwork` on `AppleTv` and `mrp::Client`: the image of the current item
+  in a given size.
+- `media_controls`, `siri_enabled` and `guide_supported` on `AppleTv` and
+  `companion::Client`: which media controls the now playing app supports,
+  whether Siri is on, and whether the Guide button does something on the
+  current screen.
 - `MediaControlFlags::is_empty`, and `NowPlaying::known_duration` (MRP and
   Companion): the duration only if it is above 0.
 - An archived field that is not sent (`$null`) reads as not set, not as
@@ -129,10 +143,21 @@ First release, version 0.1.0.
   is zero.
 - `ClientOptions::write_timeout` limits each write on an open connection
   (default 10 s).
+- `ClientOptions::connect_timeout` limits each connect step. `None` (the
+  default) uses `timeout`. If `stall_timeout` is set and is shorter, a
+  connect starts again, one time, when a step gets no answer in that
+  time. With `max_silent_timeouts` (default 2), Companion closes the
+  connection after that number of requests in sequence get no answer while
+  the device sends nothing. `0` never closes it.
 - A Companion connect that fails because the connection closed during
   the requests after pair-verify gives the reason of the close, for
   example `Error::Timeout` for a write that hit `write_timeout`. The
   `stall_timeout` retry then works as with MRP.
+- `closed` on `AppleTv` and the clients waits until a connection closes and
+  gives the reason. `AppleTv::closed_protocol` waits only on open protocols
+  and says which one closed.
+- `companion::Client::connect_stream` and `companion::pair_stream` use a
+  stream that the caller opened.
 - `Siri` and `Endpoints` are `#[non_exhaustive]`. Make `Endpoints` with
   `Endpoints::new`; a struct literal does not compile. A `match` on `Siri`
   needs a wildcard arm.
@@ -165,6 +190,8 @@ First release, version 0.1.0.
   with `opack::Encoder`, and `Message::field` returns an `opack::Value`.
   `mrp::Client::request` and `send` take any `mrp::Payload`; the message
   types are in `mrp::proto`.
+- `companion::Client::events` gives the device events, and
+  `mrp::Client::messages` gives each received MRP message.
 
 **Logs**
 
