@@ -105,6 +105,12 @@ pub struct Siri {
     sent: Option<(Duration, Duration)>,
 }
 
+/// Checks at compile time that [`Siri`] can move to another task.
+const _: () = {
+    const fn is_send<T: Send>() {}
+    is_send::<Siri>();
+};
+
 impl Siri {
     /// Sends one Opus packet of 20 ms, 16 kHz, mono.
     /// Send one packet every 20 ms. A packet over 65535 bytes gives
