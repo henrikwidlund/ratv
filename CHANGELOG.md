@@ -10,13 +10,38 @@ First release, version 0.1.0.
 
 ### Added
 
+**Overview**
+
 - `AppleTv`: one handle that connects with Companion, and with MRP over
   AirPlay 2, and uses the protocol that supports each method. `connect_missing`
   connects a closed protocol again, or one that did not connect.
+- Sans-IO protocol crates: `ratv-codec`, `ratv-hap`, `ratv-companion`,
+  `ratv-airplay`, `ratv-mrp`, `ratv-discovery`.
+- Features `companion`, `mrp` and `discovery` (on by default), `opus` and
+  `sensitive-logs`.
+- Platforms: Linux, macOS and Windows, on x64 and arm64.
+- Minimum supported Rust version: 1.100.
+- API docs of `ratv` and `ratv-mrp` on docs.rs show the features that each
+  item needs.
+
+**Discovery and pairing**
+
 - Discovery: mDNS scan over IPv4 and IPv6, scan of given addresses when
   multicast is blocked, `scan_until` to end early.
 - Pairing with the PIN that the TV shows. On recent tvOS versions,
   credentials from Companion pairing also work for MRP.
+- A unicast scan waits up to 100 ms after an answer before it asks for
+  missing records.
+- Discovery asks for the records of an instance name that has a dot.
+- Discovery asks for all missing records in each round, in queries of at
+  most 1200 bytes each.
+- `ratv_discovery::Collector` keeps at most 1024 instances, 1024 hosts and
+  16 addresses for each host. More entries are ignored.
+- Pairing fails with `Error::InvalidArgument(Argument::Name)` if
+  `PairOptions::name` has a control character.
+
+**Remote control**
+
 - Remote control: buttons, playback, seek, skip, fast forward and rewind,
   playback speed, shuffle and repeat, chapters, rating, like and dislike,
   app switcher, control center, power, volume, text input, touch.
@@ -26,6 +51,18 @@ First release, version 0.1.0.
   (`ClientOptions::state_wait`), so that the now playing state is current.
   If playback is paused, it then resumes it as `play` does. If several
   calls run at the same time, only one wakes the device; the others toggle.
+- Audio and subtitle languages: turn on and off, turn off subtitles.
+- Play queue (`NowPlaying::up_next`): read the items after the current one
+  and play one with `play_queue_item`.
+- Output devices: list (`Volume::outputs`), set, add and remove, and set
+  their volume.
+- Apps: list, launch, open a URL. Accounts: list and switch.
+- `mrp::Client::set_volume` and `set_muted` use the output device UID of
+  the last device info that the device sent. When the UID changes to
+  another UID, the client asks the device for the volume again.
+
+**Power and now playing**
+
 - `last_power_state` on `AppleTv` and `companion::Client`: the last known
   power state. Reading it sends no request. Each power state event sets it,
   also an event with an unknown state. A fetch answer (at connect or from
@@ -40,12 +77,6 @@ First release, version 0.1.0.
   `refresh` asks for the power state and not for now playing. If the
   power state fetch got no answer either, `refresh` only asks for the
   flags and `companion::Client::refresh_checks_connection` is false.
-- Audio and subtitle languages: turn on and off, turn off subtitles.
-- Play queue (`NowPlaying::up_next`): read the items after the current one
-  and play one with `play_queue_item`.
-- Output devices: list (`Volume::outputs`), set, add and remove, and set
-  their volume.
-- Apps: list, launch, open a URL. Accounts: list and switch.
 - Now playing: title, artist, state, rate, position, duration, artwork,
   audio and subtitle languages, chapters, and the extra fields of the Apple
   TV app (genre, age rating, season, episode, episode title). MRP data
@@ -67,15 +98,20 @@ First release, version 0.1.0.
   a timestamp after `now` counts as `now`, `None` if `now` is not finite,
   and the position stops at a duration greater than 0.
 - `mrp::AudioTier` for `AudioFormat::tier`.
+- `MediaControlFlags::is_empty`, and `NowPlaying::known_duration` (MRP and
+  Companion): the duration only if it is above 0.
+- An archived field that is not sent (`$null`) reads as not set, not as
+  the text `$null`.
+
+**Siri**
+
 - Siri voice input as Opus packets, or as PCM with feature `opus`.
-- Features `companion`, `mrp` and `discovery` (on by default), `opus` and
-  `sensitive-logs`.
-- Logs with `tracing` when feature `companion`, `mrp` or `discovery` is on,
-  with a `session` span (level `error`) for each connection and pairing, and
-  for `AppleTv::connect` and `connect_missing`. A `warn` line keeps the
-  span fields when the filter is `info` or `warn`. Titles, account names,
-  text input and the fields of MRP messages sent and received during Siri
-  are in the logs only with feature `sensitive-logs`.
+- `ended` of `Siri` and `companion::Siri` takes `&self`. `Debug` of
+  `Siri`, `companion::Siri` and `mrp::Siri` shows counts and flags, not
+  the audio.
+
+**Connections and options**
+
 - Dropping the last clone of `companion::Client` or `mrp::Client` ends the
   session on the device and closes the connections cleanly, in the
   background, within 1 s, while the runtime runs. After a connection error
@@ -91,6 +127,19 @@ First release, version 0.1.0.
   `ClientOptions` is zero (`Argument::Timeout`, `ConnectTimeout`,
   `StallTimeout`, `WriteTimeout`), and pairing if `PairOptions::timeout`
   is zero.
+- `ClientOptions::write_timeout` limits each write on an open connection
+  (default 10 s).
+- A Companion connect that fails because the connection closed during
+  the requests after pair-verify gives the reason of the close, for
+  example `Error::Timeout` for a write that hit `write_timeout`. The
+  `stall_timeout` retry then works as with MRP.
+- `Siri` and `Endpoints` are `#[non_exhaustive]`. Make `Endpoints` with
+  `Endpoints::new`; a struct literal does not compile. A `match` on `Siri`
+  needs a wildcard arm.
+- An empty frame on an encrypted Companion connection is accepted.
+
+**Errors**
+
 - `Error` helpers: `is_closed`, `is_refused`, `is_network_down`,
   `is_timeout`, `is_not_reading`, `is_transient`, `is_auth`,
   `is_other_device`, `is_rejected`, `is_too_large` and `is_not_sent`.
@@ -107,59 +156,39 @@ First release, version 0.1.0.
 - `Error::mrp_device_code` gives the code of an MRP device error.
   `mrp::ErrorCodes` names the codes, for example
   `CouldNotFindNowPlayingClient` from `artwork` when no app plays.
-- `ClientOptions::write_timeout` limits each write on an open connection
-  (default 10 s).
-- A Companion connect that fails because the connection closed during
-  the requests after pair-verify gives the reason of the close, for
-  example `Error::Timeout` for a write that hit `write_timeout`. The
-  `stall_timeout` retry then works as with MRP.
-- Pairing fails with `Error::InvalidArgument(Argument::Name)` if
-  `PairOptions::name` has a control character.
+
+**Own messages**
+
 - Own messages: `companion::Client::request` and `send_event` take any
   `companion::Outgoing`. `companion` exports `Message`, `MessageType`,
   `Outgoing` and the OPACK module (`companion::opack`); write the content
   with `opack::Encoder`, and `Message::field` returns an `opack::Value`.
   `mrp::Client::request` and `send` take any `mrp::Payload`; the message
   types are in `mrp::proto`.
-- `ended` of `Siri` and `companion::Siri` takes `&self`. `Debug` of
-  `Siri`, `companion::Siri` and `mrp::Siri` shows counts and flags, not
-  the audio.
-- `Siri` and `Endpoints` are `#[non_exhaustive]`. Make `Endpoints` with
-  `Endpoints::new`; a struct literal does not compile. A `match` on `Siri`
-  needs a wildcard arm.
+
+**Logs**
+
+- Logs with `tracing` when feature `companion`, `mrp` or `discovery` is on,
+  with a `session` span (level `error`) for each connection and pairing, and
+  for `AppleTv::connect` and `connect_missing`. A `warn` line keeps the
+  span fields when the filter is `info` or `warn`. Titles, account names,
+  text input and the fields of MRP messages sent and received during Siri
+  are in the logs only with feature `sensitive-logs`.
+
+**Protocol crates**
+
 - `ratv_mrp::Error` implements `Clone`, `PartialEq` and `Eq`.
-- `mrp::Client::set_volume` and `set_muted` use the output device UID of
-  the last device info that the device sent. When the UID changes to
-  another UID, the client asks the device for the volume again.
-- An empty frame on an encrypted Companion connection is accepted.
-- `ratv_discovery::Collector` keeps at most 1024 instances, 1024 hosts and
-  16 addresses for each host. More entries are ignored.
-- `MediaControlFlags::is_empty`, and `NowPlaying::known_duration` (MRP and
-  Companion): the duration only if it is above 0.
 - Limits for data from the device:
   - A binary plist can use string bytes up to 16 times its size, or up to
     64 KiB if that is more. More gives `bplist::Error::TooManyStringBytes`.
   - An OPACK string is checked one time, also when it is referenced many
     times.
   - mDNS records with TTL 0 are not used.
-- An archived field that is not sent (`$null`) reads as not set, not as
-  the text `$null`.
-- A unicast scan waits up to 100 ms after an answer before it asks for
-  missing records.
-- Discovery asks for the records of an instance name that has a dot.
-- Discovery asks for all missing records in each round, in queries of at
-  most 1200 bytes each.
 - `ratv_hap::SharedSecret::derive` returns the key as `Zeroizing<[u8; 32]>`.
 - `ratv_companion::Connection::send` panics if the payload is longer than
   `MAX_MESSAGE_LEN`. The `ratv` clients check the size first and give
   `FrameTooLarge`.
 - `Debug` of `ratv_companion::Connection`, `ratv_airplay::Channel` and
   `ratv_airplay::DataStream` shows buffer lengths, not content.
-- API docs of `ratv` and `ratv-mrp` on docs.rs show the features that each
-  item needs.
-- Sans-IO protocol crates: `ratv-codec`, `ratv-hap`, `ratv-companion`,
-  `ratv-airplay`, `ratv-mrp`, `ratv-discovery`.
-- Platforms: Linux, macOS and Windows, on x64 and arm64.
-- Minimum supported Rust version: 1.100.
 
 [Unreleased]: https://github.com/henrikwidlund/ratv/commits/main
