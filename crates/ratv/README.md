@@ -397,7 +397,7 @@ level `ERROR`. See
 - Power: tvOS 27 ignores a wake that comes less than about 5 s after the
   device starts to sleep. `turn_on` waits for this when it knows when the
   sleep started. The power state is `Awake` about 5 s after the wake.
-- Siri over MRP worked on tvOS 26.6.1. On tvOS 27.2 the TV did not answer
+- Siri over MRP worked on tvOS 26.6.1. On tvOS 27.2.1 the TV did not answer
   in a test with synthetic speech.
 - User accounts: on tvOS 26.6.1, `switch_account` switched one time, but
   switching back to the first account failed.
