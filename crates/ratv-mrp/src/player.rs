@@ -990,7 +990,7 @@ impl NowPlayingState {
         {
             let id = c.player_mut(path.player.as_ref()).id.clone();
             c.active_player = Some(id);
-            // tvOS 27.2 does not always send `SetNowPlayingClientMessage`.
+            // tvOS 27.2.1 does not always send `SetNowPlayingClientMessage`.
             if !client_message_seen {
                 let bundle_id = c.bundle_id.clone();
                 self.active_client = Some(bundle_id);
