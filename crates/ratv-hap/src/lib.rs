@@ -8,6 +8,8 @@
 //! - [`pair_verify`]: per-connection key agreement using stored [`Credentials`].
 //! - [`cipher`]: ChaCha20-Poly1305 frame encryption with per-direction counters.
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 pub mod cipher;
 mod credentials;
 mod error;
