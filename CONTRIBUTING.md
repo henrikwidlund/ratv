@@ -98,6 +98,20 @@ If your change affects how the library talks to the device, test it with a
 real Apple TV. In your PR, say which Apple TV model and tvOS version you
 tested with.
 
+## Updating dependencies
+
+The fuzz crate in `fuzz/` is its own workspace with its own
+`fuzz/Cargo.lock`. `cargo update` in the root does not update it. To update
+both lock files, run:
+
+```
+scripts/update-locks.sh
+```
+
+The script gives all arguments to each `cargo update` call, for example
+`scripts/update-locks.sh -p serde_json`. A crate given with `-p` must be in
+both lock files, else the script fails.
+
 ## Commit Messages
 
 Format commit messages like this (based on [A Note About Git Commit Messages](https://tbaggery.com/2008/04/19/a-note-about-git-commit-messages.html)):
