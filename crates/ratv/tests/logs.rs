@@ -109,12 +109,66 @@ mod mrp_device {
             }
 
             /// True if `head` ends inside a byte string `b"..."` that `tail`
-            /// closes on the same line.
+            /// closes on the same line. A byte string starts at a `b"` with
+            /// no letter or digit before the `b`. Each start is checked on
+            /// its own, so a raw `"` earlier on the line, as in a Display
+            /// field, does not matter.
             fn in_byte_string(head: &str, tail: &str) -> bool {
                 let line = &head[head.rfind('\n').map_or(0, |n| n + 1)..];
-                line.rfind("b\"")
-                    .is_some_and(|start| !line[start + 2..].contains('"'))
-                    && tail.lines().next().is_some_and(|l| l.contains('"'))
+                let open = line.match_indices("b\"").any(|(i, _)| {
+                    !line[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric)
+                        && !has_close(&line[i + 2..])
+                });
+                open && tail.lines().next().is_some_and(has_close)
+            }
+
+            /// True if `text` has a `"` that is not escaped. Skips escaped
+            /// chars such as `\"`, which can be in the bytes.
+            fn has_close(text: &str) -> bool {
+                let mut chars = text.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => return true,
+                        _ => {}
+                    }
+                }
+                false
+            }
+
+            /// Checks `in_words` with escaped and raw quotes, and with text
+            /// that is not in a byte string.
+            fn check_in_words() {
+                // An escaped quote in the bytes before the item.
+                assert!(in_words(
+                    r#"payload: Some((9, b"Ac\"3\x04Song\x12"))"#,
+                    "Song"
+                ));
+                // A raw quote earlier on the line.
+                assert!(in_words(r#"err=a"b payload=b"\x04Song\x12""#, "Song"));
+                // Both.
+                assert!(in_words(r#"err=a"b payload=b"Ac\"3\x04Song\x12""#, "Song"));
+                // Next to a letter outside a byte string.
+                assert!(!in_words(r#"name="xSong""#, "Song"));
+                // A word that ends in `b` before a quote is not a byte string.
+                assert!(!in_words(r#"verb"xSong""#, "Song"));
+                // A byte string that closes before the item.
+                assert!(!in_words(r#"p=b"ab" name="xSong""#, "Song"));
+                // A byte string after one that is closed.
+                assert!(in_words(r#"p=b"ab" q=b"\x04Song""#, "Song"));
+                // An escaped `\` before the close.
+                assert!(!in_words(r#"p=b"a\\" name="xSong""#, "Song"));
+                // A tail with only an escaped quote does not close the string.
+                assert!(!in_words(r#"p=b"\x04Song\"x"#, "Song"));
+                // Only the line of the item counts.
+                assert!(in_words("x\nb\"\\x04Song\"", "Song"));
+                assert!(!in_words("p=b\"\\x04Song\nx\"", "Song"));
+                assert!(!in_words("p=b\"\\x04\nxSong\"", "Song"));
             }
 
             /// True if `text` has `bytes` (numbers split by ", ") as whole
@@ -129,6 +183,7 @@ mod mrp_device {
 
             #[tokio::test]
             async fn logs_are_in_session_span_and_show_personal_data_only_with_feature() {
+                check_in_words();
                 companion_logs().await;
                 mrp_logs().await;
                 apple_tv_logs().await;
