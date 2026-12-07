@@ -36,10 +36,17 @@ jobs:
 
       # The targets are the `[[bin]]` entries of fuzz/Cargo.toml. All targets
       # run, also after one fails. No corpus is stored, so each run starts
-      # with no inputs.
+      # with no inputs. A musl build of cargo-fuzz uses musl as its default
+      # target, which the sanitizer does not support. So the target is set
+      # to the host of the nightly toolchain.
       - name: Run each target for 60 s
         shell: bash
         run: |
+          host=$(rustc +nightly -vV | sed -n 's/^host: //p')
+          if [ -z "$host" ]; then
+            echo "::error::No host target found in rustc -vV"
+            exit 1
+          fi
           targets=$(cargo +nightly fuzz list)
           if [ -z "$targets" ]; then
             echo "::error::No fuzz targets found"
@@ -48,7 +55,7 @@ jobs:
           failed=""
           for target in $targets; do
             echo "::group::$target"
-            if ! cargo +nightly fuzz run "$target" -- -max_total_time=60; then
+            if ! cargo +nightly fuzz run --target "$host" "$target" -- -max_total_time=60; then
               failed="$failed $target"
             fi
             echo "::endgroup::"
