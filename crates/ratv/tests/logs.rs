@@ -37,15 +37,8 @@ mod mrp_device {
             /// never hold these.
             fn assert_no_secrets(logs: &LogBuffer, credentials: &[&Credentials]) {
                 let text = logs.text();
-                // Whole words only, so `pin=0428` and `"0428"` are found,
-                // but not a number such as `10428` or `0.0428`.
                 for pin in [companion_fake::PIN, mrp_fake::PIN] {
-                    assert!(
-                        !text
-                            .split(|c: char| !(c.is_alphanumeric() || c == '.'))
-                            .any(|word| word.trim_end_matches('.') == pin),
-                        "PIN in logs:\n{text}"
-                    );
+                    assert!(!pin_in_text(&text, pin), "PIN in logs:\n{text}");
                     let bytes = format!("{:?}", pin.as_bytes());
                     // Without the brackets, so it is also found inside a longer list.
                     let bytes = &bytes[1..bytes.len() - 1];
@@ -59,8 +52,13 @@ mod mrp_device {
                         .step_by(2)
                         .map(|i| u8::from_str_radix(&key[i..i + 2], 16).unwrap())
                         .collect();
-                    // The key as text, in hex and as a list of bytes.
+                    // The inside of the key as a byte string `b"..."`.
+                    let escaped = format!("{:?}", bytes::Bytes::copy_from_slice(&bytes));
+                    let escaped = &escaped[2..escaped.len() - 1];
+                    // The key as text, in hex, as a byte string and as a list
+                    // of bytes.
                     for form in [
+                        escaped.to_owned(),
                         secret.to_owned(),
                         key.to_owned(),
                         key.to_uppercase(),
@@ -171,6 +169,57 @@ mod mrp_device {
                 assert!(!in_words("p=b\"\\x04\nxSong\"", "Song"));
             }
 
+            /// True if `text` has `pin` as text. Outside byte strings, whole
+            /// words only, so `pin=0428` and `"0428"` are found, but not a
+            /// number such as `10428` or `0.0428`. In a byte string
+            /// `b"..."`, the chars next to it can be letters or digits, as in
+            /// `b"\x040428"`. A match that starts inside an escape does not
+            /// count.
+            fn pin_in_text(text: &str, pin: &str) -> bool {
+                text.match_indices(pin).any(|(i, _)| {
+                    let (head, tail) = (&text[..i], &text[i + pin.len()..]);
+                    let before = head
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '.');
+                    let after = tail
+                        .trim_start_matches('.')
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphanumeric);
+                    !in_escape(head) && ((!before && !after) || in_byte_string(head, tail))
+                })
+            }
+
+            /// True if `head` ends inside an escape such as `\0` or `\x10`,
+            /// so the next char is not a byte of its own.
+            fn in_escape(head: &str) -> bool {
+                let odd = |s: &str| (s.len() - s.trim_end_matches('\\').len()) % 2 == 1;
+                let rest = head
+                    .strip_suffix(|c: char| c.is_ascii_hexdigit())
+                    .unwrap_or(head);
+                odd(head) || rest.strip_suffix('x').is_some_and(odd)
+            }
+
+            /// Checks `pin_in_text` in and outside byte strings.
+            fn check_pin_in_text() {
+                assert!(pin_in_text("pin=0428", "0428"));
+                assert!(!pin_in_text("n=10428 f=0.0428", "0428"));
+                // A dot after it, but not a decimal number.
+                assert!(pin_in_text("v=0428.", "0428"));
+                assert!(!pin_in_text("v=0428.5", "0428"));
+                // After a hex escape in a byte string.
+                assert!(pin_in_text(r#"p=b"\x040428""#, "0428"));
+                // Part of an escape: `\0` or `\x10` and then "428".
+                assert!(!pin_in_text(r#"p=b"\0428""#, "0428"));
+                assert!(!pin_in_text(r#"p=b"\x10428""#, "0428"));
+                // Part of `\x04`.
+                assert!(!pin_in_text(r#"p=b"\x0428""#, "0428"));
+                // After an escaped `\`, also with "x1" after it.
+                assert!(pin_in_text(r#"p=b"\\0428""#, "0428"));
+                assert!(pin_in_text(r#"p=b"\\x10428""#, "0428"));
+            }
+
             /// True if `text` has `bytes` (numbers split by ", ") as whole
             /// numbers in a byte list, so "66, 101" is not found in "166, 101".
             fn in_byte_list(text: &str, bytes: &str) -> bool {
@@ -184,6 +233,7 @@ mod mrp_device {
             #[tokio::test]
             async fn logs_are_in_session_span_and_show_personal_data_only_with_feature() {
                 check_in_words();
+                check_pin_in_text();
                 companion_logs().await;
                 mrp_logs().await;
                 apple_tv_logs().await;
