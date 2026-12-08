@@ -158,9 +158,8 @@ CI runs the build, tests and checks for each PR. They must pass.
 
 If CI fails, fix your changes or ask for help.
 
-The CI jobs that run tests have a time limit, so a test that hangs fails
-the job: 30 minutes for the `lint` and `test` jobs, 45 minutes for the
-`coverage` job.
+Each job of the CI workflow has a time limit, so a step that hangs fails
+the job: 45 minutes for the `coverage` job, 30 minutes for the other jobs.
 
 The workflow `.github/workflows/fuzz.yml` runs each fuzz target for 60 s
 one time each week. Its time limit is 60 minutes.

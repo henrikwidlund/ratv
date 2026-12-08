@@ -120,6 +120,9 @@ jobs:
   msrv:
     name: Minimum Rust version
     runs-on: ubuntu-latest
+    # A step that hangs fails the job at this limit, not at the 6 hour
+    # default.
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -144,6 +147,9 @@ jobs:
   embedded:
     name: Build ${{ matrix.target }}
     runs-on: ubuntu-latest
+    # A step that hangs fails the job at this limit, not at the 6 hour
+    # default.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -170,6 +176,9 @@ jobs:
   fuzz:
     name: Fuzz targets
     runs-on: ubuntu-latest
+    # A step that hangs fails the job at this limit, not at the 6 hour
+    # default.
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
