@@ -49,6 +49,28 @@ Describe breaking changes in the PR and explain why they are needed.
     - Use a name that shows the purpose, for example `githubhandle/bug-description` or `githubhandle/feat-issue_id`.
 4. Make your changes on the branch.
 5. Add tests for your change, if applicable.
+    - In `crates/ratv`, a test that waits for something that must come
+      uses `WAIT_LIMIT` as its limit: `timeout(WAIT_LIMIT, ..)`, or
+      `Watched::wait` for a value of a fake device
+      (`crates/ratv/tests/support/watched.rs`). Unit tests use
+      `crate::WAIT_LIMIT`.
+    - Another limit in a `timeout(`, `timeout_at(` or `wait_within(` call
+      needs a `// Own limit: <reason>` comment on the line of the call or in
+      the comment lines right above it. An example is a short wait for
+      something that must not come.
+    - A wait with no limit (`.recv()`, `.changed()`, `.wait_for(`,
+      `.closed()`, `.closed_protocol()`, `.until(` with `.await`) needs a
+      `// No limit: <reason>` comment in the same place.
+    - The test `crates/ratv/tests/wait_limit.rs` checks these rules. Its
+      first comment has the full rules and the limits of the check.
+    - A change to a parser needs a fuzz target in `fuzz/fuzz_targets` that
+      calls the changed code. A new target needs a `[[bin]]` entry in
+      `fuzz/Cargo.toml`, like the other targets.
+    - To run a fuzz target, you need the nightly toolchain and
+      `cargo-fuzz`:
+        ```
+        cargo +nightly fuzz run opack -- -max_total_time=60
+        ```
 6. Run the checks that CI runs. `cargo deny` and `cargo audit` need
    `cargo-deny` and `cargo-audit`:
     ```
@@ -136,8 +158,12 @@ CI runs the build, tests and checks for each PR. They must pass.
 
 If CI fails, fix your changes or ask for help.
 
+The CI jobs that run tests have a time limit, so a test that hangs fails
+the job: 30 minutes for the `lint` and `test` jobs, 45 minutes for the
+`coverage` job.
+
 The workflow `.github/workflows/fuzz.yml` runs each fuzz target for 60 s
-one time each week.
+one time each week. Its time limit is 60 minutes.
 
 ## PR Feedback
 
