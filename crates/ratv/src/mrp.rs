@@ -72,6 +72,12 @@ const FEEDBACK_INTERVAL: Duration = Duration::from_secs(2);
 /// The device answers each feedback request. When the first request sent
 /// after the last control data is this old, the connection is dead.
 const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest wait of the first now playing value for the state that the
+/// device sends at connect. Shorter than the default
+/// [`ClientOptions::state_wait`](crate::ClientOptions::state_wait).
+const FIRST_VALUE_WAIT: Duration = Duration::from_millis(500);
+
 /// Voice packets kept until the device records: 30 s.
 const MAX_PENDING: usize = 1500;
 /// Siri listening to voice input, from [`Client::start_siri`].
@@ -697,7 +703,11 @@ impl Client {
         // The device ignores CLIENT_UPDATES_CONFIG without an identifier.
         out.clear();
         encode(&messages::connected(), None, &mut out);
-        encode(&messages::client_updates_config(), Some("1"), &mut out);
+        encode(
+            &messages::client_updates_config(),
+            Some(UPDATES_ID),
+            &mut out,
+        );
         encode_type(
             proto::protocol_message::Type::GetKeyboardSessionMessage,
             Some("2"),
@@ -736,8 +746,8 @@ impl Client {
         })
     }
 
-    /// True if [`now_playing`](Self::now_playing) changed since connect, so it
-    /// holds data from the device.
+    /// True if the first [`now_playing`](Self::now_playing) value was sent,
+    /// so it holds data from the device.
     #[cfg(feature = "companion")]
     pub(crate) fn now_playing_sent(&self) -> bool {
         self.inner.now_playing.has_changed().unwrap_or(false)
@@ -765,6 +775,12 @@ impl Client {
 
     /// What the device plays. Updated by the background task. After the
     /// connection closes, the receiver keeps the last value and closes.
+    ///
+    /// The value is empty until the state that the device sends at connect
+    /// is complete, usually well below 0.1 s after connect, at most about
+    /// 0.5 s. The first value counts as a change, also when it is empty
+    /// because nothing plays. To wait for it, call `changed()` on a receiver
+    /// from this call.
     #[must_use]
     pub fn now_playing(&self) -> watch::Receiver<NowPlaying> {
         self.inner.now_playing.clone()
@@ -774,6 +790,8 @@ impl Client {
     /// check that the connection still works, for example after the host was
     /// asleep. Unless the device answered with an error,
     /// [`now_playing`](Self::now_playing) has the answer when this returns.
+    /// Before the first value is sent (see `now_playing`), the answer can
+    /// come up to about 0.5 s later.
     /// An answer without an item clears the item.
     ///
     /// The values are what the device reports. With a paused app in the
@@ -1387,6 +1405,24 @@ async fn wait_device_info(
     }
 }
 
+/// Identifier of the `CLIENT_UPDATES_CONFIG` request at connect. The device
+/// sends its state before the reply.
+const UPDATES_ID: &str = "1";
+
+/// Identifier of the item request for a player without an item.
+const ITEM_ID: &str = "item";
+
+/// Tracks the wait of the first now playing value for the state that the
+/// device sends at connect, see [`State::first_ready`].
+struct FirstValue {
+    /// The first value was not sent yet.
+    pending: bool,
+    /// The reply to [`UPDATES_ID`] came.
+    updates_answered: bool,
+    /// The reply to [`ITEM_ID`] came.
+    item_answered: bool,
+}
+
 /// State tracked from received messages, and the channels that publish it.
 struct State {
     now_playing: NowPlayingState,
@@ -1400,6 +1436,7 @@ struct State {
     item_requested: Option<(String, String)>,
     /// Now playing changed since the last `publish`.
     now_playing_changed: bool,
+    first: FirstValue,
     /// Volume changed since the last `publish`.
     volume_changed: bool,
     /// The output device UID changed to another UID, and the volume was not
@@ -1422,6 +1459,11 @@ impl State {
             item_id: None,
             item_requested: None,
             now_playing_changed: false,
+            first: FirstValue {
+                pending: true,
+                updates_answered: false,
+                item_answered: false,
+            },
             volume_changed: false,
             volume_query: false,
         }
@@ -1432,6 +1474,13 @@ impl State {
         match self.now_playing.apply(env) {
             Ok(changed) => self.now_playing_changed |= changed,
             Err(err) => tracing::debug!(%err, kind = env.kind(), "invalid now playing message"),
+        }
+        if self.first.pending {
+            match env.identifier() {
+                Some(UPDATES_ID) => self.first.updates_answered = true,
+                Some(ITEM_ID) => self.first.item_answered = true,
+                _ => {}
+            }
         }
         match self.volume.apply(env) {
             Ok(changed) => self.volume_changed |= changed,
@@ -1516,7 +1565,7 @@ impl State {
         // Also asked later, when the active player has no item.
         if self.item_missing() {
             buf.clear();
-            encode(&messages::playback_queue_item(), Some("item"), buf);
+            encode(&messages::playback_queue_item(), Some(ITEM_ID), buf);
             stream.send(buf);
         }
         // The volume state still has the values of the old output device.
@@ -1529,9 +1578,34 @@ impl State {
         }
     }
 
-    /// Publishes what changed since the last call.
+    /// True when the state that the device sends at connect is complete:
+    /// the reply to [`UPDATES_ID`] came, and the active player has its item
+    /// or the reply to [`ITEM_ID`] came.
+    fn first_ready(&self) -> bool {
+        self.first.updates_answered
+            && (self.first.item_answered || self.now_playing.player_without_item().is_none())
+    }
+
+    /// Sends the first now playing value if it was not sent yet. Marks the
+    /// value as changed also when it is empty, so receivers see that the
+    /// device sent its state.
+    fn publish_first(&mut self) {
+        if !std::mem::take(&mut self.first.pending) {
+            return;
+        }
+        self.now_playing_changed = false;
+        let np = self.now_playing.now_playing();
+        self.now_playing_tx.send_modify(|cur| *cur = np);
+    }
+
+    /// Publishes what changed since the last call. The first now playing
+    /// value waits for [`first_ready`](Self::first_ready).
     fn publish(&mut self) {
-        if std::mem::take(&mut self.now_playing_changed) {
+        if self.first.pending {
+            if self.first_ready() {
+                self.publish_first();
+            }
+        } else if std::mem::take(&mut self.now_playing_changed) {
             publish(&self.now_playing_tx, self.now_playing.now_playing());
         }
         if std::mem::take(&mut self.volume_changed) {
@@ -1647,6 +1721,8 @@ async fn run_inner(
     let mut feedback = feedback_timer(Instant::now() + FEEDBACK_INTERVAL);
     // Time of the first feedback request sent after the last control data.
     let mut unanswered: Option<Instant> = None;
+    let first_limit = tokio::time::sleep(FIRST_VALUE_WAIT);
+    tokio::pin!(first_limit);
 
     loop {
         state.send_requests(&mut conns.stream, &mut details);
@@ -1655,6 +1731,7 @@ async fn run_inner(
             tcp::write_all(&mut conns.data, &bytes, conns.write_timeout).await?;
         }
         tokio::select! {
+            () = &mut first_limit, if state.first.pending => state.publish_first(),
             n = conns.control.read_buf(conns.channel.receive_buffer(READ_CHUNK)) => {
                 if n? == 0 {
                     return Err(Error::Disconnected);
@@ -1769,5 +1846,133 @@ mod tests {
         // Own limit: a tick that must not come.
         let next = tokio::time::timeout(Duration::from_millis(1), timer.tick()).await;
         assert!(next.is_err());
+    }
+
+    fn env<P: Payload>(payload: &P, id: Option<&str>) -> Envelope {
+        let mut buf = BytesMut::new();
+        encode(payload, id, &mut buf);
+        frames(buf.freeze()).next().unwrap().unwrap()
+    }
+
+    fn state() -> (State, watch::Receiver<NowPlaying>) {
+        let (np_tx, np_rx) = watch::channel(NowPlaying::default());
+        let (volume_tx, _) = watch::channel(Volume::default());
+        let (recording_tx, _) = watch::channel(0);
+        (State::new(np_tx, volume_tx, recording_tx), np_rx)
+    }
+
+    fn player_path(bundle: &str) -> proto::PlayerPath {
+        proto::PlayerPath {
+            client: Some(proto::NowPlayingClient {
+                bundle_identifier: Some(bundle.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The active app with a paused player that has no item.
+    fn paused_without_item(state: &mut State) {
+        let path = player_path("com.apple.TVMusic");
+        state.apply(&env(
+            &proto::SetNowPlayingClientMessage {
+                client: path.client.clone(),
+            },
+            None,
+        ));
+        state.apply(&env(
+            &proto::SetStateMessage {
+                player_path: Some(path),
+                playback_state: Some(proto::playback_state::Enum::Paused as i32),
+                ..Default::default()
+            },
+            None,
+        ));
+    }
+
+    fn updates_reply() -> Envelope {
+        env(
+            &proto::ClientUpdatesConfigMessage::default(),
+            Some(UPDATES_ID),
+        )
+    }
+
+    /// The first value waits for the reply that ends the state of the
+    /// device at connect. It counts as a change, also when it is empty.
+    #[test]
+    fn first_value_waits_for_the_state_at_connect() {
+        let (mut state, rx) = state();
+        state.publish();
+        assert!(!rx.has_changed().unwrap());
+        state.apply(&updates_reply());
+        state.publish();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow(), NowPlaying::default());
+
+        // With data: nothing is sent before the reply.
+        let (mut state, mut rx) = self::state();
+        paused_without_item(&mut state);
+        state.publish();
+        assert!(!rx.has_changed().unwrap());
+        assert_eq!(rx.borrow().app, None);
+        // The player has no item: the value also waits for the item reply.
+        state.apply(&updates_reply());
+        state.publish();
+        assert!(!rx.has_changed().unwrap());
+        state.apply(&env(&proto::SetStateMessage::default(), Some(ITEM_ID)));
+        state.publish();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(
+            rx.borrow_and_update().app.as_deref(),
+            Some("com.apple.TVMusic")
+        );
+        // Later values are sent only when they differ.
+        state.apply(&updates_reply());
+        state.publish();
+        assert!(!rx.has_changed().unwrap());
+        state.apply(&env(
+            &proto::SetStateMessage {
+                player_path: Some(player_path("com.apple.TVMusic")),
+                playback_state: Some(proto::playback_state::Enum::Playing as i32),
+                ..Default::default()
+            },
+            None,
+        ));
+        state.publish();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(rx.borrow().state, Some(PlaybackState::Playing));
+    }
+
+    /// The item reply can come before the reply that ends the state.
+    #[test]
+    fn first_value_with_item_reply_first() {
+        let (mut state, rx) = state();
+        paused_without_item(&mut state);
+        state.apply(&env(&proto::SetStateMessage::default(), Some(ITEM_ID)));
+        state.publish();
+        assert!(!rx.has_changed().unwrap());
+        state.apply(&updates_reply());
+        state.publish();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(rx.borrow().app.as_deref(), Some("com.apple.TVMusic"));
+    }
+
+    /// `publish_first` sends the value without the replies. The timer in
+    /// `run_inner` calls it.
+    #[test]
+    fn first_value_wait_has_a_limit() {
+        let (mut state, mut rx) = state();
+        paused_without_item(&mut state);
+        state.publish();
+        assert!(!rx.has_changed().unwrap());
+        state.publish_first();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(
+            rx.borrow_and_update().app.as_deref(),
+            Some("com.apple.TVMusic")
+        );
+        // Only once.
+        state.publish_first();
+        assert!(!rx.has_changed().unwrap());
     }
 }

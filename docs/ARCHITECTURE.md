@@ -179,6 +179,15 @@ stateDiagram-v2
   then empty if Companion says that nothing plays (stopped, or no state and
   no title after it sent data), unless MRP named another app after that.
 - With Companion only, the merged value is the Companion data.
+- The MRP task sends its first now playing value when the state that the
+  device sends at connect is complete: the reply to `CLIENT_UPDATES_CONFIG`
+  came, and the active player has its item or the reply to the item request
+  came. A timer ends this wait 0.5 s after connect. The first value counts
+  as a change, also when it is empty.
+- Until MRP sent its first value, the merged value has the Companion data
+  and `now_playing_known` is false. If the state of the device comes after
+  the 0.5 s limit, the first MRP value is empty, and the merged value can
+  be empty and known until the state comes.
 - When Companion closes, the merged value has MRP data only.
 - When MRP closes, the merged value has Companion data only.
 - The MRP task asks for the queue details when the item changes, because

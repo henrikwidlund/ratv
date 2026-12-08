@@ -48,6 +48,8 @@ pub(crate) struct Merger {
     held: Option<(f64, f64)>,
     /// The last [`fields`](Self::fields) call set [`Fields::nothing_plays`].
     was_empty: bool,
+    /// The last [`fields`](Self::fields) call had MRP data as the base.
+    mrp_base: bool,
 }
 
 impl Merger {
@@ -80,6 +82,7 @@ impl Merger {
         self.position_from = Source::Companion;
         self.held = None;
         self.last = (None, None, None);
+        self.mrp_base = false;
     }
 }
 
@@ -163,8 +166,8 @@ impl Merger {
         np
     }
 
-    /// The fields to set on `base`, the MRP data. Without MRP (`has_mrp`
-    /// false), `base` is the Companion data. `now` is MRP time.
+    /// The fields to set on `base`, the MRP data. Without an MRP value
+    /// (`has_mrp` false), `base` is the Companion data. `now` is MRP time.
     pub(crate) fn fields(
         &mut self,
         base: &NowPlaying,
@@ -172,6 +175,13 @@ impl Merger {
         comp: &companion::NowPlaying,
         now: f64,
     ) -> Fields {
+        // The base changes from Companion to MRP: a position from the
+        // Companion base is not held on the MRP data.
+        if has_mrp && !self.mrp_base {
+            self.mrp_base = true;
+            self.held = None;
+            self.last = (None, None, None);
+        }
         let old_position = (self.companion_position, self.mrp_position);
         let mut f = self.combine(base, has_mrp, comp);
         // Companion sends the new state about 0.4 s before the new rate.
@@ -239,7 +249,8 @@ impl Merger {
             self.companion_position = comp_position;
             self.position_from = Source::Companion;
         }
-        // Without MRP, `mrp` is the Companion data and must not count as an MRP change.
+        // Without an MRP value, `mrp` is the Companion data and must not
+        // count as an MRP change.
         if has_mrp {
             self.note_mrp(mrp);
         }
@@ -385,7 +396,7 @@ pub(crate) fn spawn(
     let (known_tx, known_rx) = watch::channel(false);
     // Data of a closed client does not count. The task sees the close later.
     let comp_open = comp.has_changed().is_ok();
-    // A first value that is not empty counts as a change, as for MRP alone.
+    // A first value that is not empty counts as a change.
     update(
         &mut merger,
         &tx,
@@ -395,7 +406,10 @@ pub(crate) fn spawn(
         false,
         &mut known,
     );
-    set_known(&known_tx, known.mrp || (known.companion && comp_open));
+    set_known(
+        &known_tx,
+        known.mrp || (known.companion && comp_open && !mrp_open(mrp.as_ref())),
+    );
     known.late = true;
     let task = tokio::spawn(async move {
         loop {
@@ -424,8 +438,8 @@ pub(crate) fn spawn(
                     if ok.is_err() {
                         break;
                     }
-                    // Without MRP, the base is the Companion data.
-                    (mrp.is_none(), true)
+                    // `update` copies the Companion data when it is the base.
+                    (false, true)
                 },
             };
             update(
@@ -437,7 +451,7 @@ pub(crate) fn spawn(
                 comp_changed,
                 &mut known,
             );
-            set_known(&known_tx, known.is_known());
+            set_known(&known_tx, known.is_known(mrp_open(mrp.as_ref())));
         }
         // Companion closed: MRP data only, also the current value.
         if let Some(m) = &mut mrp {
@@ -476,6 +490,11 @@ fn borrow_mrp(m: &mut watch::Receiver<NowPlaying>) -> (watch::Ref<'_, NowPlaying
     (np, sent)
 }
 
+/// True if the MRP client is open. A closed client sends no first value.
+fn mrp_open(mrp: Option<&watch::Receiver<NowPlaying>>) -> bool {
+    mrp.is_some_and(|m| m.has_changed().is_ok())
+}
+
 /// Sets the known flag. Called after the merged value was sent, so who sees
 /// the flag also sees the value.
 fn set_known(tx: &watch::Sender<bool>, known: bool) {
@@ -493,10 +512,11 @@ struct Known {
 }
 
 impl Known {
-    /// True if the merged value holds data from the device: Companion data
-    /// is known, or MRP sent a value and is still open.
-    const fn is_known(&self) -> bool {
-        self.companion || self.mrp
+    /// True if the merged value holds data from the device: MRP sent a
+    /// value and is still open, or Companion data is known and no MRP value
+    /// is still to come (`mrp_open` false).
+    const fn is_known(&self, mrp_open: bool) -> bool {
+        self.mrp || (self.companion && !mrp_open)
     }
 
     /// While not known, a Companion change is the first data from the device.
@@ -539,9 +559,12 @@ fn update(
     // From the same borrow, so a Companion change that comes during this turn
     // is not marked as seen without this check.
     known.check(merger, mrp.as_deref(), comp_changed || comp.has_changed());
+    // Until MRP sent its first value, the Companion data is the base.
+    let mrp = mrp.filter(|_| known.mrp);
     // A new MRP value is copied, unless nothing plays, also when the
     // Companion change came first, so the fields are not set on the old item.
-    let base_changed = base_changed || mrp.as_ref().is_some_and(watch::Ref::has_changed);
+    // Without an MRP value, each change is a change of the base.
+    let base_changed = mrp.as_ref().is_none_or(|m| base_changed || m.has_changed());
     let base = mrp
         .as_deref()
         .map_or_else(|| Cow::Owned(from_companion(&comp)), Cow::Borrowed);
@@ -578,6 +601,14 @@ fn publish(tx: &watch::Sender<NowPlaying>, mut np: NowPlaying) {
 mod tests {
     use super::*;
     use companion::PlaybackState as C;
+
+    /// MRP channel with a value that the client sent, as after the first
+    /// state of the device.
+    fn mrp_sent(np: NowPlaying) -> (watch::Sender<NowPlaying>, watch::Receiver<NowPlaying>) {
+        let (tx, rx) = watch::channel(NowPlaying::default());
+        tx.send_replace(np);
+        (tx, rx)
+    }
 
     /// Waits for a change, so a missing change fails the test and does not
     /// hang it.
@@ -1196,7 +1227,7 @@ mod tests {
         drop(task);
 
         // MRP data at the start: a change, as for the MRP receiver.
-        let (_mrp_tx, mrp_rx) = watch::channel(mrp("Nocturne", PlaybackState::Playing, 1.0, 1.0));
+        let (_mrp_tx, mrp_rx) = mrp_sent(mrp("Nocturne", PlaybackState::Playing, 1.0, 1.0));
         let (_comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
         let (rx, task) = spawn(Some(mrp_rx), comp_rx, false);
         assert!(rx.has_changed().unwrap());
@@ -1230,7 +1261,7 @@ mod tests {
         // event comes later and is empty, as on the idle Home Screen.
         let mut home = NowPlaying::default();
         home.app = Some("com.apple.TVWatchList".into());
-        let (_mrp_tx, mrp_rx) = watch::channel(home);
+        let (_mrp_tx, mrp_rx) = mrp_sent(home);
         let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
         let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, false);
         assert!(rx.borrow_and_update().app.is_some());
@@ -1269,7 +1300,7 @@ mod tests {
         for _ in 0..20 {
             let mut home = NowPlaying::default();
             home.app = Some("com.apple.TVWatchList".into());
-            let (mrp_tx, mrp_rx) = watch::channel(home);
+            let (mrp_tx, mrp_rx) = mrp_sent(home);
             let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
             let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, false);
             rx.borrow_and_update();
@@ -1290,7 +1321,7 @@ mod tests {
         for _ in 0..20 {
             let mut home = NowPlaying::default();
             home.app = Some("com.apple.TVWatchList".into());
-            let (mrp_tx, mrp_rx) = watch::channel(home);
+            let (mrp_tx, mrp_rx) = mrp_sent(home);
             let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
             let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, false);
             assert!(rx.borrow_and_update().app.is_some());
@@ -1306,7 +1337,7 @@ mod tests {
     async fn companion_close_sends_mrp_value() {
         let mut home = NowPlaying::default();
         home.app = Some("com.apple.TVWatchList".into());
-        let (_mrp_tx, mrp_rx) = watch::channel(home.clone());
+        let (_mrp_tx, mrp_rx) = mrp_sent(home.clone());
         let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
         let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, true);
         assert_eq!(*rx.borrow_and_update(), NowPlaying::default());
@@ -1319,7 +1350,7 @@ mod tests {
 
     #[tokio::test]
     async fn task_sends_changes() {
-        let (mrp_tx, mrp_rx) = watch::channel(mrp("Nocturne", PlaybackState::Playing, 1.0, 1.0));
+        let (mrp_tx, mrp_rx) = mrp_sent(mrp("Nocturne", PlaybackState::Playing, 1.0, 1.0));
         let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
         let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, false);
         assert_eq!(rx.borrow_and_update().state, Some(PlaybackState::Playing));
@@ -1344,14 +1375,158 @@ mod tests {
         drop(task);
     }
 
+    /// Until MRP sends its first value, the merged value keeps the Companion
+    /// data and is not known.
+    #[tokio::test]
+    async fn companion_is_the_base_until_mrp_sends() {
+        let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
+        let (comp_tx, comp_rx) = watch::channel(comp(Some("Nocturne"), C::Playing, 1.0, 10.0));
+        let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, true);
+        let mut known = task.known();
+        assert!(!task.is_known());
+        assert_eq!(rx.borrow_and_update().title.as_deref(), Some("Nocturne"));
+        assert_eq!(rx.borrow().state, Some(PlaybackState::Playing));
+        assert_eq!(rx.borrow().artist, None);
+        // A Companion change is copied while MRP is silent.
+        comp_tx.send_replace(comp(Some("Other"), C::Paused, 0.0, 2.0));
+        changed(&mut rx).await.unwrap();
+        assert_eq!(rx.borrow_and_update().title.as_deref(), Some("Other"));
+        assert_eq!(rx.borrow().state, Some(PlaybackState::Paused));
+        assert!(!task.is_known());
+        // The first MRP value becomes the base.
+        mrp_tx.send_replace(mrp("Other", PlaybackState::Paused, 0.0, 2.0));
+        wait_until(&mut known, |&k| k).await.unwrap();
+        assert_eq!(rx.borrow().title.as_deref(), Some("Other"));
+        assert_eq!(rx.borrow().artist.as_deref(), Some("Artist"));
+        drop(task);
+    }
+
+    /// The first Companion event comes after the start and before the first
+    /// MRP value: its data is the base and is not known.
+    #[tokio::test]
+    async fn late_companion_event_is_the_base_until_mrp_sends() {
+        let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
+        let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
+        let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, false);
+        let mut known = task.known();
+        comp_tx.send_replace(comp(Some("Nocturne"), C::Playing, 1.0, 10.0));
+        changed(&mut rx).await.unwrap();
+        assert_eq!(rx.borrow_and_update().title.as_deref(), Some("Nocturne"));
+        assert!(!task.is_known());
+        mrp_tx.send_replace(mrp("Nocturne", PlaybackState::Playing, 1.0, 10.0));
+        wait_until(&mut known, |&k| k).await.unwrap();
+        assert_eq!(rx.borrow().artist.as_deref(), Some("Artist"));
+        drop(task);
+    }
+
+    /// A paused item that only MRP knows: the empty merged value before the
+    /// first MRP value is not known, so it does not say that nothing plays.
+    #[tokio::test]
+    async fn empty_value_is_not_known_before_mrp_sends() {
+        let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
+        let (_comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
+        let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, true);
+        let mut known = task.known();
+        assert!(!task.is_known());
+        assert_eq!(*rx.borrow_and_update(), NowPlaying::default());
+        let paused = mrp("Nocturne", PlaybackState::Paused, 0.0, 5.0);
+        mrp_tx.send_replace(paused.clone());
+        changed(&mut rx).await.unwrap();
+        assert_eq!(*rx.borrow(), paused);
+        wait_until(&mut known, |&k| k).await.unwrap();
+        drop(task);
+    }
+
+    /// The first MRP value has no position and another rate: the position
+    /// of the Companion base is not held on it.
+    #[tokio::test]
+    async fn first_mrp_value_does_not_hold_companion_position() {
+        let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
+        let (_comp_tx, comp_rx) = watch::channel(comp(Some("Nocturne"), C::Paused, 0.0, 10.0));
+        let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, true);
+        assert_eq!(rx.borrow_and_update().elapsed, Some(10.0));
+        let mut home = NowPlaying::default();
+        home.app = Some("com.apple.TVWatchList".into());
+        home.title = Some("Other".into());
+        mrp_tx.send_replace(home.clone());
+        changed(&mut rx).await.unwrap();
+        assert_eq!(*rx.borrow(), home);
+        drop(task);
+    }
+
+    /// The first MRP value and a Companion change wait at the same time. The
+    /// task may take either one first. Repeated, as the order is random.
+    #[tokio::test]
+    async fn first_mrp_value_with_companion_change() {
+        for _ in 0..20 {
+            let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
+            let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
+            let (rx, task) = spawn(Some(mrp_rx), comp_rx, true);
+            let mut known = task.known();
+            assert!(!task.is_known());
+            mrp_tx.send_replace(mrp("Nocturne", PlaybackState::Playing, 1.0, 10.0));
+            comp_tx.send_replace(comp(Some("Nocturne"), C::Playing, 1.0, 10.0));
+            wait_until(&mut known, |&k| k).await.unwrap();
+            assert_eq!(rx.borrow().artist.as_deref(), Some("Artist"));
+            drop(task);
+        }
+    }
+
+    /// A closed MRP client sends no first value, so known Companion data
+    /// counts.
+    #[tokio::test]
+    async fn known_flag_with_closed_mrp() {
+        // Companion known, MRP closed before the start: known at once.
+        let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
+        let (_comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
+        drop(mrp_tx);
+        let (_rx, task) = spawn(Some(mrp_rx), comp_rx, true);
+        assert!(task.is_known());
+        drop(task);
+
+        // The flag stays true when a Companion change comes before the
+        // task sees the closed MRP client. Repeated, as the order is random.
+        for _ in 0..20 {
+            let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
+            let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
+            drop(mrp_tx);
+            let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, true);
+            let mut known = task.known();
+            assert!(*known.borrow_and_update());
+            comp_tx.send_replace(comp(Some("Nocturne"), C::Playing, 1.0, 10.0));
+            changed(&mut rx).await.unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!known.has_changed().unwrap());
+            assert!(task.is_known());
+            drop(task);
+        }
+    }
+
     /// The known flag follows the data in the merged value and is set after
     /// the value is sent.
     #[tokio::test]
     async fn known_flag() {
-        let (_mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
+        // Companion known, MRP open and silent: not known until MRP sends
+        // its first value, also an empty one.
+        let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
+        let (_comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
+        let (rx, task) = spawn(Some(mrp_rx), comp_rx, true);
+        assert!(!task.is_known());
+        let mut known = task.known();
+        mrp_tx.send_modify(|_| {});
+        wait_until(&mut known, |&k| k).await.unwrap();
+        assert_eq!(*rx.borrow(), NowPlaying::default());
+        drop(task);
+
+        // Companion known, MRP closes before it sends: known.
+        let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
         let (_comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
         let (_rx, task) = spawn(Some(mrp_rx), comp_rx, true);
-        assert!(task.is_known());
+        let mut known = task.known();
+        drop(mrp_tx);
+        wait_until(&mut known, |&k| k).await.unwrap();
         drop(task);
 
         let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
@@ -1392,16 +1567,21 @@ mod tests {
         assert!(!task.is_known());
         drop(task);
 
-        // Companion known, MRP open and silent: Companion closes, not known.
-        let (_mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
+        // Companion known, MRP open and silent: Companion closes, still not
+        // known.
+        let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
         let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
         let (_rx, task) = spawn(Some(mrp_rx), comp_rx, true);
-        assert!(task.is_known());
+        assert!(!task.is_known());
         let mut known = task.known();
         drop(comp_tx);
-        wait_until(&mut known, |&k| !k).await.unwrap();
-        // The task runs on for MRP.
-        assert!(known.has_changed().is_ok());
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_known());
+        // The task runs on for MRP: its first value makes it known.
+        mrp_tx.send_modify(|_| {});
+        wait_until(&mut known, |&k| k).await.unwrap();
         drop(task);
 
         // Companion closed and known before the start: not known.
@@ -1435,7 +1615,7 @@ mod tests {
 
     #[tokio::test]
     async fn task_after_mrp_closed() {
-        let (mrp_tx, mrp_rx) = watch::channel(mrp("Nocturne", PlaybackState::Paused, 0.0, 5.0));
+        let (mrp_tx, mrp_rx) = mrp_sent(mrp("Nocturne", PlaybackState::Paused, 0.0, 5.0));
         let (comp_tx, comp_rx) = watch::channel(comp(Some("Nocturne"), C::Paused, 0.0, 5.0));
         let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, true);
         rx.borrow_and_update();
@@ -1458,7 +1638,7 @@ mod tests {
     #[tokio::test]
     async fn task_gives_an_empty_value_and_shows_the_app() {
         let playing = mrp("Nocturne", PlaybackState::Playing, 1.0, 10.0);
-        let (mrp_tx, mrp_rx) = watch::channel(playing);
+        let (mrp_tx, mrp_rx) = mrp_sent(playing);
         let (comp_tx, comp_rx) = watch::channel(comp(Some("Nocturne"), C::Playing, 1.0, 10.0));
         let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, true);
         rx.borrow_and_update();
@@ -1497,7 +1677,7 @@ mod tests {
 
         let mut base = mrp("Nocturne", PlaybackState::Playing, 1.0, 10.0);
         base.app_name = Some("TV".into());
-        let (mrp_tx, mut mrp_rx) = watch::channel(base);
+        let (mrp_tx, mut mrp_rx) = mrp_sent(base);
         let (comp_tx, mut comp_rx) = watch::channel(comp(Some("Nocturne"), C::Playing, 1.0, 10.0));
         let (tx, rx) = watch::channel(NowPlaying::default());
         let mut m = Merger::default();
@@ -1593,13 +1773,11 @@ mod tests {
         assert!(info.count_total <= 1, "Companion only allocated {info:?}");
         assert_eq!(rx.borrow().elapsed, Some(30.0));
         assert_eq!(rx.borrow().app, None);
-        // A Companion duration change reaches the value in place and by copy.
-        for (base_changed, duration) in [(false, 99.0), (true, 100.0)] {
-            let before = rx.borrow().duration;
-            comp_tx.send_modify(|c| c.duration = Some(duration));
-            run(&mut m, None, base_changed, true);
-            assert_ne!(rx.borrow().duration, before);
-            assert_eq!(rx.borrow().duration, Some(duration));
-        }
+        // A Companion duration change reaches the value.
+        let before = rx.borrow().duration;
+        comp_tx.send_modify(|c| c.duration = Some(99.0));
+        run(&mut m, None, true, true);
+        assert_ne!(rx.borrow().duration, before);
+        assert_eq!(rx.borrow().duration, Some(99.0));
     }
 }

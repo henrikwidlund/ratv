@@ -62,6 +62,10 @@ struct Log {
     no_volume_control: bool,
     /// Where the current item is missing.
     no_item: NoItem,
+    /// Nothing plays: the device sends no state at connect.
+    idle: bool,
+    /// Does not answer `CLIENT_UPDATES_CONFIG`.
+    no_updates_reply: bool,
     /// Queue requests for one item without artwork.
     item_requests: usize,
     /// Answers queue requests with an error.
@@ -454,8 +458,18 @@ fn handle(env: &Envelope, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
     if env.is::<proto::ClientUpdatesConfigMessage>() {
         let l = log.lock().unwrap();
         let (no_item, late_commands) = (l.no_item != NoItem::None, l.late_commands);
+        let (idle, reply) = (l.idle, !l.no_updates_reply);
         drop(l);
-        return Some(initial_state(no_item, late_commands));
+        let mut out = if idle {
+            Vec::new()
+        } else {
+            initial_state(no_item, late_commands)
+        };
+        // The reply comes after the state, like on a real device.
+        if reply {
+            out.extend(mrp(&proto::ClientUpdatesConfigMessage::default(), id, 0));
+        }
+        return (!out.is_empty()).then_some(out);
     }
     if env.is::<proto::SendButtonEventMessage>() {
         let b: proto::SendButtonEventMessage = env.payload().unwrap();

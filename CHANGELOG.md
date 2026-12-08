@@ -105,7 +105,9 @@ First release, version 0.1.0.
   and the position stops at a duration greater than 0.
 - `mrp::AudioTier` for `AudioFormat::tier`.
 - `AppleTv::now_playing_known`: true when now playing holds data from the
-  device. `wait_now_playing_known` waits for it, with a time limit.
+  device. `wait_now_playing_known` waits for it, with a time limit. While
+  MRP is open, it is true once MRP sent its first value, which waits for
+  the state that the device sends at connect.
 - `artwork` on `AppleTv` and `mrp::Client`: the image of the current item
   in a given size.
 - `media_controls`, `siri_enabled` and `guide_supported` on `AppleTv` and

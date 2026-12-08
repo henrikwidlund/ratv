@@ -792,6 +792,98 @@ async fn paused_item_requested() {
     assert_eq!(device.log.lock().unwrap().item_requests, 1);
 }
 
+/// Without a reply to `CLIENT_UPDATES_CONFIG`, the first now playing value
+/// comes when the wait for it ends, 0.5 s after connect.
+#[tokio::test]
+async fn first_value_sent_at_limit() {
+    let device = start_device().await;
+    device.log.lock().unwrap().no_updates_reply = true;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let start = Instant::now();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    let mut np = client.now_playing();
+    tokio::time::timeout(WAIT_LIMIT, np.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(500));
+    // On a slow machine, the wait can end before the state arrives.
+    let song = np.wait_for(|n| n.title.as_deref() == Some("Song"));
+    tokio::time::timeout(WAIT_LIMIT, song)
+        .await
+        .unwrap()
+        .unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
+/// A paused player without its item, and no answer to the item request:
+/// the first value comes without the item when the wait for it ends.
+#[tokio::test]
+async fn first_value_at_limit_without_item_reply() {
+    let device = start_device().await;
+    {
+        let mut log = device.log.lock().unwrap();
+        log.no_item = NoItem::State;
+        log.no_queue_answer = true;
+    }
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let start = Instant::now();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    let mut np = client.now_playing();
+    tokio::time::timeout(WAIT_LIMIT, np.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(500));
+    // On a slow machine, the wait can end before the state arrives.
+    let app = np.wait_for(|n| n.app.is_some());
+    tokio::time::timeout(WAIT_LIMIT, app)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(np.borrow().duration, None);
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
+/// `refresh` can return before the first value is sent. The answer is in
+/// the first value.
+#[tokio::test]
+async fn refresh_before_first_value() {
+    let device = start_device().await;
+    {
+        let mut log = device.log.lock().unwrap();
+        log.no_item = NoItem::State;
+        log.no_updates_reply = true;
+    }
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let start = Instant::now();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    let mut np = client.now_playing();
+    client.refresh().await.unwrap();
+    // Only checked well before the end of the wait, so a slow machine
+    // does not fail here.
+    let unsent = !np.has_changed().unwrap();
+    if start.elapsed() < Duration::from_millis(300) {
+        assert!(unsent);
+    }
+    // On a slow machine, the wait can end before the answer arrives.
+    let item = np.wait_for(|n| n.duration.is_some());
+    tokio::time::timeout(WAIT_LIMIT, item)
+        .await
+        .unwrap()
+        .unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
 /// A reply without an item does not start another request.
 #[tokio::test]
 async fn paused_item_requested_once() {

@@ -253,8 +253,11 @@ the value is empty (equal to `NowPlaying::default()`).
 
 `AppleTv::now_playing_known` is true when the value holds data from the
 device. Then an empty value means that nothing plays.
-`wait_now_playing_known` waits for it, at most for the time you pass. Over
-MRP alone, it can stay false when nothing plays.
+`wait_now_playing_known` waits for it, at most for the time you pass.
+While MRP is open, the value is known once MRP sent its first value. MRP
+sends it when the device has sent its state after connect, usually well
+below 0.1 s after connect, at most about 0.5 s. Until then, the value has
+the Companion data, or is empty without Companion.
 
 The Apple TV app sends some fields in a separate archive, not in the normal
 metadata fields. `NowPlaying` reads them too: genre and age rating for

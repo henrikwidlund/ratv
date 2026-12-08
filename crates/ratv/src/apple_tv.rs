@@ -426,6 +426,10 @@ impl AppleTv {
     ///   with the new handle, so they would close too.
     /// - Wait on [`closed`](Self::closed) of the new handle, so that a close
     ///   of an added protocol is seen.
+    /// - Check [`now_playing_known`](Self::now_playing_known) again on the
+    ///   new handle. With a new MRP connection it is false until MRP sent its
+    ///   first value; use
+    ///   [`wait_now_playing_known`](Self::wait_now_playing_known).
     /// - Get [`now_playing`](Self::now_playing) and [`volume`](Self::volume)
     ///   again from the new handle. Receivers from `self` do not get data from
     ///   the added protocols. They stay open while their sender lives: an MRP
@@ -675,6 +679,8 @@ impl AppleTv {
     /// `NowPlaying::default()`) after Home when MRP has no title and
     /// Companion says that nothing plays, also if MRP still names an app or
     /// parts of an item. A first value that is not empty counts as a change.
+    /// Over MRP alone, the first value counts as a change also when it is
+    /// empty.
     /// When MRP closes, only the Companion data stays; when Companion closes,
     /// only the MRP data. When all its protocols have closed, the
     /// receiver keeps the last value and closes. A merged receiver also
@@ -689,17 +695,20 @@ impl AppleTv {
     /// True if [`now_playing`](Self::now_playing) holds data from the
     /// device. Then an empty value means that nothing plays.
     ///
-    /// With Companion, the merged value counts: true once it holds the answer
-    /// to the now playing fetch during connect, the first Companion now
+    /// With Companion, the merged value counts. While MRP is open, it is true
+    /// once the value holds the first value that MRP sent, see
+    /// [`mrp::Client::now_playing`](crate::mrp::Client::now_playing). Until
+    /// then, the value has the Companion data and is not known, because MRP
+    /// can know an item that Companion does not report, for example a paused
+    /// one. Without open MRP, it is true once the value holds the answer to
+    /// the now playing fetch during connect or the first Companion now
     /// playing event (see
-    /// [`companion::Client::now_playing`](crate::companion::Client::now_playing))
-    /// or a value MRP sent since it connected, while MRP is open. When this
-    /// returns true, a later read of `now_playing` sees that value or a newer
-    /// one. After Companion closes, only a value MRP sent counts.
+    /// [`companion::Client::now_playing`](crate::companion::Client::now_playing)).
+    /// When this returns true, a later read of `now_playing` sees that value
+    /// or a newer one. After Companion closes, only a value MRP sent counts.
     ///
-    /// Over MRP alone, only a change from the empty value counts, so a device
-    /// that plays nothing may never make it true. False when no protocol is
-    /// open.
+    /// Over MRP alone, it is true once MRP sent its first value, also when
+    /// that value is empty. False when no protocol is open.
     #[must_use]
     pub fn now_playing_known(&self) -> bool {
         let mrp = self.open_mrp();
@@ -721,7 +730,8 @@ impl AppleTv {
             let mut known = merge.known();
             let _ = tokio::time::timeout(limit, known.wait_for(|&k| k)).await;
         } else if let Some(mut rx) = self.open_mrp().map(mrp::Client::now_playing) {
-            // A receiver from the client has the version of its first value.
+            // A receiver from the client has not seen the first value, so
+            // this returns at once when it was sent.
             let _ = tokio::time::timeout(limit, rx.changed()).await;
         }
         self.now_playing_known()
@@ -1629,8 +1639,9 @@ impl AppleTv {
     /// The answer to the Companion now playing fetch of this call alone does
     /// not make [`now_playing_known`](Self::now_playing_known) true. A now
     /// playing event that can be read does, also one that the device sends
-    /// for this fetch. A now playing change from MRP does too. An MRP answer
-    /// that changes nothing does not.
+    /// for this fetch. With open MRP, see
+    /// [`now_playing_known`](Self::now_playing_known): the first value that
+    /// MRP sent counts, not the answer to this call.
     /// An error answer from the device counts as success. A protocol that did
     /// not connect is not asked.
     /// Companion may ask for the power state and not for now playing, or

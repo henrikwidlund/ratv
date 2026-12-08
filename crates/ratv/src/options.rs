@@ -74,6 +74,9 @@ pub struct ClientOptions {
     /// wait until the app's command list arrives, at most until this time
     /// after the MRP connection was set up. Apps may ignore commands sent
     /// before it. Volume calls wait for the volume state in the same way.
+    /// The list usually comes with the first now playing value, which can
+    /// come up to about 0.5 s after connect, so a shorter time can end
+    /// before it.
     /// `Duration::ZERO` never waits. The default is 1 s.
     pub state_wait: Duration,
     #[cfg_attr(

@@ -368,6 +368,68 @@ mod mrp_device {
                 assert_graceful(&mrp_log, &comp_log).await;
             }
 
+            /// Companion connects first and MRP joins with a paused item
+            /// that only MRP knows. The merged value of the new handle is
+            /// known only when it holds the item.
+            #[tokio::test]
+            async fn joined_mrp_is_known_with_its_first_value() {
+                let device = mrp::start_device().await;
+                device.log.lock().unwrap().no_item = mrp::NoItem::State;
+                let comp_log = companion::Fake::default();
+                let comp_addr = listen(mrp::controller(), comp_log.clone()).await;
+                let endpoints = Endpoints::new(
+                    Some(comp_addr),
+                    Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+                );
+                let (credentials, options) = (mrp::credentials(), mrp::options());
+                let first = Endpoints::new(endpoints.companion, None);
+                let tv = AppleTv::connect(&first, &credentials, &options)
+                    .await
+                    .unwrap();
+                let tv = tv
+                    .connect_missing(&endpoints, &credentials, &options)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let np = tv.now_playing();
+                // Read in this order: the flag is set after the value.
+                let known = tv.now_playing_known();
+                assert!(!known || np.borrow().duration.is_some());
+                assert!(tv.wait_now_playing_known(mrp::WAIT_LIMIT).await);
+                assert!(np.borrow().duration.is_some());
+                tv.close().await.unwrap();
+                assert_graceful(&device.log, &comp_log).await;
+            }
+
+            /// With both protocols, now playing is known and empty when
+            /// nothing plays.
+            #[tokio::test]
+            async fn both_are_known_when_nothing_plays() {
+                let (mrp_log, comp_log, tv) = connect(|l| l.idle = true).await;
+                assert!(tv.wait_now_playing_known(mrp::WAIT_LIMIT).await);
+                assert_eq!(*tv.now_playing().borrow(), ratv::mrp::NowPlaying::default());
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+            }
+
+            /// Over MRP alone, now playing is known when nothing plays.
+            #[tokio::test]
+            async fn mrp_alone_is_known_when_nothing_plays() {
+                let device = mrp::start_device().await;
+                device.log.lock().unwrap().idle = true;
+                let endpoints = Endpoints::new(
+                    None,
+                    Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+                );
+                let tv = AppleTv::connect(&endpoints, &mrp::credentials(), &mrp::options())
+                    .await
+                    .unwrap();
+                assert!(tv.wait_now_playing_known(mrp::WAIT_LIMIT).await);
+                assert_eq!(*tv.now_playing().borrow(), ratv::mrp::NowPlaying::default());
+                tv.close().await.unwrap();
+                device.log.assert_closes(3).await;
+            }
+
             /// `close` and a drop of the last clone end the sessions and
             /// close all connections gracefully.
             #[tokio::test]
