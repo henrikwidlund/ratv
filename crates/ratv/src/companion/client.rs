@@ -156,8 +156,9 @@ struct Shared {
     /// Number of [`Event::SiriEndpoint`] requests from the device. A full
     /// event channel can lose an event; a counter cannot.
     siri_endpoints: AtomicU32,
-    /// [`NP_KNOWN`] when the device answered the now playing fetch or sent now
-    /// playing that could be read, so an empty value means that nothing plays.
+    /// [`NP_KNOWN`] when the device answered the now playing fetch without an
+    /// error or sent now playing that could be read, so an empty value means
+    /// that nothing plays.
     now_playing_known: AtomicU8,
     /// Request that [`Client::refresh`] waits for, see [`PROBE_NOW_PLAYING`].
     refresh_probe: AtomicU8,
@@ -301,8 +302,9 @@ impl Shared {
         let _ = flag.compare_exchange(old, new, Ordering::Release, Ordering::Relaxed);
     }
 
-    /// After the connect fetches. An answer to the now playing fetch makes
-    /// the value known, unless an event that could not be read came first.
+    /// After the connect fetches. An answer without an error to the now
+    /// playing fetch makes the value known, unless an event that could not
+    /// be read came first.
     /// Without an answer to the screen fetch, the first screen event is a
     /// real change, so it is sent.
     fn fetches_answered(&self, now_playing: bool, screen: bool) {
@@ -786,10 +788,10 @@ impl Client {
 
     /// What the device plays. Faster than MRP, but has less data, and may not
     /// hold an item that was paused before connecting. If the value is not
-    /// known after connect (no answer to the now playing fetch, or an event
-    /// that could not be read), the first event that can be read counts as a
-    /// change, also when the value stays the same. After the connection
-    /// closes, the receiver keeps the last value and closes.
+    /// known after connect (no answer or an error answer to the now playing
+    /// fetch, or an event that could not be read), the first event that can
+    /// be read counts as a change, also when the value stays the same. After
+    /// the connection closes, the receiver keeps the last value and closes.
     #[must_use]
     pub fn now_playing(&self) -> watch::Receiver<NowPlaying> {
         self.inner.now_playing.clone()
