@@ -287,9 +287,15 @@ impl Siri {
             }
             let n = left.min(PACKETS_PER_EVENT);
             let now = Instant::now();
-            // A late event does not make later events go faster.
-            let at = self.next.map_or(now, |next| next.max(now));
-            tokio::time::sleep_until(at).await;
+            // A late event does not make later events go faster. No timer
+            // when the time has come: a timer waits until its next tick.
+            let at = match self.next {
+                Some(next) if next > now => {
+                    tokio::time::sleep_until(next).await;
+                    next
+                }
+                _ => now,
+            };
             if self.check_ended() {
                 continue;
             }

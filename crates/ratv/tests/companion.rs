@@ -730,9 +730,13 @@ async fn siri_audio_kept_when_outbox_full() {
         .unwrap();
     block_writes(&client, &blocked).await;
     // One audio event in the outbox, before the outbox is full.
+    let before = tokio::time::Instant::now();
     for size in 1..=5 {
         siri.send(&vec![0; size]).await.unwrap();
     }
+    // The first event is sent at once, with no timer: a timer would move the
+    // paused clock.
+    assert_eq!(before.elapsed(), Duration::ZERO);
     let mut queued = 0;
     while client.send_event(&Filler(256 * 1024)).await.is_ok() {
         queued += 1;
@@ -747,7 +751,10 @@ async fn siri_audio_kept_when_outbox_full() {
     unblock_writes(&blocked);
     // The first audio event was in the outbox, so the outbox has room now.
     log.wait(|l| l.siri.len() >= 2).await;
+    // A late event is sent with no timer too.
+    let before = tokio::time::Instant::now();
     siri.send(&[0; 11]).await.unwrap();
+    assert_eq!(before.elapsed(), Duration::ZERO);
     siri.finish().await.unwrap();
     assert_eq!(
         log.lock().unwrap().siri,
@@ -2096,6 +2103,8 @@ async fn send_until_ended(siri: &mut companion::Siri) {
 #[tokio::test]
 async fn siri_endpoint() {
     let (client, log) = connect().await;
+    // The device sends the endpoint before the time of the second event.
+    pause_clock();
     let mut events = client.events();
     let mut siri = client
         .start_siri(&companion::SiriOptions::default())
@@ -2170,6 +2179,8 @@ async fn siri_endpoint_before_audio() {
 #[tokio::test]
 async fn siri_dropped_after_endpoint() {
     let (client, log) = connect().await;
+    // The device sends the endpoint before the time of the second event.
+    pause_clock();
     let mut siri = client
         .start_siri(&companion::SiriOptions::default())
         .await
