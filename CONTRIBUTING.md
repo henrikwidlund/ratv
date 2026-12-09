@@ -160,8 +160,8 @@ If CI fails, fix your changes or ask for help.
 
 Each job of the CI workflow has a time limit, so a step that hangs fails
 the job: 45 minutes for the `coverage` job, 30 minutes for the other jobs.
-The publish dry run job of `.github/workflows/release.yml` has a time limit
-of 30 minutes.
+Each job of the workflows `release.yml`, `audit.yml` and `sonarqube.yml` in
+`.github/workflows` has a time limit of 30 minutes.
 
 The workflow `.github/workflows/fuzz.yml` runs each fuzz target for 60 s
 one time each week. Its time limit is 60 minutes.
