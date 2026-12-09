@@ -98,9 +98,17 @@ fn print(env: &Envelope) -> Result<(), ratv::Error> {
     if env.is::<SetStateMessage>() {
         let msg: SetStateMessage = env.payload()?;
         println!(
-            "--- SET_STATE: state {:?}, player {:?}",
-            msg.playback_state, msg.player_path
+            "--- SET_STATE: state {:?} at {:?}, player {:?}",
+            msg.playback_state, msg.playback_state_timestamp, msg.player_path
         );
+        match &msg.now_playing_info {
+            Some(info) => {
+                let mut info = info.clone();
+                info.artwork_data_digest = None;
+                println!("--- SET_STATE info: {info:#?}");
+            }
+            None => println!("--- SET_STATE info: none"),
+        }
         if let Some(q) = &msg.playback_queue {
             print_queue("SET_STATE queue", q);
         }
