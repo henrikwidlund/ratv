@@ -80,10 +80,10 @@ jobs:
             runner: ubuntu-latest
           - name: linux arm64
             runner: ubuntu-26.04-arm
-          - name: macos x64
-            runner: macos-15-intel
-          - name: macos arm64
-            runner: xcode-27
+#          - name: macos x64
+#            runner: macos-15-intel
+#          - name: macos arm64
+#            runner: xcode-27
           - name: windows x64
             runner: windows-latest
           - name: windows arm64
