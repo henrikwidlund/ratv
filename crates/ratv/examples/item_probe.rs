@@ -1,5 +1,6 @@
-//! Prints what the device sends about the current item: metadata, chapters,
-//! language options, lyrics and keyboard state.
+//! Prints what the device sends about the current item: playback state, now
+//! playing info, metadata, chapters, language options, lyrics and keyboard
+//! state.
 //!
 //! ```text
 //! cargo run --example item_probe -- <ip:7000> <credentials file> [seconds]
@@ -53,6 +54,22 @@ fn print_commands(label: &str, commands: &[CommandInfo]) {
     }
 }
 
+/// Prints the playback state and the now playing info block.
+fn print_state(label: &str, msg: &SetStateMessage) {
+    println!(
+        "--- {label}: state {:?} at {:?}, player {:?}",
+        msg.playback_state, msg.playback_state_timestamp, msg.player_path
+    );
+    match &msg.now_playing_info {
+        Some(info) => {
+            let mut info = info.clone();
+            info.artwork_data_digest = None;
+            println!("--- {label} info: {info:#?}");
+        }
+        None => println!("--- {label} info: none"),
+    }
+}
+
 /// Prints the client and player messages in one line each.
 fn print_path(env: &Envelope) -> Result<bool, ratv::Error> {
     if env.is::<SetNowPlayingClientMessage>() {
@@ -97,18 +114,7 @@ fn print(env: &Envelope) -> Result<(), ratv::Error> {
     }
     if env.is::<SetStateMessage>() {
         let msg: SetStateMessage = env.payload()?;
-        println!(
-            "--- SET_STATE: state {:?} at {:?}, player {:?}",
-            msg.playback_state, msg.playback_state_timestamp, msg.player_path
-        );
-        match &msg.now_playing_info {
-            Some(info) => {
-                let mut info = info.clone();
-                info.artwork_data_digest = None;
-                println!("--- SET_STATE info: {info:#?}");
-            }
-            None => println!("--- SET_STATE info: none"),
-        }
+        print_state("SET_STATE", &msg);
         if let Some(q) = &msg.playback_queue {
             print_queue("SET_STATE queue", q);
         }
@@ -169,6 +175,7 @@ async fn probe(client: &Client, seconds: u64) -> Result<(), Box<dyn std::error::
         Ok(env) => {
             println!("=== requested queue (kind {})", env.kind());
             let msg: SetStateMessage = env.payload()?;
+            print_state("requested", &msg);
             match &msg.playback_queue {
                 Some(q) => print_queue("requested", q),
                 None => println!("no queue in reply"),
