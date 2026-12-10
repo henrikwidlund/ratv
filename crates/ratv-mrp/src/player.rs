@@ -119,6 +119,7 @@ pub struct NowPlaying {
     /// Playback state. `None` when nothing is loaded, and for a paused player
     /// whose item is not known yet. `Seeking` while playing
     /// at a scan speed, see [`is_playback_speed`](Self::is_playback_speed).
+    /// `Paused` when the app says Playing with a now playing info rate of 0.
     pub state: Option<PlaybackState>,
     /// Title.
     pub title: Option<String>,
@@ -204,7 +205,8 @@ pub struct NowPlaying {
     /// MRP time of `elapsed`, see [`cocoa_time`].
     pub elapsed_timestamp: Option<f64>,
     /// Playback rate, 1.0 is normal speed. 0 when paused or stopped, if a
-    /// rate is known.
+    /// rate is known. 1.0 when the state is Playing, the item rate is 0 and
+    /// the now playing info has no finite rate.
     pub rate: Option<f32>,
     /// Shuffle mode.
     pub shuffle: Option<proto::shuffle_mode::Enum>,
@@ -875,10 +877,18 @@ impl Player {
     /// A rate that is not finite is skipped, so the metadata rate is used
     /// instead, or `None`. NaN is never equal to itself, so it would count as
     /// a change on each update.
+    ///
+    /// An item rate of 0 while the state is Playing counts as 1. The Apple TV
+    /// app keeps the item rate at 0 while a video plays (tvOS 27.2).
     fn rate(&self) -> Option<f32> {
         let finite = |r: Option<f32>| r.filter(|r| r.is_finite());
-        finite(self.info.as_ref().and_then(|i| i.playback_rate))
-            .or_else(|| finite(self.metadata()?.playback_rate))
+        if let Some(rate) = finite(self.info.as_ref().and_then(|i| i.playback_rate)) {
+            return Some(rate);
+        }
+        match finite(self.metadata()?.playback_rate) {
+            Some(0.0) if self.state == Some(PlaybackState::Playing as i32) => Some(1.0),
+            rate => rate,
+        }
     }
 }
 
@@ -2885,6 +2895,74 @@ mod tests {
         assert_eq!(s.now_playing().rate, Some(1.0));
         assert_eq!(s.now_playing().elapsed, Some(5.0));
         assert_eq!(s.now_playing().elapsed_timestamp, Some(1000.0));
+    }
+
+    /// The Apple TV app sends state Playing with item rate 0 while a video
+    /// plays, and no now playing info.
+    #[test]
+    fn playing_with_metadata_rate_zero() {
+        let mut s = NowPlayingState::new();
+        set_client(&mut s, "com.apple.TVMusic");
+        let mut msg = playing();
+        msg.now_playing_info = None;
+        let meta = msg.playback_queue.as_mut().unwrap().content_items[0]
+            .metadata
+            .as_mut()
+            .unwrap();
+        meta.playback_rate = Some(0.0);
+        meta.elapsed_time = Some(176.0);
+        meta.elapsed_time_timestamp = Some(1000.0);
+        s.apply(&env(&msg)).unwrap();
+        assert_eq!(s.now_playing().state, Some(PlaybackState::Playing));
+        assert_eq!(s.now_playing().rate, Some(1.0));
+        assert_eq!(s.now_playing().position(1010.0), Some(186.0));
+
+        // The device sends no timestamp, so the position stays at elapsed.
+        let meta = msg.playback_queue.as_mut().unwrap().content_items[0]
+            .metadata
+            .as_mut()
+            .unwrap();
+        meta.elapsed_time = Some(179.0);
+        meta.elapsed_time_timestamp = None;
+        s.apply(&env(&msg)).unwrap();
+        assert_eq!(s.now_playing().rate, Some(1.0));
+        assert_eq!(s.now_playing().position(1010.0), Some(179.0));
+        // With a timestamp, the position moves only if the rate is not 0.
+        msg.playback_queue.as_mut().unwrap().content_items[0]
+            .metadata
+            .as_mut()
+            .unwrap()
+            .elapsed_time_timestamp = Some(1000.0);
+
+        // Paused with item rate 0 stays paused.
+        msg.playback_state = Some(PlaybackState::Paused as i32);
+        msg.playback_state_timestamp = Some(101.0);
+        s.apply(&env(&msg)).unwrap();
+        assert_eq!(s.now_playing().state, Some(PlaybackState::Paused));
+        assert_eq!(s.now_playing().rate, Some(0.0));
+        assert_eq!(s.now_playing().position(1010.0), Some(179.0));
+
+        // An info block without a rate, or with a rate that is not finite.
+        msg.playback_state = Some(PlaybackState::Playing as i32);
+        msg.playback_state_timestamp = Some(102.0);
+        for rate in [None, Some(f32::NAN)] {
+            msg.now_playing_info = Some(NowPlayingInfo {
+                playback_rate: rate,
+                ..Default::default()
+            });
+            s.apply(&env(&msg)).unwrap();
+            assert_eq!(s.now_playing().state, Some(PlaybackState::Playing));
+            assert_eq!(s.now_playing().rate, Some(1.0));
+        }
+
+        // A now playing info rate of 0 still means paused.
+        msg.now_playing_info = Some(NowPlayingInfo {
+            playback_rate: Some(0.0),
+            ..Default::default()
+        });
+        s.apply(&env(&msg)).unwrap();
+        assert_eq!(s.now_playing().state, Some(PlaybackState::Paused));
+        assert_eq!(s.now_playing().rate, Some(0.0));
     }
 
     #[test]
