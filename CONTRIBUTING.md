@@ -130,9 +130,11 @@ both lock files, run:
 scripts/update-locks.sh
 ```
 
-The script gives all arguments to each `cargo update` call, for example
-`scripts/update-locks.sh -p serde_json`. A crate given with `-p` must be in
-both lock files, else the script fails.
+Each lock file gets only the crates it has, for example
+`scripts/update-locks.sh -p serde_json` or `scripts/update-locks.sh serde_json`.
+A lock file that has none of them is not updated. Each crate must be in at
+least one lock file, else the script fails. The script accepts only a few
+`cargo update` options; the comment at the top of the script lists them.
 
 ## Commit Messages
 
