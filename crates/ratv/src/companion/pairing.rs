@@ -84,12 +84,16 @@ where
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PinPrompt<S> {
     /// Completes pairing with the PIN shown on the device.
+    /// Fails with [`Error::InvalidArgument`] and sends nothing if `pin` is
+    /// empty or has a character that is not a digit from 0 to 9. The prompt
+    /// is used up then, so pairing must start again.
     pub async fn finish(self, pin: &str) -> Result<Credentials, Error> {
         let span = self.span.clone();
         self.finish_inner(pin).instrument(span).await
     }
 
     async fn finish_inner(mut self, pin: &str) -> Result<Credentials, Error> {
+        crate::check_pin(pin)?;
         let mut rng = rng::os();
         let mut buf = Vec::with_capacity(1024);
         let (m3, state) = self.state.submit_pin(pin, &mut rng)?;

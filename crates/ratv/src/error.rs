@@ -26,11 +26,14 @@ pub enum Argument {
     Name,
     /// Text that is not a MAC address, see `MacAddress`.
     MacAddress,
+    /// A pairing PIN that is empty or has a character that is not a digit
+    /// from 0 to 9.
+    Pin,
 }
 
 impl Argument {
     /// The name in words, for example `packet size`. Lowercase, except for
-    /// `MAC`.
+    /// `MAC` and `PIN`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -46,6 +49,7 @@ impl Argument {
             Self::WriteTimeout => "write timeout",
             Self::Name => "name",
             Self::MacAddress => "MAC address",
+            Self::Pin => "PIN",
         }
     }
 }
@@ -95,7 +99,8 @@ pub enum Error {
     #[error("no endpoints")]
     NoEndpoints,
     /// A value is outside its range, for example a volume of NaN, an option
-    /// of a connect or pairing call is not valid, or text is not a MAC address.
+    /// of a connect or pairing call is not valid, a PIN is not only digits,
+    /// or text is not a MAC address.
     #[error("invalid {0}")]
     InvalidArgument(Argument),
     /// The app's command list does not have this command. For
@@ -697,6 +702,7 @@ mod tests {
             (Argument::WriteTimeout, "invalid write timeout"),
             (Argument::Name, "invalid name"),
             (Argument::MacAddress, "invalid MAC address"),
+            (Argument::Pin, "invalid PIN"),
         ];
         for (argument, text) in texts {
             assert_eq!(Error::InvalidArgument(argument).to_string(), text);

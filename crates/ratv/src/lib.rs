@@ -115,6 +115,15 @@ fn subscribe<T: Clone>(
         .map_or_else(|| tokio::sync::broadcast::channel(1).1, |tx| tx.subscribe())
 }
 
+/// Checks that a pairing PIN is not empty and has only the digits 0 to 9.
+#[cfg(any(feature = "companion", feature = "mrp"))]
+fn check_pin(pin: &str) -> Result<(), Error> {
+    if pin.is_empty() || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::InvalidArgument(Argument::Pin));
+    }
+    Ok(())
+}
+
 /// Checks that a number is finite.
 #[cfg(any(feature = "companion", feature = "mrp"))]
 const fn finite(value: f64, argument: Argument) -> Result<f64, Error> {

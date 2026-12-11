@@ -126,6 +126,9 @@ enum Prompt {
 
 impl PinPrompt {
     /// Completes pairing with the PIN shown on the device.
+    /// Fails with [`Error::InvalidArgument`] and sends nothing if `pin` is
+    /// empty or has a character that is not a digit from 0 to 9. The prompt
+    /// is used up then, so pairing must start again.
     pub async fn finish(self, pin: &str) -> Result<Credentials, Error> {
         match self.0 {
             Prompt::Companion(p) => p.finish(pin).await,

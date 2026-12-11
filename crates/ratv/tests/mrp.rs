@@ -2164,6 +2164,28 @@ async fn pairing_with_wrong_pin_fails() {
     );
 }
 
+/// A PIN that is not only digits is refused before pair-setup step M3 is
+/// sent.
+#[tokio::test]
+async fn pairing_with_invalid_pin_sends_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let device = tokio::spawn(pair_device(listener));
+    let prompt = mrp::pair(addr, &PairOptions::default()).await.unwrap();
+    let err = prompt.finish("12a4").await.unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(Argument::Pin)),
+        "{err}"
+    );
+    let (controller, names) = tokio::time::timeout(WAIT_LIMIT, device)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(controller.is_none());
+    // Only pin-start and pair-setup M1.
+    assert_eq!(names.len(), 2);
+}
+
 #[tokio::test]
 async fn hold_released_when_canceled() {
     let device = start_device().await;

@@ -250,13 +250,31 @@ async fn device_pair_setup(s: DuplexStream) -> PairedController {
 }
 
 /// Like [`device_pair_setup`]. With `noise`, sends other frames before each reply.
-async fn device_pair_setup_with_noise(mut s: DuplexStream, noise: bool) -> PairedController {
+async fn device_pair_setup_with_noise(s: DuplexStream, noise: bool) -> PairedController {
+    pair_setup_steps(s, noise).await.0.expect("paired")
+}
+
+/// Fake device side of pair-setup that ends when the controller is paired
+/// or the stream ends. Returns the paired controller, if any, and the number
+/// of pair-setup frames read.
+async fn device_pair_setup_count(s: DuplexStream) -> (Option<PairedController>, usize) {
+    pair_setup_steps(s, false).await
+}
+
+/// Pair-setup until the controller is paired or the stream ends. With
+/// `noise`, sends other frames before each reply.
+async fn pair_setup_steps(
+    mut s: DuplexStream,
+    noise: bool,
+) -> (Option<PairedController>, usize) {
     let mut conn = Connection::new();
     let mut server = PairSetupServer::new(DEVICE_ID, &DEVICE_LTSK, PIN, [9; 16], &[0x77; 32]);
+    let mut frames = 0;
     while server.controller().is_none() {
         let Some(frame) = read_frame(&mut s, &mut conn).await else {
             break;
         };
+        frames += 1;
         let tlv = pairing::decode(&frame.payload).unwrap();
         let reply = server.handle(&tlv).unwrap();
         if noise {
@@ -271,7 +289,7 @@ async fn device_pair_setup_with_noise(mut s: DuplexStream, noise: bool) -> Paire
         )
         .await;
     }
-    server.controller().cloned().expect("paired")
+    (server.controller().cloned(), frames)
 }
 
 fn response(xid: u32, id: &str, content: impl FnOnce(&mut Encoder<'_>)) -> Vec<u8> {

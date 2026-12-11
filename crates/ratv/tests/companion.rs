@@ -115,6 +115,31 @@ async fn pairing_with_too_long_name_fails() {
     );
 }
 
+/// A PIN that is empty or has a character that is not a digit is refused
+/// before pair-setup step M3 is sent.
+#[tokio::test]
+async fn pairing_with_invalid_pin_fails() {
+    for pin in ["", "12a4", " 1234", "1234\n", "١٢٣٤"] {
+        let (client, device) = tokio::io::duplex(8192);
+        let device = tokio::spawn(device_pair_setup_count(device));
+        let prompt = companion::pair_stream(client, &PairOptions::default())
+            .await
+            .unwrap();
+        let err = prompt.finish(pin).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(Argument::Pin)),
+            "{pin:?}: {err}"
+        );
+        let (controller, frames) = tokio::time::timeout(WAIT_LIMIT, device)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(controller.is_none());
+        // Only M1.
+        assert_eq!(frames, 1, "{pin:?}");
+    }
+}
+
 #[tokio::test]
 async fn pairing_with_wrong_pin_fails() {
     let (client, device) = tokio::io::duplex(8192);

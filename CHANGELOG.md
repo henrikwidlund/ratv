@@ -42,6 +42,10 @@ First release, version 0.1.0.
   16 addresses for each host. More entries are ignored.
 - Pairing fails with `Error::InvalidArgument(Argument::Name)` if
   `PairOptions::name` has a control character.
+- `PinPrompt::finish` fails with `Error::InvalidArgument(Argument::Pin)`
+  and sends nothing if the PIN is empty or has a character that is not a
+  digit from 0 to 9. A typo then does not send a wrong proof to the
+  device, which can make the device refuse new tries for a time.
 
 **Remote control**
 
