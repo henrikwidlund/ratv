@@ -326,7 +326,8 @@ impl Scrubs {
 /// lists, and fails with [`Error::NotListed`] otherwise, also without a
 /// command list.
 /// Right after the MRP connect, they first wait until the list arrives, at
-/// most [`ClientOptions::state_wait`].
+/// most [`ClientOptions::state_wait`]. [`wait_for_state`](Self::wait_for_state)
+/// waits in the same way.
 ///
 /// ```no_run
 /// # async fn run(endpoints: ratv::Endpoints, credentials: ratv::Credentials) -> Result<(), ratv::Error> {
@@ -838,8 +839,8 @@ impl AppleTv {
     }
 
     /// Right after the MRP connect, waits until the app's command list
-    /// arrives, see [`ClientOptions::state_wait`].
-    async fn wait_for_state(&self) {
+    /// arrives in the MRP receiver, see [`ClientOptions::state_wait`].
+    async fn wait_for_commands(&self) {
         let Some((m, left)) = self.state_wait_left() else {
             return;
         };
@@ -847,10 +848,28 @@ impl AppleTv {
         let _ = tokio::time::timeout(left, np.wait_for(|n| !n.commands.is_empty())).await;
     }
 
-    /// Like [`wait_for_state`](Self::wait_for_state), but on the merged now
-    /// playing, which [`state`](Self::state) reads. It gets MRP data a bit
-    /// after the MRP receiver.
-    async fn wait_for_merged_state(&self) {
+    /// Right after the MRP connect, waits until the app's command list is in
+    /// [`now_playing`](Self::now_playing), at most until
+    /// [`ClientOptions::state_wait`] after the connect.
+    ///
+    /// Playback calls that check the list wait for it first, for example
+    /// [`set_playback_rate`](Self::set_playback_rate) and
+    /// [`set_repeat`](Self::set_repeat). Call this before you check the list
+    /// yourself, for example with [`NowPlaying::accepts_rate`] or
+    /// [`NowPlaying::listed`], so that the check and the call use the same
+    /// list. The calls check the MRP list. `now_playing` has the same list,
+    /// but it is empty when nothing plays after Home, see
+    /// [`now_playing`](Self::now_playing).
+    ///
+    /// Returns at once without open MRP or when the time is over. Also
+    /// returns when the list arrives or when `now_playing` closes. If MRP closes
+    /// while Companion is open, it waits until the time is over. The list can
+    /// stay empty, for example when nothing plays. Unlike
+    /// [`wait_now_playing_known`](Self::wait_now_playing_known), this waits
+    /// only for the command list, and only right after the MRP connect.
+    pub async fn wait_for_state(&self) {
+        // The merged value gets MRP data a bit after the MRP receiver, so a
+        // list in the merged value is also in the MRP receiver.
         let Some((_, left)) = self.state_wait_left() else {
             return;
         };
@@ -890,7 +909,7 @@ impl AppleTv {
         command: Command,
         fallback: Option<MediaControl>,
     ) -> Result<(), Error> {
-        self.wait_for_state().await;
+        self.wait_for_commands().await;
         let support = self.support(check);
         match self.media_route(support, fallback)? {
             Route::Companion(c, f) => c.media(f).await,
@@ -921,7 +940,7 @@ impl AppleTv {
     /// Starts playback. When the app does not list Play and the device
     /// already plays, this sends nothing.
     pub async fn play(&self) -> Result<(), Error> {
-        self.wait_for_state().await;
+        self.wait_for_commands().await;
         if self.support(Command::Play) == Support::No {
             return match self.playing() {
                 Some(true) => Ok(()),
@@ -935,7 +954,7 @@ impl AppleTv {
     /// Pauses playback. When the app does not list Pause and the device is
     /// already paused or stopped, this sends nothing.
     pub async fn pause(&self) -> Result<(), Error> {
-        self.wait_for_state().await;
+        self.wait_for_commands().await;
         if self.support(Command::Pause) == Support::No {
             return match self.playing() {
                 Some(false) => Ok(()),
@@ -971,7 +990,7 @@ impl AppleTv {
         {
             return self.leave_screensaver(c).await;
         }
-        self.wait_for_state().await;
+        self.wait_for_commands().await;
         let support = self.support(Command::TogglePlayPause);
         if support == Support::No {
             let command = match self.playing() {
@@ -1010,7 +1029,7 @@ impl AppleTv {
         };
         c.press(HidCommand::Menu).await?;
         claim.armed = false;
-        self.wait_for_merged_state().await;
+        self.wait_for_state().await;
         let paused = self.state() == Some(PlaybackState::Paused);
         tracing::debug!(paused, "play/pause in the screensaver");
         // Select only shows the progress bar after the wake; `play`
@@ -1033,7 +1052,7 @@ impl AppleTv {
 
     /// Stops playback. Pauses if the app does not support stop. Needs MRP.
     pub async fn stop(&self) -> Result<(), Error> {
-        self.wait_for_state().await;
+        self.wait_for_commands().await;
         let support = self.support(Command::Stop);
         if support == Support::No {
             return self.pause().await;
@@ -1064,7 +1083,7 @@ impl AppleTv {
         // MRP sends a 32-bit float. Checked here, so all ways behave the same.
         #[allow(clippy::cast_possible_truncation)]
         crate::finite(f64::from(seconds as f32), Argument::Seconds)?;
-        self.wait_for_state().await;
+        self.wait_for_commands().await;
         let check = if seconds < 0.0 {
             Command::SkipBackward
         } else {
@@ -1186,7 +1205,7 @@ impl AppleTv {
         // Set before the first wait, so a canceled call leaves no old state.
         // Each state is set only after its command worked.
         self.scrubs.set(forward, Scrubs::UNKNOWN);
-        self.wait_for_state().await;
+        self.wait_for_commands().await;
         if let Some(s) = self.skip_instead(begin, forward) {
             return self.scrub_skip(forward, s).await;
         }
@@ -1241,7 +1260,7 @@ impl AppleTv {
             Scrubs::SKIPPED => return Ok(()),
             Scrubs::STARTED => {}
             _ => {
-                self.wait_for_state().await;
+                self.wait_for_commands().await;
                 if self.skip_instead(begin, forward).is_some() {
                     return Ok(());
                 }
@@ -1269,10 +1288,10 @@ impl AppleTv {
     }
 
     /// Fails with [`Error::NotListed`] if the app's command list does not have
-    /// `command`. Right after the MRP connect, first waits for the list like
-    /// [`wait_for_state`](Self::wait_for_state). Passes when the list is not known.
+    /// `command`. Right after the MRP connect, first waits for the list with
+    /// [`wait_for_commands`](Self::wait_for_commands). Passes when the list is not known.
     async fn check_listed(&self, command: Command) -> Result<(), Error> {
-        self.wait_for_state().await;
+        self.wait_for_commands().await;
         if self.support(command) == Support::No {
             return Err(Error::NotListed(command));
         }
@@ -1328,7 +1347,7 @@ impl AppleTv {
         command: Command,
         target: impl Fn(&NowPlaying, f64) -> Option<f64>,
     ) -> Result<(), Error> {
-        self.wait_for_state().await;
+        self.wait_for_commands().await;
         let m = self.need_mrp()?;
         // The last value of a closed connection would give `NoChapter`.
         if !m.is_connected() {
@@ -1423,7 +1442,7 @@ impl AppleTv {
     /// command list from the app, no rate is accepted.
     pub async fn set_playback_rate(&self, rate: f32) -> Result<(), Error> {
         crate::finite(f64::from(rate), Argument::Rate)?;
-        self.wait_for_state().await;
+        self.wait_for_commands().await;
         self.need_mrp()?.set_playback_rate(rate).await
     }
 
@@ -1454,7 +1473,7 @@ impl AppleTv {
 
     /// Fails if MRP reports that the device cannot change the volume. Right after
     /// the MRP connect, waits for the volume state like
-    /// [`wait_for_state`](Self::wait_for_state).
+    /// [`wait_for_commands`](Self::wait_for_commands).
     async fn check_volume(&self) -> Result<(), Error> {
         let Some(m) = self.open_mrp() else {
             return Ok(());

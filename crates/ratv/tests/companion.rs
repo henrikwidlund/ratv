@@ -2478,6 +2478,25 @@ async fn apple_tv_now_playing_wait_ends_on_data() {
     }
 }
 
+/// Without MRP, `AppleTv::wait_for_state` returns at once.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn apple_tv_wait_for_state_without_mrp_returns() {
+    use ratv::AppleTv;
+
+    let (client, log) = connect_with(Log::default()).await;
+    let mut options = options();
+    // Longer than the limit of the wait below, so that a wait for the
+    // command list fails the test.
+    options.state_wait = WAIT_LIMIT * 2;
+    let tv = AppleTv::from_clients(Some(client), None, &options).unwrap();
+    tokio::time::timeout(WAIT_LIMIT, tv.wait_for_state())
+        .await
+        .unwrap();
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
 /// A fetch answer of a refresh does not make now playing known. A now
 /// playing event does, also an empty one.
 #[cfg(feature = "mrp")]

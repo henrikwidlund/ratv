@@ -74,6 +74,7 @@ pub struct ClientOptions {
     /// wait until the app's command list arrives, at most until this time
     /// after the MRP connection was set up. Apps may ignore commands sent
     /// before it. Volume calls wait for the volume state in the same way.
+    /// `AppleTv::wait_for_state` waits for the command list in the same way.
     /// The list usually comes with the first now playing value, which can
     /// come up to about 0.5 s after connect, so a shorter time can end
     /// before it.

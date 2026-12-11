@@ -212,7 +212,16 @@ pub struct NowPlaying {
     pub shuffle: Option<proto::shuffle_mode::Enum>,
     /// Repeat mode.
     pub repeat: Option<proto::repeat_mode::Enum>,
-    /// Enabled commands.
+    /// Enabled commands. Right after the connect, the app's command list may
+    /// not have arrived yet. With the `ratv` crate, call
+    /// `AppleTv::wait_for_state` first. With `ratv::mrp::Client` alone, wait
+    /// until this list in its `now_playing` receiver is not empty. This also
+    /// holds for the other values that come with the same list, for example
+    /// [`supported_rates`](Self::supported_rates) and
+    /// [`skip_forward_interval`](Self::skip_forward_interval), and for the
+    /// checks that use them, for example [`supports`](Self::supports),
+    /// [`listed_rate`](Self::listed_rate) and
+    /// [`playback_speeds`](Self::playback_speeds).
     pub commands: Vec<Command>,
     /// Playback rates the app lists for [`Command::ChangePlaybackRate`], also
     /// when the command is not enabled.
@@ -358,6 +367,8 @@ impl NowPlaying {
     /// [`is_playback_speed`](Self::is_playback_speed) counts rates above 0 and
     /// below 2.0 as normal speeds. Show them only when
     /// [`Command::ChangePlaybackRate`] is enabled, see [`supports`](Self::supports).
+    /// Right after the connect, see
+    /// [`commands`](Self::commands).
     #[must_use]
     pub fn playback_speeds(&self) -> Vec<f32> {
         let mut speeds: Vec<f32> = self
@@ -376,7 +387,8 @@ impl NowPlaying {
     }
 
     /// True if `rate` can be sent with [`Command::ChangePlaybackRate`], see
-    /// [`listed_rate`](Self::listed_rate).
+    /// [`listed_rate`](Self::listed_rate). Right after the connect, see
+    /// [`commands`](Self::commands).
     #[must_use]
     pub fn accepts_rate(&self, rate: f32) -> bool {
         self.listed_rate(rate).is_some()
@@ -387,6 +399,8 @@ impl NowPlaying {
     /// of it, or 1.0 for a rate within 0.01 of 1.0 when
     /// [`playback_speeds`](Self::playback_speeds) is not empty.
     /// `None` if the app does not list it, or if the command is not enabled.
+    /// Right after the connect, see
+    /// [`commands`](Self::commands).
     #[must_use]
     pub fn listed_rate(&self, rate: f32) -> Option<f32> {
         if !self.supports(Command::ChangePlaybackRate) {
@@ -406,13 +420,16 @@ impl NowPlaying {
     }
 
     /// True if `command` is enabled. False if the app sent no list, see
-    /// [`listed`](Self::listed).
+    /// [`listed`](Self::listed). Right after the connect, see
+    /// [`commands`](Self::commands).
     #[must_use]
     pub fn supports(&self, command: Command) -> bool {
         self.commands.contains(&command)
     }
 
     /// Whether [`commands`](Self::commands) lists `command`, see [`listed`].
+    /// Right after the connect, see
+    /// [`commands`](Self::commands).
     #[must_use]
     pub fn listed(&self, command: Command) -> Option<bool> {
         listed(&self.commands, command)
@@ -422,7 +439,8 @@ impl NowPlaying {
     /// [`skip_interval`] of
     /// [`skip_forward_interval`](Self::skip_forward_interval) or
     /// [`skip_backward_interval`](Self::skip_backward_interval). Always above
-    /// 0, so negate it to skip back.
+    /// 0, so negate it to skip back. Right after the connect, see
+    /// [`commands`](Self::commands).
     #[must_use]
     pub const fn skip_interval(&self, forward: bool) -> f64 {
         skip_interval(if forward {
@@ -438,7 +456,8 @@ impl NowPlaying {
     /// Other rates are scan speeds, for example fast forward and rewind.
     /// Returns false for 0, which is paused. Rates are compared with 1.0 and
     /// with listed speeds within 0.01. NaN counts as a normal speed, because
-    /// the rate is then not known.
+    /// the rate is then not known. Right after the connect, see
+    /// [`commands`](Self::commands).
     #[must_use]
     pub fn is_playback_speed(&self, rate: f32) -> bool {
         is_playback_speed(rate, &self.supported_rates)

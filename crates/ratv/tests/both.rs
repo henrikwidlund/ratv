@@ -200,9 +200,9 @@ mod mrp_device {
                 use ratv::mrp::PlaybackState;
 
                 let mut options = mrp::options();
-                // Long, so that a slow machine is still in the wait. The wait
-                // ends when the command list comes.
-                options.state_wait = mrp::WAIT_LIMIT;
+                // Longer than the limit of the wait below, so that only the
+                // command list ends the wait in time.
+                options.state_wait = mrp::WAIT_LIMIT * 2;
                 // No command list until the test pushes it.
                 let (mrp_log, comp_log, tv) =
                     connect_with(|l| l.late_commands = true, &options).await;
@@ -250,6 +250,53 @@ mod mrp_device {
                 // presses the play/pause key.
                 let hid = [(5, 1), (5, 2), (14, 1), (14, 2)];
                 assert_sent(&mrp_log, &comp_log, &[], &hid, &[]);
+            }
+
+            /// `wait_for_state` waits until the merged now playing has the
+            /// command list. Here the list comes only after the wait started.
+            #[tokio::test]
+            async fn wait_for_state_waits_for_command_list() {
+                use ratv::mrp::Command;
+
+                let mut options = mrp::options();
+                // Longer than the limit of the wait below, so that only the
+                // command list ends the wait in time.
+                options.state_wait = mrp::WAIT_LIMIT * 2;
+                let (mrp_log, comp_log, tv) =
+                    connect_with(|l| l.late_commands = true, &options).await;
+                assert_eq!(tv.now_playing().borrow().listed(Command::Pause), None);
+                // `biased` polls the wait first, so it waits before the push.
+                let push = async {
+                    mrp_log.lock().unwrap().push_now = Some(mrp::commands_state());
+                };
+                let both = async { tokio::join!(biased; tv.wait_for_state(), push) };
+                tokio::time::timeout(mrp::WAIT_LIMIT, both).await.unwrap();
+                assert_eq!(tv.now_playing().borrow().listed(Command::Pause), Some(true));
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+            }
+
+            /// `wait_for_state` ends after `state_wait` when the command list
+            /// does not come.
+            #[tokio::test]
+            async fn wait_for_state_ends_after_state_wait() {
+                use std::time::Duration;
+
+                use ratv::mrp::Command;
+
+                let mut options = mrp::options();
+                options.state_wait = Duration::from_millis(200);
+                // Before the connect, so that `state_wait` ends after this.
+                let start = std::time::Instant::now();
+                let (mrp_log, comp_log, tv) =
+                    connect_with(|l| l.late_commands = true, &options).await;
+                tokio::time::timeout(mrp::WAIT_LIMIT, tv.wait_for_state())
+                    .await
+                    .unwrap();
+                assert!(start.elapsed() >= options.state_wait);
+                assert_eq!(tv.now_playing().borrow().listed(Command::Pause), None);
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
             }
 
             /// After Companion closes, `play_pause` does not use the last

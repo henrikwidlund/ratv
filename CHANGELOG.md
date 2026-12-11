@@ -54,6 +54,11 @@ First release, version 0.1.0.
   (`ClientOptions::state_wait`), so that the now playing state is current.
   If playback is paused, it then resumes it as `play` does. If several
   calls run at the same time, only one wakes the device; the others toggle.
+- `AppleTv::wait_for_state`: right after the MRP connect, waits for the
+  app's command list as playback calls do, at most
+  `ClientOptions::state_wait` after the connect. Call it before a check like
+  `NowPlaying::accepts_rate` or `listed`, so that the check and the call use
+  the same list.
 - `ClientOptions::skip_only_apps` (bundle ids): for these apps,
   `begin_fast_forward` and `begin_rewind` skip when the app lists skip. The
   default has Disney+.
