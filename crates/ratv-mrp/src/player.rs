@@ -32,7 +32,9 @@ const MAX_PLAYBACK_SPEED: f32 = 2.0;
 impl LanguageOption {
     /// True for an automatic option (tag `__AUTO__`). The device shows
     /// automatic subtitles only when needed, for example when the audio is
-    /// not in the device language.
+    /// not in the device language. On tvOS 27.2 the Apple TV app reports it
+    /// as the current subtitle option of a new item, but does not list it and
+    /// refuses it in a command to turn it on.
     #[must_use]
     pub fn is_auto(&self) -> bool {
         self.language_tag() == AUTO_LANGUAGE
@@ -193,10 +195,9 @@ pub struct NowPlaying {
     pub description: Option<String>,
     /// Audio languages of the item.
     pub audio_languages: Vec<LanguageOption>,
-    /// Subtitle languages of the item. If automatic subtitles are current and
-    /// the device lists no automatic option, the current option is added at
-    /// the end, see [`subtitles_auto`](Self::subtitles_auto). This extra entry
-    /// is removed when automatic subtitles are no longer current.
+    /// Subtitle languages of the item, as the device lists them. Automatic
+    /// subtitles can be current without an entry here, see
+    /// [`subtitles_auto`](Self::subtitles_auto).
     pub subtitle_languages: Vec<LanguageOption>,
     /// Current audio language.
     pub audio_language: Option<LanguageOption>,
@@ -1436,12 +1437,6 @@ fn copy_item(item: &ContentItem, np: &mut NowPlaying) {
         };
         *current = Some(option.clone());
     }
-    // The device does not always list the automatic option, even when it is current.
-    if let Some(auto) = np.subtitle_language.as_ref().filter(|o| o.is_auto())
-        && !np.subtitle_languages.iter().any(LanguageOption::is_auto)
-    {
-        np.subtitle_languages.push(auto.clone());
-    }
     np.chapters = item
         .sections
         .iter()
@@ -2652,7 +2647,7 @@ mod tests {
     }
 
     #[test]
-    fn current_auto_subtitles_listed() {
+    fn current_auto_subtitles_not_added() {
         let sv = language(LanguageType::Legible, "sv");
         let auto = language(LanguageType::Legible, AUTO_LANGUAGE);
         let mut s = NowPlayingState::new();
@@ -2666,9 +2661,13 @@ mod tests {
         current.current_language_options = vec![auto.clone()];
         assert!(s.apply(&env(&msg)).unwrap());
         let on = s.now_playing();
-        assert_eq!(on.subtitle_languages, [sv.clone(), auto.clone()]);
+        // The list holds only what the device lists.
+        assert_eq!(on.subtitle_languages, std::slice::from_ref(&sv));
+        assert_eq!(on.subtitle_language, Some(auto.clone()));
+        assert_eq!(on.subtitle_state(), Some(SubtitleState::Auto));
+        assert_eq!(on.subtitle_language_index(), None);
 
-        // Another current option removes the extra entry, so the snapshot differs.
+        // Another current option changes the snapshot, and back.
         let update = |options: Vec<LanguageOption>| UpdateContentItemMessage {
             player_path: path("com.apple.TVMusic", None),
             content_items: vec![ContentItem {
@@ -2684,7 +2683,7 @@ mod tests {
         s.apply(&env(&update(vec![auto.clone()]))).unwrap();
         assert_eq!(s.now_playing(), on);
 
-        // Not added when the device lists an automatic option.
+        // An automatic option that the device lists stays in the list.
         let mut np = NowPlaying::default();
         let mut item = item("a", "Movie");
         item.available_language_options = vec![proto::LanguageOptionGroup {
@@ -2694,7 +2693,8 @@ mod tests {
         item.current_language_options = vec![auto.clone()];
         copy_item(&item, &mut np);
         assert_eq!(np.subtitle_languages, [auto, sv]);
-        // Not added for an automatic audio option.
+        assert_eq!(np.subtitle_language_index(), Some(0));
+        // An automatic audio option.
         let mut np = NowPlaying::default();
         let audio = language(LanguageType::Audible, AUTO_LANGUAGE);
         item.available_language_options.clear();

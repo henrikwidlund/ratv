@@ -75,9 +75,7 @@ fuzz_target!(|data: &[u8]| {
                 let s = np.skip_interval(forward);
                 assert!((f64::from(f32::MIN_POSITIVE)..=f64::from(f32::MAX)).contains(&s));
             }
-            // Current automatic subtitles are always in the list.
             let subtitles = &np.subtitle_languages;
-            assert!(!np.subtitles_auto() || subtitles.iter().any(|o| o.is_auto()));
             assert!(
                 np.audio_language_index()
                     .is_none_or(|i| i < np.audio_languages.len())
@@ -87,9 +85,16 @@ fuzz_target!(|data: &[u8]| {
                     .is_none_or(|i| i < subtitles.len())
             );
             assert!(np.subtitle_state().is_none() || !subtitles.is_empty());
-            if np.subtitles_auto() {
+            // Automatic subtitles are reported also when the list has no
+            // automatic entry. The index finds only a listed entry.
+            if np.subtitles_auto() && !subtitles.is_empty() {
                 assert_eq!(np.subtitle_state(), Some(SubtitleState::Auto));
-                assert!(np.subtitle_language_index().is_some());
+            }
+            if np.subtitles_auto() {
+                assert_eq!(
+                    np.subtitle_language_index().is_some(),
+                    subtitles.iter().any(|o| o.is_auto())
+                );
             }
             // The next chapter start is the first start after the current chapter.
             let first_start = |from: usize| np.chapters[from..].iter().find_map(|c| c.start);

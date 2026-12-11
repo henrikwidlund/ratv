@@ -98,6 +98,11 @@ First release, version 0.1.0.
   merged with state and position from Companion, which change sooner.
   Companion data only when MRP is not connected. Empty after Home when
   nothing plays.
+- `NowPlaying::subtitle_languages` holds only the options the device
+  lists. Automatic subtitles (`subtitles_auto`, `SubtitleState::Auto`) can
+  be current without an entry: on tvOS 27.2 the Apple TV app reports them
+  for a new item, but has no such menu option and refuses them in
+  `enable_language`.
 - Now playing helpers for callers that keep their own fields. The
   `NowPlaying` methods `position`, `subtitle_state`, `listed`,
   `next_chapter_jump` and `previous_chapter_jump` call them.
