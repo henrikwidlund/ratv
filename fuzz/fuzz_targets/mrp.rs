@@ -5,7 +5,8 @@ use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use ratv_mrp::proto::Command;
 use ratv_mrp::{
-    Error, Fields, NowPlayingState, PlaybackState, SubtitleState, VolumeState, artwork, frames,
+    ChapterJump, Error, Fields, NowPlayingState, PlaybackState, SubtitleState, VolumeState,
+    artwork, frames,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -101,6 +102,56 @@ fuzz_target!(|data: &[u8]| {
                     np.previous_chapter_start(p)
                         .is_none_or(|s| s < p - 3.0 && starts().any(|c| c == s))
                 );
+            }
+            // A chapter check is true exactly when the chapter call has a
+            // target: the command if the app supports it, else a chapter start
+            // after the position for next and before it for previous, or 0
+            // for previous when the first start is not more than 3 s before
+            // the position.
+            let starts = || np.chapters.iter().filter_map(|c| c.start);
+            for now in [0.0, 1e9, f64::NAN, np.elapsed_timestamp.unwrap_or(0.0)] {
+                let pos = np.position(now);
+                for (next, command) in [
+                    (true, Command::NextChapter),
+                    (false, Command::PreviousChapter),
+                ] {
+                    let (jump, can) = if next {
+                        (np.next_chapter_jump(now), np.can_next_chapter(now))
+                    } else {
+                        (np.previous_chapter_jump(now), np.can_previous_chapter(now))
+                    };
+                    assert_eq!(can, jump.is_some());
+                    if np.supports(command) {
+                        assert_eq!(jump, Some(ChapterJump::Command));
+                        continue;
+                    }
+                    let Some(jump) = jump else {
+                        // No target: no start after the position for next,
+                        // no chapters for previous, or no position.
+                        assert!(pos.is_none_or(|p| if next {
+                            !starts().any(|c| c > p + 1.0)
+                        } else {
+                            np.chapters.is_empty()
+                        }));
+                        continue;
+                    };
+                    let ChapterJump::Seek(s) = jump else {
+                        panic!("command not supported: {jump:?}")
+                    };
+                    let p = pos.unwrap();
+                    if next {
+                        assert!(s > p + 1.0 && starts().any(|c| c == s));
+                    } else {
+                        // Chapters can be out of order, and the search for
+                        // the previous start stops at the first start that
+                        // is not more than 3 s before the position.
+                        let first_late = starts().next().is_none_or(|c| c >= p - 3.0);
+                        assert!(
+                            (s < p - 3.0 && starts().any(|c| c == s))
+                                || (s == 0.0 && !np.chapters.is_empty() && first_late)
+                        );
+                    }
+                }
             }
             let _ = np.artwork_mime_type();
             assert!(

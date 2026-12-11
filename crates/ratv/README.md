@@ -416,6 +416,9 @@ Apps decide how they handle commands. Check `NowPlaying::supports` before
 you show a control. Right after the MRP connect, call
 `AppleTv::wait_for_state` first. It waits until the app's command list
 arrives, at most until `ClientOptions::state_wait` after the connect.
+For chapter buttons, use `NowPlaying::can_next_chapter` and
+`can_previous_chapter`: the calls also seek to a chapter start when the app
+does not list the command.
 
 - Fast forward and rewind: Disney+ lists them, but does not stop when
   asked: it continues, or goes back to the start position. So `AppleTv` skips

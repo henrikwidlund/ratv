@@ -95,13 +95,23 @@ First release, version 0.1.0.
   Companion data only when MRP is not connected. Empty after Home when
   nothing plays.
 - Now playing helpers for callers that keep their own fields. The
-  `NowPlaying` methods `position`, `subtitle_state` and `listed` call them.
+  `NowPlaying` methods `position`, `subtitle_state`, `listed`,
+  `next_chapter_jump` and `previous_chapter_jump` call them.
   - `mrp::position`: the position at the time `now`. A timestamp after `now`
     counts as `now`. `None` if `now` is not finite.
   - `mrp::subtitle_state`.
   - `mrp::listed`: whether the app's command list has a command, `None`
     without a list.
   - `mrp::same_rate`: true if two rates differ by less than 0.01.
+  - `mrp::next_chapter_jump` and `previous_chapter_jump`, see below.
+- `NowPlaying::next_chapter_jump` and `previous_chapter_jump` give what
+  `AppleTv::next_chapter` and `previous_chapter` do (`mrp::ChapterJump`):
+  send the command if the app supports it (`NowPlaying::supports`), else
+  seek to a chapter start. `can_next_chapter` and `can_previous_chapter`
+  are true when a jump exists, so a caller can show the chapter buttons
+  with the same rule. `AppleTv` uses the MRP value, so a check on the
+  merged now playing can differ a bit near a chapter start, and it is
+  empty when nothing plays after Home.
 - `mrp::skip_interval` and `NowPlaying::skip_interval`: the app's skip
   interval only if it is in the range of positive normal 32-bit floats:
   from `f32::MIN_POSITIVE` to `f32::MAX`. Else 10 s.

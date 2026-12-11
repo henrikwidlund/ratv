@@ -13,8 +13,8 @@ use crate::companion::{
     self, Account, App, AttentionState, ButtonState, HidCommand, MediaControl, MediaControlFlags,
 };
 use crate::mrp::{
-    self, Artwork, Button, Command, LanguageOption, NowPlaying, PlaybackState, RepeatMode,
-    ShuffleMode,
+    self, Artwork, Button, ChapterJump, Command, LanguageOption, NowPlaying, PlaybackState,
+    RepeatMode, ShuffleMode,
 };
 use crate::{Argument, ClientOptions, Credentials, Error, PairOptions, Siri, log, now_playing};
 
@@ -855,11 +855,11 @@ impl AppleTv {
     /// Playback calls that check the list wait for it first, for example
     /// [`set_playback_rate`](Self::set_playback_rate) and
     /// [`set_repeat`](Self::set_repeat). Call this before you check the list
-    /// yourself, for example with [`NowPlaying::accepts_rate`] or
-    /// [`NowPlaying::listed`], so that the check and the call use the same
-    /// list. The calls check the MRP list. `now_playing` has the same list,
-    /// but it is empty when nothing plays after Home, see
-    /// [`now_playing`](Self::now_playing).
+    /// yourself, for example with [`NowPlaying::accepts_rate`],
+    /// [`NowPlaying::listed`] or [`NowPlaying::can_next_chapter`], so that
+    /// the check and the call use the same list. The calls check the MRP
+    /// list. `now_playing` has the same list, but it is empty when nothing
+    /// plays after Home, see [`now_playing`](Self::now_playing).
     ///
     /// Returns at once without open MRP or when the time is over. Also
     /// returns when the list arrives or when `now_playing` closes. If MRP closes
@@ -1319,33 +1319,34 @@ impl AppleTv {
     }
 
     /// Next chapter. Needs MRP. See [`NowPlaying::chapters`], which is filled shortly
-    /// after the item starts.
-    /// Fails with [`Error::NoChapter`] if the app does not support the
-    /// command and no position or no target chapter start is known, and with [`Error::Closed`] when
-    /// MRP is closed.
+    /// after the item starts. Does what [`NowPlaying::next_chapter_jump`] gives
+    /// for the MRP value ([`mrp::Client::now_playing`]).
+    /// Fails with [`Error::NoChapter`] if that is `None`, see
+    /// [`NowPlaying::can_next_chapter`], and with [`Error::Closed`] when MRP
+    /// is closed. A check on [`now_playing`](Self::now_playing) can differ:
+    /// its position can change a bit sooner, and it is empty when nothing
+    /// plays after Home.
     pub async fn next_chapter(&self) -> Result<(), Error> {
-        self.chapter(Command::NextChapter, NowPlaying::next_chapter_start)
+        self.chapter(Command::NextChapter, NowPlaying::next_chapter_jump)
             .await
     }
 
     /// Start of the current chapter, or the previous chapter in the first 3 s. Needs MRP.
-    /// Fails with [`Error::NoChapter`] if the app does not support the
-    /// command and no position or no target chapter start is known, and with [`Error::Closed`] when
+    /// Does what [`NowPlaying::previous_chapter_jump`] gives for the MRP
+    /// value, as [`next_chapter`](Self::next_chapter) does.
+    /// Fails with [`Error::NoChapter`] if that is `None`, see
+    /// [`NowPlaying::can_previous_chapter`], and with [`Error::Closed`] when
     /// MRP is closed.
     pub async fn previous_chapter(&self) -> Result<(), Error> {
-        self.chapter(Command::PreviousChapter, |np, pos| {
-            // Before the first chapter start, go to the start of the item.
-            np.previous_chapter_start(pos)
-                .or_else(|| (!np.chapters.is_empty()).then_some(0.0))
-        })
-        .await
+        self.chapter(Command::PreviousChapter, NowPlaying::previous_chapter_jump)
+            .await
     }
 
-    /// Sends `command` if the app supports it, else seeks to the start from `target`.
+    /// Sends `command` or seeks, as `jump` gives for the MRP now playing.
     async fn chapter(
         &self,
         command: Command,
-        target: impl Fn(&NowPlaying, f64) -> Option<f64>,
+        jump: impl FnOnce(&NowPlaying, f64) -> Option<ChapterJump>,
     ) -> Result<(), Error> {
         self.wait_for_commands().await;
         let m = self.need_mrp()?;
@@ -1353,20 +1354,11 @@ impl AppleTv {
         if !m.is_connected() {
             return Err(Error::Closed);
         }
-        let start = {
-            let np = m.now_playing();
-            let np = np.borrow();
-            if np.supports(command) {
-                None
-            } else {
-                // Video players often send chapters but do not support the command.
-                let pos = np.position(mrp::cocoa_time(SystemTime::now()));
-                Some(pos.and_then(|p| target(&np, p)).ok_or(Error::NoChapter)?)
-            }
-        };
-        match start {
-            Some(s) => m.seek(s).await,
-            None => m.command(command).await,
+        let now = mrp::cocoa_time(SystemTime::now());
+        let jump = jump(&m.now_playing().borrow(), now).ok_or(Error::NoChapter)?;
+        match jump {
+            ChapterJump::Seek(s) => m.seek(s).await,
+            ChapterJump::Command => m.command(command).await,
         }
     }
 

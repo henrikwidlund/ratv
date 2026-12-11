@@ -695,6 +695,15 @@ async fn apple_tv_chapters_and_subtitles() {
     drop(np);
 
     // At about 100 s: the app supports `NextChapter`, but not `PreviousChapter`.
+    {
+        use ratv::mrp::ChapterJump;
+
+        let now = mrp::cocoa_time(std::time::SystemTime::now());
+        let np = tv.mrp().unwrap().now_playing();
+        let np = np.borrow();
+        assert_eq!(np.next_chapter_jump(now), Some(ChapterJump::Command));
+        assert_eq!(np.previous_chapter_jump(now), Some(ChapterJump::Seek(60.0)));
+    }
     tv.next_chapter().await.unwrap();
     tv.previous_chapter().await.unwrap();
     // Turns off the current track, not only the type.

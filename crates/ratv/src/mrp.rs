@@ -36,10 +36,10 @@ pub use ratv_mrp::proto::{
     shuffle_mode::Enum as ShuffleMode,
 };
 pub use ratv_mrp::{
-    Artwork, Chapter, Envelope, LanguageType, MediaSubType, MediaType, NowPlaying, OutputDevice,
-    Payload, PlaybackState, QueueItem, SubtitleState, Volume, chapter_index, cocoa_time, four_cc,
-    language_index, listed, next_chapter_start, position, previous_chapter_start, proto, same_rate,
-    skip_interval, subtitle_state,
+    Artwork, Chapter, ChapterJump, Envelope, LanguageType, MediaSubType, MediaType, NowPlaying,
+    OutputDevice, Payload, PlaybackState, QueueItem, SubtitleState, Volume, chapter_index,
+    cocoa_time, four_cc, language_index, listed, next_chapter_jump, next_chapter_start, position,
+    previous_chapter_jump, previous_chapter_start, proto, same_rate, skip_interval, subtitle_state,
 };
 use ratv_mrp::{NowPlayingState, VolumeState, encode, encode_type, frames, messages};
 use tokio::io::AsyncReadExt;

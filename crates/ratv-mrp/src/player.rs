@@ -48,6 +48,16 @@ pub type MediaSubType = proto::content_item_metadata::MediaSubType;
 /// Audio (`Audible`) or subtitle (`Legible`) language.
 pub type LanguageType = proto::language_option::Type;
 
+/// How to go to another chapter, see [`NowPlaying::next_chapter_jump`] and
+/// [`NowPlaying::previous_chapter_jump`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChapterJump {
+    /// Send the chapter command. The app supports it.
+    Command,
+    /// Seek to this position in seconds.
+    Seek(f64),
+}
+
 /// A chapter of the current item.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
@@ -308,6 +318,38 @@ impl NowPlaying {
     #[must_use]
     pub fn previous_chapter_start(&self, position: f64) -> Option<f64> {
         previous_chapter_start(&self.chapters, position)
+    }
+
+    /// How to go to the next chapter at `now` (MRP time, see
+    /// [`cocoa_time`]), see [`next_chapter_jump`]. `None` if `now` is not
+    /// finite and the app does not support [`Command::NextChapter`].
+    /// Right after the connect, see [`commands`](Self::commands).
+    #[must_use]
+    pub fn next_chapter_jump(&self, now: f64) -> Option<ChapterJump> {
+        next_chapter_jump(&self.commands, &self.chapters, self.position(now))
+    }
+
+    /// How to go to the start of the current or previous chapter at `now`
+    /// (MRP time, see [`cocoa_time`]), see [`previous_chapter_jump`]. `None`
+    /// if `now` is not finite and the app does not support
+    /// [`Command::PreviousChapter`].
+    /// Right after the connect, see [`commands`](Self::commands).
+    #[must_use]
+    pub fn previous_chapter_jump(&self, now: f64) -> Option<ChapterJump> {
+        previous_chapter_jump(&self.commands, &self.chapters, self.position(now))
+    }
+
+    /// True if [`next_chapter_jump`](Self::next_chapter_jump) is not `None`.
+    #[must_use]
+    pub fn can_next_chapter(&self, now: f64) -> bool {
+        self.next_chapter_jump(now).is_some()
+    }
+
+    /// True if [`previous_chapter_jump`](Self::previous_chapter_jump) is not
+    /// `None`.
+    #[must_use]
+    pub fn can_previous_chapter(&self, now: f64) -> bool {
+        self.previous_chapter_jump(now).is_some()
     }
 
     /// True if subtitles are set to automatic, see [`LanguageOption::is_auto`].
@@ -607,6 +649,49 @@ pub fn previous_chapter_start(chapters: &[Chapter], position: f64) -> Option<f64
         .filter_map(|c| c.start)
         .take_while(|&s| s < position - 3.0)
         .last()
+}
+
+/// How to go to the next chapter.
+///
+/// [`ChapterJump::Command`] if `commands` (see
+/// [`NowPlaying::commands`]) has [`Command::NextChapter`]. Else a seek to the
+/// [`next_chapter_start`] after `position` seconds. `None` if there is no
+/// such start or no position.
+#[must_use]
+pub fn next_chapter_jump(
+    commands: &[Command],
+    chapters: &[Chapter],
+    position: Option<f64>,
+) -> Option<ChapterJump> {
+    if commands.contains(&Command::NextChapter) {
+        return Some(ChapterJump::Command);
+    }
+    // Video players often send chapters but do not support the command.
+    next_chapter_start(chapters, position?).map(ChapterJump::Seek)
+}
+
+/// How to go to the start of the current chapter, or of the previous one in
+/// the first 3 s of a chapter.
+///
+/// [`ChapterJump::Command`] if `commands` (see
+/// [`NowPlaying::commands`]) has [`Command::PreviousChapter`]. Else a seek to
+/// the [`previous_chapter_start`] of `position` seconds. If there is no such
+/// start, a seek to 0 if `chapters` is not empty. `None` without a position
+/// or without chapters.
+#[must_use]
+pub fn previous_chapter_jump(
+    commands: &[Command],
+    chapters: &[Chapter],
+    position: Option<f64>,
+) -> Option<ChapterJump> {
+    if commands.contains(&Command::PreviousChapter) {
+        return Some(ChapterJump::Command);
+    }
+    let start = previous_chapter_start(chapters, position?);
+    // Before the first chapter start, go to the start of the item.
+    start
+        .or_else(|| (!chapters.is_empty()).then_some(0.0))
+        .map(ChapterJump::Seek)
 }
 
 /// Index of `current` in `options`.
@@ -2637,6 +2722,72 @@ mod tests {
         assert_eq!(np.previous_chapter_start(150.0), Some(100.0));
         assert_eq!(np.previous_chapter_start(101.0), Some(0.0));
         assert_eq!(np.previous_chapter_start(1.0), None);
+    }
+
+    #[test]
+    fn chapter_jumps() {
+        let mut np = NowPlaying {
+            chapters: [10.0, 100.0, 200.0]
+                .map(|s| Chapter {
+                    start: Some(s),
+                    ..Default::default()
+                })
+                .to_vec(),
+            elapsed: Some(150.0),
+            elapsed_timestamp: Some(0.0),
+            rate: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(np.next_chapter_jump(0.0), Some(ChapterJump::Seek(200.0)));
+        assert_eq!(
+            np.previous_chapter_jump(0.0),
+            Some(ChapterJump::Seek(100.0))
+        );
+        assert!(np.can_next_chapter(0.0));
+        // Not finite `now` gives no position.
+        assert_eq!(np.next_chapter_jump(f64::NAN), None);
+        assert!(!np.can_previous_chapter(f64::NAN));
+        // Before the first chapter start, the previous jump goes to 0.
+        np.elapsed = Some(5.0);
+        assert_eq!(np.previous_chapter_jump(0.0), Some(ChapterJump::Seek(0.0)));
+        // After the last chapter start, there is no next chapter.
+        np.elapsed = Some(250.0);
+        assert_eq!(np.next_chapter_jump(0.0), None);
+        assert!(!np.can_next_chapter(0.0));
+        // A listed command wins, also without a position.
+        np.commands = vec![Command::NextChapter, Command::PreviousChapter];
+        np.elapsed = None;
+        assert_eq!(np.next_chapter_jump(0.0), Some(ChapterJump::Command));
+        assert_eq!(np.previous_chapter_jump(0.0), Some(ChapterJump::Command));
+        // Each command counts on its own.
+        np.commands = vec![Command::NextChapter];
+        np.elapsed = Some(150.0);
+        assert_eq!(np.next_chapter_jump(0.0), Some(ChapterJump::Command));
+        assert_eq!(
+            np.previous_chapter_jump(0.0),
+            Some(ChapterJump::Seek(100.0))
+        );
+        np.commands.clear();
+        // In the first 3 s of the first chapter, the previous jump goes to 0.
+        np.elapsed = Some(12.0);
+        assert_eq!(np.previous_chapter_jump(0.0), Some(ChapterJump::Seek(0.0)));
+        // Chapters without a start: no next start, the previous jump goes to 0.
+        np.chapters = vec![Chapter::default()];
+        assert_eq!(np.next_chapter_jump(0.0), None);
+        assert_eq!(np.previous_chapter_jump(0.0), Some(ChapterJump::Seek(0.0)));
+        // The free functions give the same.
+        let pos = np.position(0.0);
+        assert_eq!(
+            previous_chapter_jump(&np.commands, &np.chapters, pos),
+            Some(ChapterJump::Seek(0.0))
+        );
+        assert_eq!(next_chapter_jump(&np.commands, &np.chapters, pos), None);
+        // Without chapters and without the command, nothing works.
+        np.chapters.clear();
+        np.elapsed = Some(5.0);
+        assert!(!np.can_next_chapter(0.0));
+        assert!(!np.can_previous_chapter(0.0));
+        assert_eq!(previous_chapter_jump(&[], &[], None), None);
     }
 
     #[test]
