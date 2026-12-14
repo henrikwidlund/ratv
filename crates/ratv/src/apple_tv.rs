@@ -682,7 +682,13 @@ impl AppleTv {
     /// Apple TV app. With both, the value is empty (equal to
     /// `NowPlaying::default()`) after Home when MRP has no title and
     /// Companion says that nothing plays, also if MRP still names an app or
-    /// parts of an item. A first value that is not empty counts as a change.
+    /// parts of an item. An app that MRP names after that is shown when it
+    /// plays ([`PlaybackState::Playing`] or [`PlaybackState::Seeking`]).
+    /// The value stays empty until the app plays, MRP sends its title, or
+    /// Companion reports an item that is not stopped, for example while the
+    /// app starts. If the app stops playing before MRP sends its title, the
+    /// value is empty again.
+    /// A first value that is not empty counts as a change.
     /// Over MRP alone, the first value counts as a change also when it is
     /// empty.
     /// When MRP closes, only the Companion data stays; when Companion closes,

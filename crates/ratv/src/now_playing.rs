@@ -282,17 +282,19 @@ impl Merger {
                 f.elapsed_timestamp = comp.elapsed_timestamp;
             }
         } else if has_mrp && mrp.title.is_none() {
-            // After Home, MRP keeps an app that plays nothing, and may keep
-            // parts of its last item. Nothing plays when Companion stops, or
-            // when Companion, after it sent real data, has no state and no
-            // title (idle on Home). Not when MRP names a new app after that.
+            // After Home, MRP keeps an app that plays nothing, or names an
+            // older app, and may keep parts of its last item. Nothing plays
+            // when Companion stops, or when Companion, after it sent real
+            // data, has no state and no title (idle on Home). Not when MRP
+            // names a new app after that and this app plays.
+            let mrp_plays = matches!(
+                mrp.state,
+                Some(PlaybackState::Playing | PlaybackState::Seeking)
+            );
+            let nothing_new = self.app_from == Source::Companion || !mrp_plays;
             f.nothing_plays = match comp.state {
-                Some(companion::PlaybackState::Stopped) => self.app_from == Source::Companion,
-                None => {
-                    self.companion_seen
-                        && comp.title.is_none()
-                        && self.app_from == Source::Companion
-                }
+                Some(companion::PlaybackState::Stopped) => nothing_new,
+                None => self.companion_seen && comp.title.is_none() && nothing_new,
                 Some(_) => false,
             };
         }
@@ -887,22 +889,26 @@ mod tests {
         home.app = playing.app.clone();
         let np = merge(&mut m, Some(&home), &idle);
         assert_eq!(np, NowPlaying::default());
-        // Also when MRP changes first.
+        // Also when MRP changes first. It plays, so only the order of the
+        // changes makes it old.
         let mut m = Merger::default();
         merge(
             &mut m,
             Some(&playing),
             &comp(Some("Nocturne"), C::Playing, 1.0, 10.0),
         );
+        home.state = Some(PlaybackState::Playing);
         merge(
             &mut m,
             Some(&home),
             &comp(Some("Nocturne"), C::Playing, 1.0, 10.0),
         );
         assert_eq!(merge(&mut m, Some(&home), &idle), NowPlaying::default());
-        // A new app after that is shown.
+        // A new app after that is shown when it plays.
         let mut other = NowPlaying::default();
         other.app = Some("com.apple.TVMusic".into());
+        assert_eq!(merge(&mut m, Some(&other), &idle), NowPlaying::default());
+        other.state = Some(PlaybackState::Playing);
         assert_eq!(merge(&mut m, Some(&other), &idle), other);
         assert_eq!(merge(&mut m, Some(&other), &idle), other);
     }
@@ -922,8 +928,9 @@ mod tests {
         home.state = Some(PlaybackState::Paused);
         let np = merge(&mut m, Some(&home), &stopped);
         assert_eq!(np, NowPlaying::default());
-        // Only the MRP state changes, the app is the same.
-        home.state = None;
+        // Only the MRP state changes, the app is the same. It plays, but the
+        // app is older than the stop.
+        home.state = Some(PlaybackState::Playing);
         assert_eq!(merge(&mut m, Some(&home), &stopped), NowPlaying::default());
     }
 
@@ -976,12 +983,16 @@ mod tests {
         let mut m = Merger::default();
         let mut home = NowPlaying::default();
         home.app = Some("com.apple.TVWatchList".into());
+        // It plays, so only the order of the changes makes it old.
+        home.state = Some(PlaybackState::Playing);
         m.companion_known(home.app.as_deref());
         let idle = companion::NowPlaying::default();
         assert_eq!(merge(&mut m, Some(&home), &idle), NowPlaying::default());
-        // A new app after that is shown.
+        // A new app after that is shown when it plays.
         let mut other = NowPlaying::default();
         other.app = Some("com.apple.TVMusic".into());
+        assert_eq!(merge(&mut m, Some(&other), &idle), NowPlaying::default());
+        other.state = Some(PlaybackState::Playing);
         assert_eq!(merge(&mut m, Some(&other), &idle), other);
     }
 
@@ -994,13 +1005,17 @@ mod tests {
         let mut old_item = NowPlaying::default();
         old_item.artist = Some("Artist".into());
         assert_eq!(merge(&mut m, Some(&old_item), &idle), NowPlaying::default());
-        // The first MRP app comes after the start.
+        // The first MRP app comes after the start. It plays, so only the
+        // window makes it old.
         let mut home = NowPlaying::default();
         home.app = Some("com.apple.TVWatchList".into());
+        home.state = Some(PlaybackState::Playing);
         assert_eq!(merge(&mut m, Some(&home), &idle), NowPlaying::default());
-        // A new app after that is shown.
+        // A new app after that is shown when it plays.
         let mut other = NowPlaying::default();
         other.app = Some("com.apple.TVMusic".into());
+        assert_eq!(merge(&mut m, Some(&other), &idle), NowPlaying::default());
+        other.state = Some(PlaybackState::Playing);
         assert_eq!(merge(&mut m, Some(&other), &idle), other);
     }
 
@@ -1012,10 +1027,16 @@ mod tests {
         title_only.title = Some("Show".into());
         let mut app = NowPlaying::default();
         app.app = Some("com.apple.TVMusic".into());
+        app.state = Some(PlaybackState::Playing);
         assert_eq!(merge(&mut m, Some(&app), &title_only), app);
         // Companion goes idle after that: the value is empty.
         let idle = companion::NowPlaying::default();
         assert_eq!(merge(&mut m, Some(&app), &idle), NowPlaying::default());
+        // A Companion title means that something plays, also when the MRP
+        // app does not play.
+        let mut m = Merger::default();
+        app.state = None;
+        assert_eq!(merge(&mut m, Some(&app), &title_only), app);
     }
 
     #[test]
@@ -1026,11 +1047,18 @@ mod tests {
         stopped.rate = Some(0.0);
         let mut app = NowPlaying::default();
         app.app = Some("com.apple.TVMusic".into());
+        app.state = Some(PlaybackState::Playing);
         // The MRP app is newer than the Companion state.
         assert_eq!(merge(&mut m, Some(&app), &stopped), app);
         // A rate change alone does not make Companion newer.
         stopped.rate = None;
         assert_eq!(merge(&mut m, Some(&app), &stopped), app);
+        // Companion goes idle after a state without a title: the value is
+        // empty.
+        assert_eq!(
+            merge(&mut m, Some(&app), &companion::NowPlaying::default()),
+            NowPlaying::default()
+        );
     }
 
     #[test]
@@ -1066,11 +1094,11 @@ mod tests {
             merge(&mut m, Some(&NowPlaying::default()), &idle),
             NowPlaying::default()
         );
-        // The first MRP app comes at the end of the window, with a state but
-        // no title.
+        // The first MRP app comes at the end of the window. It plays, but
+        // has no title yet.
         let mut loading = NowPlaying::default();
         loading.app = Some("com.apple.TVMusic".into());
-        loading.state = Some(PlaybackState::Paused);
+        loading.state = Some(PlaybackState::Playing);
         tokio::time::advance(FIRST_MRP_APP_WINDOW).await;
         assert_eq!(merge(&mut m, Some(&loading), &idle).app, loading.app);
     }
@@ -1166,17 +1194,30 @@ mod tests {
     }
 
     #[test]
-    fn new_app_after_home_is_shown() {
+    fn new_app_after_home_is_shown_when_it_plays() {
         let mut m = Merger::default();
         let mut home = NowPlaying::default();
         home.app = Some("com.teliasonera.playplus.telia".into());
         let stopped = comp(Some("Nocturne"), C::Stopped, 0.0, 10.0);
         merge(&mut m, Some(&home), &companion::NowPlaying::default());
         assert_eq!(merge(&mut m, Some(&home), &stopped), NowPlaying::default());
-        // Another app with the same (empty) state.
+        // Another app that plays nothing: MRP names an older app after Home.
         let mut other = NowPlaying::default();
         other.app = Some("com.apple.TVMusic".into());
-        assert_eq!(merge(&mut m, Some(&other), &stopped), other);
+        assert_eq!(merge(&mut m, Some(&other), &stopped), NowPlaying::default());
+        for state in [PlaybackState::Paused, PlaybackState::Stopped] {
+            other.state = Some(state);
+            assert_eq!(merge(&mut m, Some(&other), &stopped), NowPlaying::default());
+        }
+        // The app plays, before its title comes.
+        for state in [PlaybackState::Playing, PlaybackState::Seeking] {
+            other.state = Some(state);
+            assert_eq!(merge(&mut m, Some(&other), &stopped), other);
+        }
+        // A Companion stop after that is newer than the app that plays.
+        let playing = comp(Some("Nocturne"), C::Playing, 1.0, 10.0);
+        assert_eq!(merge(&mut m, Some(&other), &playing), other);
+        assert_eq!(merge(&mut m, Some(&other), &stopped), NowPlaying::default());
     }
 
     #[test]
@@ -1242,6 +1283,8 @@ mod tests {
         let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, true);
         let mut home = NowPlaying::default();
         home.app = Some("com.apple.TVWatchList".into());
+        // It plays, so only the window makes it old.
+        home.state = Some(PlaybackState::Playing);
         mrp_tx.send_replace(home);
         for _ in 0..10 {
             tokio::task::yield_now().await;
@@ -1261,6 +1304,8 @@ mod tests {
         // event comes later and is empty, as on the idle Home Screen.
         let mut home = NowPlaying::default();
         home.app = Some("com.apple.TVWatchList".into());
+        // It plays, so only the order of the changes makes it old.
+        home.state = Some(PlaybackState::Playing);
         let (_mrp_tx, mrp_rx) = mrp_sent(home);
         let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
         let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, false);
@@ -1275,8 +1320,8 @@ mod tests {
     #[tokio::test]
     async fn app_after_late_first_companion_event_is_shown() {
         // The first Companion event comes late and MRP has no app yet. An app
-        // that MRP sends after it is newer, so an empty Companion value does
-        // not make the merged value empty.
+        // that plays and that MRP sends after it is newer, so an empty
+        // Companion value does not make the merged value empty.
         let (mrp_tx, mrp_rx) = watch::channel(NowPlaying::default());
         let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
         let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, false);
@@ -1286,6 +1331,7 @@ mod tests {
         }
         let mut app = NowPlaying::default();
         app.app = Some("com.apple.TVMusic".into());
+        app.state = Some(PlaybackState::Playing);
         mrp_tx.send_replace(app.clone());
         changed(&mut rx).await.unwrap();
         assert_eq!(*rx.borrow(), app);
@@ -1294,9 +1340,9 @@ mod tests {
 
     #[tokio::test]
     async fn new_mrp_app_with_late_first_companion_event_is_shown() {
-        // A new MRP app and the first Companion event wait at the same time.
-        // The new app is newer than the empty Companion value. Repeated, as
-        // the order is random.
+        // A new MRP app that plays and the first Companion event wait at the
+        // same time. The new app is newer than the empty Companion value.
+        // Repeated, as the order is random.
         for _ in 0..20 {
             let mut home = NowPlaying::default();
             home.app = Some("com.apple.TVWatchList".into());
@@ -1306,6 +1352,7 @@ mod tests {
             rx.borrow_and_update();
             let mut app = NowPlaying::default();
             app.app = Some("com.apple.TVMusic".into());
+            app.state = Some(PlaybackState::Playing);
             mrp_tx.send_replace(app.clone());
             comp_tx.send_modify(|_| {});
             changed(&mut rx).await.unwrap();
@@ -1321,6 +1368,8 @@ mod tests {
         for _ in 0..20 {
             let mut home = NowPlaying::default();
             home.app = Some("com.apple.TVWatchList".into());
+            // It plays, so only the order of the changes makes it old.
+            home.state = Some(PlaybackState::Playing);
             let (mrp_tx, mrp_rx) = mrp_sent(home);
             let (comp_tx, comp_rx) = watch::channel(companion::NowPlaying::default());
             let (mut rx, task) = spawn(Some(mrp_rx), comp_rx, false);

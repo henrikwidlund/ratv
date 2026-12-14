@@ -249,7 +249,12 @@ item, Companion gives the state, rate and position if it changed them last
 (about 0.5 s sooner than MRP), and the artwork image and whether subtitles
 are on.
 After Home, when MRP has no title and Companion says that nothing plays,
-the value is empty (equal to `NowPlaying::default()`).
+the value is empty (equal to `NowPlaying::default()`). An app that MRP
+names after that is shown when it plays (`PlaybackState::Playing` or
+`Seeking`). The value stays empty until the app plays, MRP sends its
+title, or Companion reports an item that is not stopped, for example while
+the app starts. If the app stops playing before MRP sends its title, the
+value is empty again.
 
 `AppleTv::now_playing_known` is true when the value holds data from the
 device. Then an empty value means that nothing plays.

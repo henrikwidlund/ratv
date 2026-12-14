@@ -175,9 +175,10 @@ stateDiagram-v2
   name the same item, Companion sets the state, rate and position if it
   changed them last, and gives the artwork and whether subtitles are on.
   Companion reports state changes about 0.5 s sooner.
-- After Home, MRP can still name an app, but no title. The merged value is
-  then empty if Companion says that nothing plays (stopped, or no state and
-  no title after it sent data), unless MRP named another app after that.
+- After Home, MRP can still name an app, or name an older app, but no
+  title. The merged value is then empty if Companion says that nothing
+  plays (stopped, or no state and no title after it sent data), unless MRP
+  named another app after that and that app plays.
 - With Companion only, the merged value is the Companion data.
 - The MRP task sends its first now playing value when the state that the
   device sends at connect is complete: the reply to `CLIENT_UPDATES_CONFIG`
