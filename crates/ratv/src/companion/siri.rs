@@ -55,10 +55,12 @@ pub struct Siri {
     held: bool,
     /// When [`Client::start_siri`] was called.
     begin: Instant,
-    /// [`Client::siri_endpoints`] before the start, to see
-    /// [`Event::SiriEndpoint`](super::Event::SiriEndpoint).
+    /// [`Client::siri_endpoints`] before the start, or at the last
+    /// [`Event::SiriEndpoint`](super::Event::SiriEndpoint) before the first
+    /// audio, to see a new endpoint.
     endpoints: u32,
-    /// True after [`Event::SiriEndpoint`](super::Event::SiriEndpoint).
+    /// True after [`Event::SiriEndpoint`](super::Event::SiriEndpoint) once
+    /// audio was sent.
     ended: bool,
 }
 
@@ -177,10 +179,9 @@ impl Siri {
     /// Sends the rest of the audio and releases Siri. The device then answers.
     ///
     /// Fails with [`Error::SiriNoAudio`] if no audio was sent, for example
-    /// because none was given or because the device stopped recording before
-    /// audio was sent, and with [`Error::Closed`] on a closed connection. If
-    /// the release gets [`Error::SendTimeout`], it is still sent later, unless
-    /// the device stopped recording and audio was sent.
+    /// because none was given, and with [`Error::Closed`] on a closed
+    /// connection. If the release gets [`Error::SendTimeout`], it is still
+    /// sent later, unless the device stopped recording and audio was sent.
     /// Fails with [`Error::QueueFull`] if the outbox is full: the rest of the
     /// audio is not sent, and Siri is released.
     ///
@@ -242,28 +243,39 @@ impl Siri {
 
     /// True after the device stopped recording. Call
     /// [`finish`](Self::finish) then; audio given after this is not sent.
+    /// An [`Event::SiriEndpoint`](super::Event::SiriEndpoint) before the
+    /// first audio is sent is most likely the late one of an earlier session,
+    /// so it does not count.
     ///
     /// With push-to-talk, tvOS 26 stops recording only after [`finish`](Self::finish).
     #[must_use]
     pub fn ended(&self) -> bool {
-        self.ended || self.client.siri_endpoints() != self.endpoints
+        self.ended || (self.packets > 0 && self.client.siri_endpoints() != self.endpoints)
     }
 
-    /// Like [`ended`](Self::ended). Stores the end and logs it once.
+    /// Like [`ended`](Self::ended). Stores the end and logs it once. Before
+    /// the first audio, takes a new endpoint as the start value.
     fn check_ended(&mut self) -> bool {
-        if !self.ended && self.client.siri_endpoints() != self.endpoints {
-            self.ended = true;
-            tracing::debug!(parent: self.client.span(), elapsed = ?self.begin.elapsed(), packets = self.packets, "Siri endpoint");
+        if self.ended {
+            return true;
+        }
+        let endpoints = self.client.siri_endpoints();
+        if endpoints != self.endpoints {
+            if self.packets == 0 {
+                self.endpoints = endpoints;
+                tracing::debug!(parent: self.client.span(), elapsed = ?self.begin.elapsed(), "Siri endpoint before audio, ignored");
+            } else {
+                self.ended = true;
+                tracing::debug!(parent: self.client.span(), elapsed = ?self.begin.elapsed(), packets = self.packets, "Siri endpoint");
+            }
         }
         self.ended
     }
 
     /// True if no release is sent: the device stopped recording, and audio
-    /// was sent. The device then already ended the session. Without audio,
-    /// the endpoint is most likely from an earlier session, so the release
-    /// is sent.
+    /// was sent. The device then already ended the session.
     fn release_skipped(&mut self) -> bool {
-        self.packets > 0 && self.check_ended()
+        self.check_ended()
     }
 
     /// Sends full events, and with `all` also the last part.

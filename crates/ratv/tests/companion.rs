@@ -2164,8 +2164,9 @@ async fn siri_endpoint() {
     log.assert_closes(1).await;
 }
 
-/// An endpoint before any audio is most likely from an earlier session, so
-/// the release is sent.
+/// An endpoint before any audio is most likely the late endpoint of an
+/// earlier session, so it does not end the session: the audio and the release
+/// are sent. An endpoint after audio ends it.
 #[tokio::test]
 async fn siri_endpoint_before_audio() {
     struct SendSiriEndpoint;
@@ -2181,19 +2182,55 @@ async fn siri_endpoint_before_audio() {
         .await
         .unwrap();
     client.request(&SendSiriEndpoint).await.unwrap();
-    // The endpoint is counted before the reply to the request is read.
-    assert!(siri.ended());
-    // The live value: no call has stored the end yet.
+    assert!(!siri.ended());
     assert_eq!(
         format!("{siri:?}"),
-        "Siri { packets: 0, kept: 0, held: true, ended: true, ptt_flags: false, .. }"
+        "Siri { packets: 0, kept: 0, held: true, ended: false, ptt_flags: false, .. }"
     );
-    siri.send(&[1]).await.unwrap(); // Not sent.
-    let err = siri.finish().await.unwrap_err();
-    assert!(matches!(err, Error::SiriNoAudio), "{err}");
+    siri.send(&[1]).await.unwrap();
+    siri.finish().await.unwrap();
     settle(&client).await;
     assert_eq!(
         log.lock().unwrap().siri,
+        ["start", "endpoint reply", "1", "stop"]
+    );
+
+    // An endpoint while packets are kept but not sent yet, then one after
+    // audio.
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        siri.send(&[2]).await.unwrap();
+    }
+    client.request(&SendSiriEndpoint).await.unwrap();
+    for _ in 0..3 {
+        siri.send(&[2]).await.unwrap();
+    }
+    assert!(!siri.ended());
+    client.request(&SendSiriEndpoint).await.unwrap();
+    // The endpoint is counted before the reply to the request is read.
+    assert!(siri.ended());
+    siri.send(&[3]).await.unwrap(); // Not sent.
+    siri.finish().await.unwrap();
+    settle(&client).await;
+    // No release after the second endpoint.
+    assert_eq!(
+        log.lock().unwrap().siri[4..],
+        ["start", "endpoint reply", "1+1+1+1+1", "endpoint reply"]
+    );
+
+    // Dropped after an endpoint before audio: the release is sent.
+    let siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    client.request(&SendSiriEndpoint).await.unwrap();
+    drop(siri);
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri[8..],
         ["start", "endpoint reply", "stop"]
     );
     drop(client);

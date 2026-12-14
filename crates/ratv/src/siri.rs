@@ -87,7 +87,10 @@ impl Siri {
     }
 
     /// True after the device stopped recording. Call
-    /// [`finish`](Self::finish) then. Always false for MRP.
+    /// [`finish`](Self::finish) then. Always false for MRP. Over Companion,
+    /// a stop of recording that the device reports before the first audio
+    /// is sent does not count, see
+    /// [`companion::Siri::ended`](crate::companion::Siri::ended).
     #[must_use]
     pub fn ended(&self) -> bool {
         match self {
@@ -99,9 +102,8 @@ impl Siri {
     /// Sends the rest of the audio and releases Siri. The device then answers.
     ///
     /// Fails with [`Error::SiriNoAudio`] if no audio was sent, for example
-    /// because none was given or because the device stopped recording before
-    /// audio was sent, and with [`Error::Closed`] on a closed connection. Over
-    /// MRP, waits for the device to record first; fails with
+    /// because none was given, and with [`Error::Closed`] on a closed
+    /// connection. Over MRP, waits for the device to record first; fails with
     /// [`Error::SiriNotRecording`] if it does not start in time. Over
     /// Companion, after the device stopped recording (see
     /// [`ended`](Self::ended)), and audio was sent, no release is sent and
