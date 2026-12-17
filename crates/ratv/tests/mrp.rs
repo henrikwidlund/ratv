@@ -2210,6 +2210,91 @@ async fn hold_released_when_canceled() {
     device.log.assert_closes(3).await;
 }
 
+/// A `ButtonHold` sends the release with `release` and when dropped.
+#[tokio::test]
+async fn button_hold_released_by_release_and_drop() {
+    let device = start_device().await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    let hold = client.button_down(Button::Home).await.unwrap();
+    assert_eq!(hold.button(), Button::Home);
+    hold.release().await.unwrap();
+    let hold = client.button_down(Button::Home).await.unwrap();
+    drop(hold);
+    device.log.wait(|l| l.buttons.len() >= 4).await;
+    let down = (0x0c, 0x40, true);
+    let up = (0x0c, 0x40, false);
+    assert_eq!(device.log.lock().unwrap().buttons, [down, up, down, up]);
+    drop(client);
+    device.log.assert_closes(3).await;
+}
+
+/// The release from a dropped `ButtonHold` skips the outbox limit.
+#[tokio::test]
+async fn button_hold_released_when_outbox_full() {
+    let device = start_device().await;
+    let log = &device.log;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    let hold = client.button_down(Button::Home).await.unwrap();
+    log.wait(|l| !l.buttons.is_empty()).await;
+    log.lock().unwrap().stop_reading = true;
+    // The last message that the device reads.
+    client.command(Command::Play).await.unwrap();
+    // Lets the task write until the socket is full and the write waits.
+    // Only then the outbox fills up.
+    let filler = filler();
+    let mut sent = 0;
+    let err = loop {
+        match client.send(&filler).await {
+            Ok(()) => sent += 1,
+            Err(err) => break err,
+        }
+        assert!(sent < 512, "outbox not full after 32 MiB");
+        tokio::task::yield_now().await;
+    };
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    drop(hold);
+    log.lock().unwrap().stop_reading = false;
+    // Own limit: see `DRAIN`.
+    log.wait_within(DRAIN, |l| l.buttons.len() >= 2).await;
+    assert_eq!(
+        log.lock().unwrap().buttons,
+        [(0x0c, 0x40, true), (0x0c, 0x40, false)]
+    );
+    drop(client);
+    log.assert_closes(3).await;
+}
+
+/// A `ButtonHold` keeps the connection open after the other clones are
+/// dropped. Its drop sends the release before the connection closes.
+#[tokio::test]
+async fn button_hold_keeps_connection() {
+    let device = start_device().await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    let hold = client.button_down(Button::Home).await.unwrap();
+    drop(client);
+    let teardown = device.log.wait(|l| l.teardown);
+    // Own limit: a teardown that must not come. Without the clone in the
+    // hold, the drop would end the session at once.
+    let waited = tokio::time::timeout(Duration::from_millis(100), teardown).await;
+    assert!(waited.is_err());
+    drop(hold);
+    device.log.assert_closes(3).await;
+    assert!(device.log.lock().unwrap().teardown);
+    assert_eq!(
+        device.log.lock().unwrap().buttons,
+        [(0x0c, 0x40, true), (0x0c, 0x40, false)]
+    );
+}
+
 /// Connect and pairing with a time limit of zero fail before they connect.
 #[tokio::test]
 async fn zero_time_limits_are_refused() {

@@ -219,6 +219,44 @@ impl Key {
     }
 }
 
+/// Key held down with [`AppleTv::key_down`].
+///
+/// Call [`release`](Self::release) to release the key and to know whether
+/// the release failed. When this is dropped without `release`, the release
+/// is queued. Releases skip the outbox size limit. It holds a client clone,
+/// so dropping the other clones does not stop the connection.
+#[must_use = "the key is released when this is dropped"]
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyHold {
+    /// Held over Companion.
+    Companion(companion::ButtonHold),
+    /// Held over MRP.
+    Mrp(mrp::ButtonHold),
+}
+
+/// Checks at compile time that [`KeyHold`] can move to another task.
+const _: () = {
+    const fn is_send<T: Send>() {}
+    is_send::<KeyHold>();
+};
+
+impl KeyHold {
+    /// Releases the key over the protocol of the press. Fails with
+    /// [`Error::Closed`] if that connection closed. Over Companion, it can
+    /// fail with the other errors of [`companion::Client::request`]. A
+    /// Companion release that was not sent in time ([`Error::SendTimeout`])
+    /// is queued again.
+    /// Over MRP, and for [`Key::Screensaver`], the device does not answer,
+    /// so `Ok` only means that the release was queued.
+    pub async fn release(self) -> Result<(), Error> {
+        match self {
+            Self::Companion(h) => h.release().await,
+            Self::Mrp(h) => h.release().await,
+        }
+    }
+}
+
 /// Client chosen for a call: Companion with `A`, or MRP with `B`.
 enum Route<'a, A, B> {
     Companion(&'a companion::Client, A),
@@ -315,9 +353,9 @@ impl Scrubs {
 /// the connections in the background, within 1 s, while the runtime runs; see
 /// [`companion::Client`] and [`mrp::Client`]. Clones of the clients from
 /// [`companion`](Self::companion) and [`mrp`](Self::mrp), handles from
-/// [`connect_missing`](Self::connect_missing) and a [`Siri`] keep the
-/// connection of their protocol open too. Call [`close`](Self::close) to wait
-/// for the close.
+/// [`connect_missing`](Self::connect_missing), a [`Siri`] and a [`KeyHold`]
+/// keep the connection of their protocol open too. Call
+/// [`close`](Self::close) to wait for the close.
 ///
 /// Playback calls check [`NowPlaying::commands`]. If the app does not list a
 /// command, they use another way to do the same, for example a key press.
@@ -760,7 +798,8 @@ impl AppleTv {
     }
 
     /// Presses and releases a key.
-    /// Over MRP the device does not answer, so `Ok` only means that the message was queued.
+    /// Over MRP, and for [`Key::Screensaver`], the device does not answer,
+    /// so `Ok` only means that the message was queued.
     pub async fn press(&self, key: Key) -> Result<(), Error> {
         match self.key_route(key)? {
             Route::Companion(c, hid) => c.press(hid).await,
@@ -796,7 +835,8 @@ impl AppleTv {
 
     /// Holds a key for `duration`. The key is released also if the
     /// returned future is dropped.
-    /// Over MRP the device does not answer, so `Ok` only means that the message was queued.
+    /// Over MRP, and for [`Key::Screensaver`], the device does not answer,
+    /// so `Ok` only means that the message was queued.
     pub async fn hold(&self, key: Key, duration: Duration) -> Result<(), Error> {
         match self.key_route(key)? {
             Route::Companion(c, hid) => c.hold(hid, duration).await,
@@ -804,7 +844,24 @@ impl AppleTv {
         }
     }
 
-    /// Sends a key down or up event.
+    /// Presses a key and keeps it down until the returned [`KeyHold`] is
+    /// released or dropped. The release goes over the same protocol as the
+    /// press. If the press was not sent ([`Error::is_not_sent`]), no
+    /// release is sent either. If the returned future is dropped, or the
+    /// Companion press fails after it may have been sent, the release is
+    /// queued.
+    /// Over MRP, and for [`Key::Screensaver`], the device does not answer,
+    /// so `Ok` only means that the press was queued.
+    pub async fn key_down(&self, key: Key) -> Result<KeyHold, Error> {
+        match self.key_route(key)? {
+            Route::Companion(c, hid) => c.button_down(hid).await.map(KeyHold::Companion),
+            Route::Mrp(m, button) => m.button_down(button).await.map(KeyHold::Mrp),
+        }
+    }
+
+    /// Sends a key down or up event. Each event takes the protocol that
+    /// is open at the time of the call. An up event does not skip the
+    /// outbox size limit. To hold a key, use [`key_down`](Self::key_down).
     /// Over MRP the device does not answer, so `Ok` only means that the message was queued.
     pub async fn key(&self, key: Key, down: bool) -> Result<(), Error> {
         match self.key_route(key)? {

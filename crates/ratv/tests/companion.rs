@@ -669,6 +669,8 @@ async fn press_not_written_sends_no_release() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
+    let err = client.button_down(HidCommand::Up).await.unwrap_err();
+    assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
     let options = companion::SiriOptions::default();
     let err = client.start_siri(&options).await.err().unwrap();
     assert!(matches!(err, Error::SendTimeout("_siriStart")), "{err}");
@@ -1422,6 +1424,83 @@ async fn double_tap_sends_two_clicks() {
     client.double_tap(HidCommand::Home).await.unwrap();
     let hid = log.lock().unwrap().hid.clone();
     assert_eq!(hid, [(7, 1), (7, 2), (7, 1), (7, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A `ButtonHold` sends the release with `release` and when dropped.
+#[tokio::test]
+async fn button_hold_released_by_release_and_drop() {
+    let (client, log) = connect().await;
+    let hold = client.button_down(HidCommand::Select).await.unwrap();
+    assert_eq!(hold.command(), HidCommand::Select);
+    assert_eq!(log.lock().unwrap().hid, [(6, 1)]);
+    hold.release().await.unwrap();
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    let hold = client.button_down(HidCommand::Menu).await.unwrap();
+    drop(hold);
+    log.wait(|l| l.hid.len() >= 4).await;
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2), (5, 1), (5, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A `ButtonHold` keeps the connection open after the other clones are
+/// dropped. Its drop sends the release before the connection closes.
+#[tokio::test]
+async fn button_hold_keeps_connection() {
+    let (client, log) = connect().await;
+    let hold = client.button_down(HidCommand::Up).await.unwrap();
+    drop(client);
+    let stop = log.wait(|l| l.session_stopped);
+    // Own limit: a session stop that must not come. Without the clone in
+    // the hold, the drop would stop the session at once.
+    let waited = tokio::time::timeout(Duration::from_millis(100), stop).await;
+    assert!(waited.is_err());
+    drop(hold);
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().hid, [(1, 1), (1, 2)]);
+}
+
+/// The device does not answer a screensaver press, so `button_down` and
+/// `release` only queue it.
+#[tokio::test]
+async fn screensaver_hold_does_not_wait() {
+    let (client, log) = connect().await;
+    pause_clock();
+    let short = Duration::from_millis(100);
+    // Own limit: shorter than the request timeout. A press that waits for
+    // the answer that never comes would end it.
+    let down = tokio::time::timeout(short, client.button_down(HidCommand::Screensaver)).await;
+    let hold = down.unwrap().unwrap();
+    // Own limit: the same for the release.
+    let up = tokio::time::timeout(short, hold.release()).await;
+    up.unwrap().unwrap();
+    log.wait(|l| l.hid.len() >= 2).await;
+    assert_eq!(log.lock().unwrap().hid, [(11, 1), (11, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// The release from a dropped `ButtonHold` skips the outbox limit.
+#[tokio::test]
+async fn button_hold_released_when_outbox_full() {
+    let (client, log, blocked) = connect_gated().await;
+    let hold = client.button_down(HidCommand::Up).await.unwrap();
+    block_writes(&client, &blocked).await;
+    let mut queued = 0;
+    let err = loop {
+        match client.send_event(&Filler(256 * 1024)).await {
+            Ok(()) => queued += 1,
+            Err(err) => break err,
+        }
+        assert!(queued < 8, "outbox not full");
+    };
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    drop(hold);
+    unblock_writes(&blocked);
+    log.wait(|l| l.hid.len() >= 2).await;
+    assert_eq!(log.lock().unwrap().hid, [(1, 1), (1, 2)]);
     drop(client);
     log.assert_closes(1).await;
 }

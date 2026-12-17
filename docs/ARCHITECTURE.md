@@ -66,8 +66,9 @@ in the README.
 - The outbox has a limit of 1 MiB. Above it, calls fail with
   `Error::QueueFull`. These messages skip the limit (releases sent with
   `button` or `touch` do not):
-  - the releases that `press`, `hold`, `swipe` and `tap` send, also when
-    the call fails or its future is dropped (MRP `double_tap` uses `press`)
+  - the releases that `press`, `hold`, `ButtonHold`, `KeyHold`, `swipe`
+    and `tap` send, also when the call fails or its future is dropped (MRP
+    `double_tap` uses `press`)
   - the release that Companion `double_tap` sends when it fails or its
     future is dropped
   - the Siri release
@@ -166,8 +167,8 @@ stateDiagram-v2
   dropped at once, so that the new try does not wait. A Companion connect
   that fails after the task started drops the client. The task then closes
   as when the last clone is dropped, so the new try does not wait for it.
-- A `Siri` holds a client clone, so dropping the other clones does not
-  close the connection while it exists.
+- A `Siri` and a `ButtonHold` or `KeyHold` hold a client clone, so
+  dropping the other clones does not close the connection while they exist.
 
 ## Now playing
 

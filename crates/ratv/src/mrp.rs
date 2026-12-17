@@ -63,8 +63,9 @@ pub use crate::{ClientOptions, MacAddress, PairOptions};
 
 /// Encoded messages that are not sent yet. Checked before each push, so the
 /// outbox can be larger than this by one message. The button releases of
-/// `press`, `double_tap` and `hold`, also from their drop guard, and the Siri
-/// release skip it. An up event from the public `button` does not.
+/// `press`, `double_tap`, `hold` and `ButtonHold`, also from their drop
+/// guard, and the Siri release skip it. An up event from the public `button`
+/// does not.
 const MAX_OUTBOX: usize = 1 << 20;
 /// The docs of `Client::messages` name this value.
 const MESSAGE_CAPACITY: usize = 64;
@@ -478,8 +479,8 @@ impl PairLink {
 /// device and closes the connections as [`Client::close`] does, in the
 /// background, within 1 s, while the runtime runs. `close` waits for the
 /// close. The task also stops when the device disconnects or does not answer
-/// feedback requests. A [`Siri`] holds a clone, so dropping the other clones
-/// does not stop the connection.
+/// feedback requests. A [`Siri`] and a [`ButtonHold`] hold a clone, so
+/// dropping the other clones does not stop the connection.
 #[derive(Debug, Clone)]
 pub struct Client {
     inner: Arc<Inner>,
@@ -1049,15 +1050,29 @@ impl Client {
     /// Presses and releases a button.
     /// The device does not answer, so `Ok` only means that the message was queued.
     pub async fn press(&self, button: Button) -> Result<(), Error> {
-        // Releases the button if the future is dropped. `send` does not wait
-        // today, but may wait in a later version.
-        let mut held = Held {
-            client: self,
+        // The release is queued also if the future is dropped. `send` does
+        // not wait today, but may wait in a later version.
+        self.button_down(button).await?.release().await
+    }
+
+    /// Presses a button and keeps it down until the returned
+    /// [`ButtonHold`] is released or dropped. If the press was not sent
+    /// ([`Error::is_not_sent`]), no release is sent either. If the returned
+    /// future is dropped, the release is queued.
+    /// The device does not answer, so `Ok` only means that the press was queued.
+    pub async fn button_down(&self, button: Button) -> Result<ButtonHold, Error> {
+        let mut hold = ButtonHold {
+            client: self.clone(),
             button,
             armed: true,
         };
-        held.down().await?;
-        held.release().await
+        if let Err(err) = self.button(button, true).await {
+            if err.is_not_sent() {
+                hold.armed = false;
+            }
+            return Err(err);
+        }
+        Ok(hold)
     }
 
     /// Presses and releases a button two times fast.
@@ -1073,12 +1088,7 @@ impl Client {
     /// returned future is dropped.
     /// The device does not answer, so `Ok` only means that the message was queued.
     pub async fn hold(&self, button: Button, duration: Duration) -> Result<(), Error> {
-        let mut held = Held {
-            client: self,
-            button,
-            armed: true,
-        };
-        held.down().await?;
+        let held = self.button_down(button).await?;
         tokio::time::sleep(duration).await;
         held.release().await
     }
@@ -1326,32 +1336,54 @@ impl Client {
     }
 }
 
-/// Releases a button when dropped while armed.
-struct Held<'a> {
-    client: &'a Client,
+/// Button held down with [`Client::button_down`].
+///
+/// Call [`release`](Self::release) to release the button and to know
+/// whether the release failed. When this is dropped without `release`, the
+/// release is queued. Releases skip the outbox size limit, so a held button
+/// is released also when the outbox is full. It holds a client clone, so
+/// dropping the other clones does not stop the connection.
+#[must_use = "the button is released when this is dropped"]
+pub struct ButtonHold {
+    client: Client,
     button: Button,
+    /// True while a release must be queued on drop.
     armed: bool,
 }
 
-impl Held<'_> {
-    /// Sends the press. If it was not sent, no release is sent either.
-    async fn down(&mut self) -> Result<(), Error> {
-        let result = self.client.button(self.button, true).await;
-        if result.as_ref().is_err_and(Error::is_not_sent) {
-            self.armed = false;
-        }
-        result
-    }
+/// Checks at compile time that [`ButtonHold`] can move to another task.
+const _: () = {
+    const fn is_send<T: Send>() {}
+    is_send::<ButtonHold>();
+};
 
-    /// Sends the release and disarms the guard.
-    async fn release(&mut self) -> Result<(), Error> {
-        let result = self.client.release(self.button).await;
-        self.armed = false;
-        result
+/// Shows the button, not the client.
+impl std::fmt::Debug for ButtonHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ButtonHold")
+            .field("button", &self.button)
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
     }
 }
 
-impl Drop for Held<'_> {
+impl ButtonHold {
+    /// The held button.
+    #[must_use]
+    pub const fn button(&self) -> Button {
+        self.button
+    }
+
+    /// Releases the button. Fails with [`Error::Closed`] if the connection
+    /// closed. The device does not answer, so `Ok` only means that the
+    /// release was queued.
+    pub async fn release(mut self) -> Result<(), Error> {
+        self.armed = false;
+        self.client.release(self.button).await
+    }
+}
+
+impl Drop for ButtonHold {
     fn drop(&mut self) {
         if self.armed {
             let _ = self

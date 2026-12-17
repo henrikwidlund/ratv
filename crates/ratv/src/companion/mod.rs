@@ -8,7 +8,7 @@ mod pairing;
 mod siri;
 
 pub use crate::{ClientOptions, MacAddress, PairOptions};
-pub use client::Client;
+pub use client::{ButtonHold, Client};
 pub use pairing::{PinPrompt, pair, pair_stream};
 /// OPACK, for own messages: [`Outgoing::content`] writes with
 /// [`opack::Encoder`], and [`Message::field`] returns an [`opack::Value`].

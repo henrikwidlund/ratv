@@ -32,7 +32,8 @@ What you can do:
 - Discovery with mDNS, and pairing with the PIN that the TV shows.
 - Remote keys: arrows, select, menu, home, play/pause, volume, Siri, Guide,
   channel up and down, screensaver and more (see `Key`). Double tap, hold,
-  and separate key down and up. `app_switcher`, `context_menu` and
+  and separate key down and up. `key_down` holds a key until its `KeyHold`
+  is released or dropped. `app_switcher`, `context_menu` and
   `control_center` open those screens.
 - Touch: swipe and tap.
 - Power: wake, sleep and the power state.
@@ -238,9 +239,9 @@ async fn control() -> Result<(), Box<dyn std::error::Error>> {
   returns at once.
 - Dropping the last clone closes the connections in the background, within
   1 s, while the runtime runs. Clones of the clients from `companion()` and
-  `mrp()`, handles from `connect_missing` and a `Siri` keep the connection of
-  their protocol open too. Call `close` to wait for the close, for example at
-  the end of `main`.
+  `mrp()`, handles from `connect_missing`, a `Siri` and a `KeyHold` keep the
+  connection of their protocol open too. Call `close` to wait for the close,
+  for example at the end of `main`.
 
 ### Now playing
 

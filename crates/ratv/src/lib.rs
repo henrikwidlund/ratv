@@ -77,7 +77,7 @@ mod tcp;
 mod touch;
 
 #[cfg(all(feature = "companion", feature = "mrp"))]
-pub use apple_tv::{AppleTv, Endpoints, Key, PinPrompt, Protocol, pair};
+pub use apple_tv::{AppleTv, Endpoints, Key, KeyHold, PinPrompt, Protocol, pair};
 pub use error::{Argument, Error};
 #[cfg(any(feature = "companion", feature = "mrp"))]
 pub use mac::MacAddress;

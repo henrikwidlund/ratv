@@ -188,6 +188,38 @@ mod mrp_device {
                 assert_graceful(&mrp_log, &comp_log).await;
             }
 
+            /// `key_down` presses over Companion, and its `KeyHold` releases
+            /// over the same protocol. After Companion closed, the release
+            /// fails and is not sent over MRP.
+            #[tokio::test]
+            async fn key_hold_releases_over_protocol_of_press() {
+                use ratv::{Error, Key, KeyHold};
+
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                let hold = tv.key_down(Key::Select).await.unwrap();
+                assert!(matches!(hold, KeyHold::Companion(_)), "{hold:?}");
+                assert_eq!(comp_log.lock().unwrap().hid, [(6, 1)]);
+                hold.release().await.unwrap();
+                assert_eq!(comp_log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+                // No Companion key, so MRP.
+                let hold = tv.key_down(Key::TopMenu).await.unwrap();
+                assert!(matches!(hold, KeyHold::Mrp(_)), "{hold:?}");
+                hold.release().await.unwrap();
+                mrp_log.wait(|l| l.buttons.len() >= 2).await;
+                let hold = tv.key_down(Key::Menu).await.unwrap();
+                tv.companion().unwrap().close().await.unwrap();
+                let err = hold.release().await.unwrap_err();
+                assert!(matches!(err, Error::Closed), "{err}");
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_eq!(comp_log.lock().unwrap().hid, [(6, 1), (6, 2), (5, 1)]);
+                // Only the TopMenu press and release.
+                assert_eq!(
+                    mrp_log.lock().unwrap().buttons,
+                    [(0x0c, 0x60, true), (0x0c, 0x60, false)]
+                );
+            }
+
             /// In the screensaver, `play_pause` presses Menu, then waits for
             /// the command list on the merged now playing before it reads the
             /// state. Here the paused state and then the command list come

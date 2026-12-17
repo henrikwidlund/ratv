@@ -54,12 +54,12 @@ const SHUTDOWN_TIMEOUT: Duration = link::CLOSE_LIMIT;
 const WAKE_AFTER_SLEEP: Duration = Duration::from_secs(6);
 /// Encoded messages that are not sent yet. Checked before each push, so the
 /// outbox can be larger than this by one message. These skip it: the button
-/// releases of `press` (also the screensaver key up) and `hold`, the finger
-/// lifts of `swipe` and `tap`, the releases from the drop guards of these and
-/// of `double_tap`, the Siri stop, the `_siriEndpoint` reply, and the session
-/// stop of `close` and of the drop of the last clone. Releases sent
-/// with the public `button` and `touch`, also the ones `double_tap` sends, do
-/// not.
+/// releases of `press` (also the screensaver key up), `hold` and
+/// `ButtonHold`, the finger lifts of `swipe` and `tap`, the releases from the
+/// drop guards of these and of `double_tap`, the Siri stop, the
+/// `_siriEndpoint` reply, and the session stop of `close` and of the drop of
+/// the last clone. Releases sent with the public `button` and `touch`, also
+/// the ones `double_tap` sends, do not.
 const MAX_OUTBOX: usize = 1 << 20;
 
 /// Connected Companion session.
@@ -67,8 +67,9 @@ const MAX_OUTBOX: usize = 1 << 20;
 /// Requests can be sent from several tasks at the same time. Clones share the
 /// session. A background task owns the socket; it stops when the last clone is
 /// dropped, after [`close`](Self::close), when the device disconnects, or after
-/// silent timeouts ([`ClientOptions::max_silent_timeouts`]). A [`Siri`](super::Siri) holds a
-/// clone, so dropping the other clones does not stop the connection.
+/// silent timeouts ([`ClientOptions::max_silent_timeouts`]). A
+/// [`Siri`](super::Siri) and a [`ButtonHold`] hold a clone, so dropping the
+/// other clones does not stop the connection.
 ///
 /// When the last clone is dropped, the task stops the session and closes the
 /// connection as `close` does, in the background, within 1 s, while the
@@ -853,22 +854,42 @@ impl Client {
         self.request(&Hid { command, state }).await.map(drop)
     }
 
-    /// Clicks a button (press and release).
+    /// Clicks a button (press and release). A [`HidCommand::Screensaver`]
+    /// press is only queued, as in [`button_down`](Self::button_down).
     pub async fn press(&self, command: HidCommand) -> Result<(), Error> {
-        // The device starts the screensaver without answering, so do not wait for replies.
-        if command == HidCommand::Screensaver {
-            let state = ButtonState::Down;
-            self.send_event(&Hid { command, state }).await?;
-            let state = ButtonState::Up;
-            return self.queue_event(&Hid { command, state }, true);
-        }
-        let mut held = Held {
-            client: self,
+        self.button_down(command).await?.release().await
+    }
+
+    /// Presses a button and keeps it down until the returned
+    /// [`ButtonHold`] is released or dropped. If the press was not sent
+    /// ([`Error::is_not_sent`]), no release is sent either. If the returned
+    /// future is dropped, or the press fails after it may have been sent,
+    /// the release is queued.
+    ///
+    /// The device does not answer a [`HidCommand::Screensaver`] press, so
+    /// that press is only queued and `Ok` means only that.
+    pub async fn button_down(&self, command: HidCommand) -> Result<ButtonHold, Error> {
+        let mut hold = ButtonHold {
+            client: self.clone(),
             command,
             armed: true,
         };
-        held.down().await?;
-        held.release().await
+        let down = Hid {
+            command,
+            state: ButtonState::Down,
+        };
+        let result = if command == HidCommand::Screensaver {
+            self.send_event(&down).await
+        } else {
+            self.request(&down).await.map(drop)
+        };
+        if let Err(err) = result {
+            if err.is_not_sent() {
+                hold.armed = false;
+            }
+            return Err(err);
+        }
+        Ok(hold)
     }
 
     /// Clicks a button two times fast. [`HidCommand::Home`] opens the app switcher.
@@ -877,8 +898,8 @@ impl Client {
     /// When it fails, some of the 4 messages can still be sent, also with an
     /// error where [`Error::is_not_sent`] is true.
     pub async fn double_tap(&self, command: HidCommand) -> Result<(), Error> {
-        let mut held = Held {
-            client: self,
+        let mut held = ButtonHold {
+            client: self.clone(),
             command,
             armed: true,
         };
@@ -894,14 +915,10 @@ impl Client {
     }
 
     /// Holds a button for `duration`. The button is released also if the
-    /// returned future is dropped.
+    /// returned future is dropped. A [`HidCommand::Screensaver`] press is
+    /// only queued, as in [`button_down`](Self::button_down).
     pub async fn hold(&self, command: HidCommand, duration: Duration) -> Result<(), Error> {
-        let mut held = Held {
-            client: self,
-            command,
-            armed: true,
-        };
-        held.down().await?;
+        let held = self.button_down(command).await?;
         tokio::time::sleep(duration).await;
         held.release().await
     }
@@ -1318,48 +1335,68 @@ impl Client {
     }
 }
 
-/// Tells the task to close the connection when dropped.
-struct CloseOnDrop<'a>(&'a Shared);
-
-impl Drop for CloseOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.outbox().close = true;
-        self.0.wake.notify_one();
-    }
-}
-
-/// Releases a button when dropped while armed.
-struct Held<'a> {
-    client: &'a Client,
+/// Button held down with [`Client::button_down`].
+///
+/// Call [`release`](Self::release) to release the button and to know
+/// whether the release failed. When this is dropped without `release`, the
+/// release is queued. Releases skip the outbox size limit, so a held button
+/// is released also when the outbox is full. It holds a client clone, so
+/// dropping the other clones does not stop the connection.
+#[must_use = "the button is released when this is dropped"]
+pub struct ButtonHold {
+    client: Client,
     command: HidCommand,
+    /// True while a release must be queued on drop.
     armed: bool,
 }
 
-impl Held<'_> {
-    /// Sends the press. If it was not sent, no release is sent either.
-    async fn down(&mut self) -> Result<(), Error> {
-        let result = self.client.button(self.command, ButtonState::Down).await;
-        if result.as_ref().is_err_and(Error::is_not_sent) {
-            self.armed = false;
-        }
-        result
+/// Checks at compile time that [`ButtonHold`] can move to another task.
+const _: () = {
+    const fn is_send<T: Send>() {}
+    is_send::<ButtonHold>();
+};
+
+/// Shows the button, not the client.
+impl std::fmt::Debug for ButtonHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ButtonHold")
+            .field("command", &self.command)
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ButtonHold {
+    /// The held button.
+    #[must_use]
+    pub const fn command(&self) -> HidCommand {
+        self.command
     }
 
-    /// Sends the release. If it was not sent in time, the drop queues it again
-    /// without waiting for the reply, so it is not removed from the outbox.
-    async fn release(&mut self) -> Result<(), Error> {
+    /// Releases the button. If the release was not sent in time
+    /// ([`Error::SendTimeout`]), it is queued again without waiting for the
+    /// answer. Fails with [`Error::Closed`] if the connection closed, and
+    /// with the other errors of [`Client::request`].
+    /// A [`HidCommand::Screensaver`] release is only queued, as the device
+    /// does not answer that button.
+    pub async fn release(mut self) -> Result<(), Error> {
         self.armed = false;
         let up = Hid {
             command: self.command,
             state: ButtonState::Up,
         };
+        if self.command == HidCommand::Screensaver {
+            return self.client.queue_event(&up, true);
+        }
         let result = self.client.release_request(&up).await;
+        // A release that was not sent in time was removed from the outbox,
+        // so the drop queues it again without waiting for the reply.
         self.armed = matches!(result, Err(Error::SendTimeout(_)));
         result.map(drop)
     }
 }
 
-impl Drop for Held<'_> {
+impl Drop for ButtonHold {
     fn drop(&mut self) {
         if self.armed {
             let up = Hid {
@@ -1368,6 +1405,16 @@ impl Drop for Held<'_> {
             };
             let _ = self.client.queue_event(&up, true);
         }
+    }
+}
+
+/// Tells the task to close the connection when dropped.
+struct CloseOnDrop<'a>(&'a Shared);
+
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.outbox().close = true;
+        self.0.wake.notify_one();
     }
 }
 

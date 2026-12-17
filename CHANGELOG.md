@@ -52,6 +52,11 @@ First release, version 0.1.0.
 - Remote control: buttons, playback, seek, skip, fast forward and rewind,
   playback speed, shuffle and repeat, chapters, rating, like and dislike,
   app switcher, control center, power, volume, text input, touch.
+- `AppleTv::key_down` holds a key until the returned `KeyHold` is released
+  or dropped, for a hold of unknown length. The release goes over the
+  protocol of the press and skips the outbox size limit.
+  `companion::Client::button_down` and `mrp::Client::button_down` do the
+  same for one protocol.
 - `AppleTv::play_pause` in the screensaver, with an open Companion
   connection: sends Menu at once to wake the device and does not toggle.
   Right after the MRP connect, it then waits for the app's command list
