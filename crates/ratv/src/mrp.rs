@@ -978,6 +978,7 @@ impl Client {
     /// [`Siri::finish`] fails with it after the timeout. On a closed
     /// connection, this call and sending fail with [`Error::Closed`].
     /// The device does not record when Siri is off in its settings.
+    /// tvOS 27.2 and 27.2.1 record but do not hear the audio.
     /// Registers a voice input device on first use.
     /// Fails with [`Error::SiriActive`] while another [`Siri`] exists.
     pub async fn start_siri(&self) -> Result<Siri, Error> {

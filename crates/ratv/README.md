@@ -394,6 +394,7 @@ level `ERROR`. See
   queue, separate key down and up, IPv6 for both protocols, and
   `AppleTv::play_pause` in the screensaver (TV app, Disney+, HBO Max and
   Music).
+- Apple TV 4K (AppleTV18,1) with tvOS 27.3: Siri over MRP.
 
 ## Not tested
 
@@ -406,8 +407,8 @@ level `ERROR`. See
 - Power: tvOS 27 ignores a wake that comes less than about 5 s after the
   device starts to sleep. `turn_on` waits for this when it knows when the
   sleep started. The power state is `Awake` about 5 s after the wake.
-- Siri over MRP worked on tvOS 26.6.1. On tvOS 27.2.1 the TV did not answer
-  in a test with synthetic speech.
+- Siri over MRP: tvOS 27.2 and 27.2.1 drop the audio, so Siri does not
+  answer. tvOS 26.6.1 and 27.3 answer.
 - User accounts: on tvOS 26.6.1, `switch_account` switched one time, but
   switching back to the first account failed.
 - `Key::TopMenu`: some apps go to the Home Screen, some do nothing.

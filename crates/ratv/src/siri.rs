@@ -17,7 +17,8 @@ use crate::{Error, companion, mrp};
 pub enum Siri {
     /// Over Companion, as the iPhone remote sends it.
     Companion(companion::Siri),
-    /// Over MRP. Some devices with tvOS 27 record but do not hear this audio.
+    /// Over MRP. tvOS 27.2 and 27.2.1 record but do not hear this audio;
+    /// tvOS 26.6.1 and 27.3 hear it.
     Mrp(mrp::Siri),
 }
 
