@@ -10,7 +10,8 @@ Apple Media Remote Protocol (MRP) messages and player state.
 The crate does no I/O.
 
 The `.proto` files are from [bunatv](https://github.com/JarekToro/bunatv) by
-JarekToro (MIT, from its `package.json`). Other protocol details come from
+JarekToro (MIT, from its `package.json`); a few fields come from tvOS
+MediaRemote. Other protocol details come from
 [pyatv](https://github.com/postlund/pyatv) and our own tests on Apple TV
 devices.
 

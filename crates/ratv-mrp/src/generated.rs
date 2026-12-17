@@ -2359,6 +2359,14 @@ pub struct DeviceInfoMessage {
     >,
     #[prost(bool, optional, tag = "58")]
     pub parent_group_supports_group_cohesion: ::core::option::Option<bool>,
+    #[prost(message, optional, tag = "59")]
+    pub air_play_server_connection_info: ::core::option::Option<Dictionary>,
+    #[prost(int64, optional, tag = "60")]
+    pub air_play_bidirectional_audio_session_id: ::core::option::Option<i64>,
+    #[prost(string, repeated, tag = "61")]
+    pub home_kit_user_identifiers: ::prost::alloc::vec::Vec<
+        ::prost::alloc::string::String,
+    >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Origin {

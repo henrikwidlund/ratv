@@ -2,7 +2,8 @@
 
 Apple's Media Remote Protocol messages. From
 [bunatv](https://github.com/JarekToro/bunatv) by JarekToro (MIT, from its
-`package.json`).
+`package.json`). A few fields come from tvOS MediaRemote; a comment in the
+`.proto` file marks them.
 
 `cargo run -p proto-gen` in the repository root creates
 `crates/ratv-mrp/src/generated.rs` and `crates/ratv-mrp/src/payloads.rs` from

@@ -2,6 +2,7 @@ syntax = "proto2";
 
 import "protocol/ProtocolMessage.proto";
 import "foundation/Common.proto";
+import "foundation/Dictionary.proto";
 import "types/session/GroupSessionToken.proto";
 
 extend ProtocolMessage {
@@ -75,4 +76,11 @@ message DeviceInfoMessage {
    optional string activeSystemEndpointUid = 56;
    optional bool isEligibleForHostingGroupSessionExcludingAcknowledgements = 57;
    optional bool parentGroupSupportsGroupCohesion = 58;
+
+   // Fields 59-61 are from MediaRemote _MRDeviceInfoMessageProtobuf in tvOS 27.3,
+   // not from bunatv.
+
+   optional Dictionary airPlayServerConnectionInfo = 59;
+   optional int64 airPlayBidirectionalAudioSessionID = 60;
+   repeated string homeKitUserIdentifiers = 61;
 }

@@ -638,4 +638,20 @@ mod tests {
         assert_eq!(buffer.contents.as_deref(), Some(&b"opus"[..]));
         assert_eq!(buffer.packet_descriptions[0].data_byte_size, Some(4));
     }
+
+    /// Fields 59-61 as tvOS 27.3 writes them: a dictionary, an int64 and
+    /// repeated strings.
+    #[test]
+    fn device_info_decodes_fields_59_to_61() {
+        let bytes = [
+            0xDA, 0x03, 9, 0x0A, 7, 0x0A, 1, b'k', 0x12, 2, 0x10, 7, // 59
+            0xE0, 0x03, 42, // 60
+            0xEA, 0x03, 1, b'a', 0xEA, 0x03, 1, b'b', // 61
+        ];
+        let info = DeviceInfoMessage::decode(&bytes[..]).unwrap();
+        let pair = &info.air_play_server_connection_info.unwrap().pair[0];
+        assert_eq!((pair.key.as_str(), pair.value.int64_value), ("k", Some(7)));
+        assert_eq!(info.air_play_bidirectional_audio_session_id, Some(42));
+        assert_eq!(info.home_kit_user_identifiers, ["a", "b"]);
+    }
 }
