@@ -10,8 +10,8 @@ Apple Media Remote Protocol (MRP) messages and player state.
 The crate does no I/O.
 
 The `.proto` files are from [bunatv](https://github.com/JarekToro/bunatv) by
-JarekToro (MIT, from its `package.json`); a few fields come from tvOS
-MediaRemote. Other protocol details come from
+Jarek Toro (MIT, see [`LICENSE-MIT-bunatv`](LICENSE-MIT-bunatv)); a few fields
+come from tvOS MediaRemote. Other protocol details come from
 [pyatv](https://github.com/postlund/pyatv) and our own tests on Apple TV
 devices.
 
@@ -20,4 +20,6 @@ this crate with tokio.
 
 ## License
 
-MIT or Apache-2.0. You can choose one.
+MIT or Apache-2.0. You can choose one. The `.proto` files come from bunatv.
+Its MIT license in [`LICENSE-MIT-bunatv`](LICENSE-MIT-bunatv) also applies to
+them and to the code made from them, whichever license you choose.

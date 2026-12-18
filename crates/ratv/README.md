@@ -515,8 +515,9 @@ files.
 
 ## Credits
 
-- [bunatv](https://github.com/JarekToro/bunatv) by JarekToro (MIT, from its
-  `package.json`): main protocol reference. The `.proto` files in
+- [bunatv](https://github.com/JarekToro/bunatv) by Jarek Toro (MIT, see
+  [`LICENSE-MIT-bunatv`](https://github.com/henrikwidlund/ratv/blob/main/crates/ratv-mrp/LICENSE-MIT-bunatv)):
+  main protocol reference. The `.proto` files in
   [`crates/ratv-mrp/proto`](https://github.com/henrikwidlund/ratv/tree/main/crates/ratv-mrp/proto)
   are from bunatv.
 - [pyatv](https://github.com/postlund/pyatv) (MIT): second protocol reference.
