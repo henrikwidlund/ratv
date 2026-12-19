@@ -2,3 +2,11 @@
 .DS_Store
 # Pairing keys written by the examples.
 *.credentials
+# Coding agents: Claude Code worktrees and local settings, and the OpenSpec skills that
+# `openspec init` writes for Claude Code, Cursor, GitHub Copilot, Codex and Gemini CLI. Every
+# developer generates them for the tool they use:
+# npx @fission-ai/openspec@2.4.1 init --tools <tool> --scope project
+# With command delivery or the Copilot cloud files, init also writes into .cursor/, .gemini/ or
+# .github/; do not commit those files.
+/.claude
+/.agents

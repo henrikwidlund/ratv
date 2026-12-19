@@ -1,0 +1,124 @@
+schema: spec-driven-with-adr
+
+# Project context. The CLI adds it to every artifact, so all authors (human or agent) share it.
+context: |
+  ratv is a Rust library to control Apple TV devices on the local network: discovery (mDNS),
+  pairing (HAP), Companion, AirPlay 2 and MRP. Crates: `ratv` (the public API, runs the protocols
+  with Tokio), and the sans-IO protocol crates `ratv-codec` (TLV8, OPACK, binary plist), `ratv-hap`
+  (HAP pairing and encryption), `ratv-companion`, `ratv-airplay`, `ratv-mrp` and `ratv-discovery`.
+  The protocol crates do no I/O: they take bytes and return bytes. `tools/proto-gen` creates the
+  MRP code from the `.proto` files. `fuzz/` is its own workspace with the fuzz targets. License
+  MIT OR Apache-2.0.
+
+  Users are developers of apps and drivers and their coding agents, so the public API is the
+  product: it must be typed, hard to misuse, documented with compiled examples, and stable. A
+  change that breaks the public API marks its proposal and its `CHANGELOG.md` entry with
+  **BREAKING**, and the PR describes the break (`CONTRIBUTING.md` "Breaking Changes").
+
+  The library runs on Linux, macOS and Windows on x64 and arm64, including small ARM Linux boards
+  (`aarch64-unknown-linux-gnu`, the `embedded` profile). It must not busy-poll, must bound every
+  queue, buffer and wait, and must not panic or hang because of what an Apple TV or the network
+  sends. Hot paths are measured: an allocation test (`allocations.rs`, or a unit test such as
+  `update_allocations`) fails when a change adds allocations. Performance and few allocations
+  come first.
+
+  Stack: Rust edition 2024, minimum supported Rust version in `rust-version` of Cargo.toml
+  (1.100), Tokio, `tracing` for logging. No C dependencies, no `unsafe` code.
+
+  New crates and dependencies are ask-first: name each with its license in the proposal; only
+  licenses compatible with MIT OR Apache-2.0 and accepted by deny.toml are allowed.
+
+  Verification, the same commands CI runs (with `RUSTFLAGS="-D warnings"`):
+  `cargo fmt --all --check`; `cargo clippy --locked --workspace --all-targets --all-features`;
+  `cargo run --locked -p proto-gen` and then `git diff --exit-code
+  crates/ratv-mrp/src/generated.rs crates/ratv-mrp/src/payloads.rs`; for each feature set `$f` in
+  "", companion, mrp, discovery, companion,mrp, mrp,opus and companion,mrp,discovery:
+  `cargo clippy --locked -p ratv --no-default-features --features "$f" --all-targets`,
+  `cargo check --locked -p ratv --no-default-features --features "$f"`,
+  `cargo test --locked -p ratv --no-default-features --features "$f" --doc` and
+  `RUSTDOCFLAGS="-D warnings" cargo doc --locked -p ratv --no-deps --no-default-features
+  --features "$f"`; `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+  --all-features`; `cargo test --locked --workspace --all-features --no-fail-fast`;
+  `cargo test --locked -p ratv`; `cargo +1.100 check --locked --workspace --all-targets
+  --all-features`; `cargo build --locked -p ratv --profile embedded --target
+  aarch64-unknown-linux-gnu`; `cargo fmt --manifest-path fuzz/Cargo.toml --check`;
+  `cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets`; `cargo llvm-cov --locked
+  --workspace --all-features --summary-only --ignore-filename-regex '(generated\.rs|tools/)'
+  --fail-under-lines 90`; `npx --yes @fission-ai/openspec@2.4.1 validate --changes --strict
+  --no-interactive`; `npx --yes @fission-ai/openspec@2.4.1 validate --specs --strict
+  --no-interactive` and `python3 tools/openspec-version.py`. Pull requests that change
+  dependencies or crates also run `cargo deny check`, `cargo deny --manifest-path
+  fuzz/Cargo.toml check`, `cargo audit`, `cargo audit --file fuzz/Cargo.lock` and `cargo publish
+  --workspace --dry-run --locked`. CONTRIBUTING.md has the commands to copy. Behavior is verified
+  with unit tests and with tests against the fake devices in `crates/ratv/tests`; CI never needs
+  a real Apple TV.
+
+  A change that affects how the library talks to the device is also tested with a real Apple TV.
+  The developer chooses how to run that test; what matters is that it runs and that the
+  developer checks the results. The pull request names the Apple TV model and tvOS version it was
+  tested with.
+
+  Never log PINs or credential keys, also with `sensitive-logs`. Text input and account data are
+  logged only with `sensitive-logs`, for tests and debugging. Audio is never logged. Never put IP
+  addresses, device names, email addresses or other details of a test setup into a file that is
+  committed.
+
+  Where things live: durable architecture decisions in docs/adr/ (immutable — supersede, never
+  edit); how the library works in docs/ARCHITECTURE.md; behavior in openspec/. `CHANGELOG.md`
+  gets an entry for every user-visible change, in the same commit; commit messages as in
+  CONTRIBUTING.md.
+
+# Rules per artifact. The CLI adds them to the instructions of the matching artifact.
+rules:
+  proposal:
+    - Name the Apple TV protocol messages (Companion, AirPlay 2, MRP, HAP, mDNS) the change
+      depends on, and the tvOS versions it was checked with or must be checked with.
+    - Name every new dependency with its license and the feature flag it sits behind, if any.
+  design:
+    - Open with a Current State Analysis (CSA) measured against a named commit — concrete
+      counts and `file:line` references for what exists today, not estimates.
+    - If the change touches a risky surface (pairing, keys and encryption in ratv-hap, the wire
+      codecs and parsers, the connection and its reconnect, task lifecycle and shutdown, Siri
+      audio streaming, the public API, allocations on hot paths), include a Failure Mode
+      Analysis under Risks / Trade-offs, one line per mode in `[Risk] → Mitigation` form.
+    - Show the public API the change adds or alters as Rust signatures with a short usage
+      example, and say whether it is a breaking change.
+    - State every bound the change introduces (queue sizes, timeouts, message sizes) and what
+      happens when it is exceeded.
+    - Under Migration Plan, state the verification target (unit tests, tests against the fake
+      devices, a fuzz target, or a test with a real Apple TV) and the feature sets it is
+      built with.
+  specs:
+    - Requirements describe behavior a user of the library can observe (public API results,
+      messages on the wire, timings, log output); no file paths or internal names.
+    - For an internal refactor with no observable behavior, scenarios may assert a
+      developer-observable outcome. Keep them short.
+    - Add new behavior as its own ADDED requirement instead of lengthening a MODIFIED one, so it
+      is checked against the 500-character limit the `specs` instruction of the schema describes.
+  tasks:
+    - Order phases by dependency and make them file-disjoint where possible, so independent
+      phases can run as parallel git-worktree agents. Call out cross-phase dependencies
+      explicitly.
+    - Every phase that adds or changes Rust code lists its unit tests; a bug fix lists a test
+      that fails without the fix.
+    - A change to a parser lists the fuzz target that calls the changed code, and a change on a
+      hot path lists its allocation test.
+    - Include the rustdoc for new public items, the test with a real Apple TV when one is
+      needed, and the `CHANGELOG.md` entry as explicit checkboxes.
+
+operations:
+  apply:
+    guidance:
+      - Run the verification lines of the project context before marking a task done; report
+        failures word for word; do not summarize them.
+      - When a task needs a test with a real Apple TV, run it in any way you choose and check
+        the results before you mark the task done.
+  archive:
+    guidance:
+      - Archive only after the implementing pull request has merged to `main`, and name the
+        pull request in the archive summary.
+
+# The skills are installed per project and are not committed (`openspec init --scope project`, see
+# openspec/README.md). With this setting `openspec init` and `openspec update` keep that choice
+# and leave this file as it is.
+skillsScope: project

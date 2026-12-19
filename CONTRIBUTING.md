@@ -24,6 +24,7 @@ Please do:
 - **DO** run `cargo fmt` and `cargo clippy` before you push.
 - **DO** use `tcp::connect`, `tcp::write_all` and `tcp::close_gracefully` (`crates/ratv/src/tcp.rs`) for TCP connections. `clippy.toml` blocks the direct connect, write, flush and shutdown calls.
 - **DO** keep discussions focused. For a new topic, open a new issue.
+- **DO** add a `CHANGELOG.md` entry for each change that users notice, in the same commit.
 
 Please do not:
 
@@ -35,7 +36,8 @@ Please do not:
 
 ## Breaking Changes
 
-Describe breaking changes in the PR and explain why they are needed.
+Describe breaking changes in the PR and explain why they are needed. Mark the OpenSpec proposal and
+the `CHANGELOG.md` entry of the change with **BREAKING**.
 
 ## Suggested Workflow
 
@@ -48,6 +50,9 @@ Describe breaking changes in the PR and explain why they are needed.
 3. In your fork, create a branch from `main` (`git checkout -b mybranch`).
     - Use a name that shows the purpose, for example `githubhandle/bug-description` or `githubhandle/feat-issue_id`.
 4. Make your changes on the branch.
+    - Specs and ADRs: plan a change that is not trivial as an OpenSpec change
+      first. See [docs/workflow.md](docs/workflow.md).
+    - If you work with a coding agent, it follows [AGENTS.md](AGENTS.md).
 5. Add tests for your change, if applicable.
     - In `crates/ratv`, a test that waits for something that must come
       uses `WAIT_LIMIT` as its limit: `timeout(WAIT_LIMIT, ..)`, or
@@ -105,6 +110,14 @@ Describe breaking changes in the PR and explain why they are needed.
         cargo build --locked -p ratv --profile embedded --target aarch64-unknown-linux-gnu
         cargo llvm-cov --locked --workspace --all-features --summary-only --ignore-filename-regex '(generated\.rs|tools/)' --fail-under-lines 90
         ```
+    - CI also checks the OpenSpec changes and specs and that every command
+      names the same OpenSpec version. This needs Node 22.20 or newer and
+      Python 3:
+        ```
+        npx @fission-ai/openspec@2.4.1 validate --changes --strict
+        npx @fission-ai/openspec@2.4.1 validate --specs --strict
+        python3 tools/openspec-version.py
+        ```
 7. Commit your changes to the branch.
     - Follow [Commit Messages](#commit-messages).
 8. Create a PR against the **main** branch.
@@ -117,8 +130,9 @@ Describe breaking changes in the PR and explain why they are needed.
 ## Testing with real devices
 
 If your change affects how the library talks to the device, test it with a
-real Apple TV. In your PR, say which Apple TV model and tvOS version you
-tested with.
+real Apple TV. You choose how to run the test. What matters is that it runs
+and that you check the results. In your PR, say which Apple TV model and
+tvOS version you tested with.
 
 ## Updating dependencies
 
@@ -162,9 +176,11 @@ CI runs the build, tests and checks for each PR. They must pass.
 If CI fails, fix your changes or ask for help.
 
 Each job of the CI workflow has a time limit, so a step that hangs fails
-the job: 45 minutes for the `coverage` job, 30 minutes for the other jobs.
+the job: 45 minutes for the `coverage` job, 10 minutes for the `openspec`
+job, 30 minutes for the other jobs.
 Each job of the workflows `release.yml`, `audit.yml` and `sonarqube.yml` in
-`.github/workflows` has a time limit of 30 minutes.
+`.github/workflows` has a time limit of 30 minutes. The workflow
+`openspec-version.yml` has a time limit of 10 minutes.
 
 The workflow `.github/workflows/fuzz.yml` runs each fuzz target for 60 s
 one time each week. Its time limit is 60 minutes.
