@@ -29,3 +29,35 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | ADR | Title | Status |
 | --- | --- | --- |
 | [0001](0001-adopt-openspec.md) | Adopt OpenSpec (`spec-driven-with-adr`) as the spec-driven workflow | Accepted |
+| [0002](0002-protocol-crates-are-sans-io.md) | The protocol crates are sans-IO; only `ratv` runs them with Tokio | Accepted |
+| [0003](0003-one-crate-per-protocol-layer.md) | One crate per protocol layer, turned on by features | Accepted |
+| [0004](0004-bunatv-first-pyatv-second-the-device-decides.md) | Protocol research reads bunatv first, then pyatv; a real device decides | Accepted |
+| [0005](0005-data-from-the-device-is-untrusted-and-bounded.md) | Data from the device is untrusted; every parser bounds its work and never panics | Accepted |
+| [0006](0006-parsers-are-fuzzed.md) | Every parser has a fuzz target | Accepted |
+| [0007](0007-one-background-task-per-connection.md) | One background task per connection | Accepted |
+| [0008](0008-every-socket-operation-has-a-time-limit.md) | Every socket operation has a time limit | Accepted |
+| [0009](0009-connections-close-cleanly-within-one-second.md) | Connections close cleanly within one second | Accepted |
+| [0010](0010-the-caller-owns-reconnects.md) | The caller owns reconnects | Accepted |
+| [0011](0011-logs-use-tracing-with-session-spans.md) | Logs use tracing with session spans | Accepted |
+| [0012](0012-personal-data-and-secrets-stay-out-of-logs.md) | Personal data and secrets stay out of logs | Accepted |
+| [0013](0013-mrp-code-is-generated-and-committed.md) | MRP code is generated and committed | Accepted |
+| [0014](0014-apple-tv-picks-the-protocol-per-call.md) | `AppleTv` picks the protocol for each call from a fixed table | Accepted |
+| [0015](0015-errors-are-typed.md) | Errors are typed; callers never match error text | Accepted |
+| [0016](0016-siri-uses-companion-first.md) | Siri uses Companion first, as the iPhone remote does | Accepted |
+| [0017](0017-readme-for-users-architecture-for-contributors.md) | The README is for users, ARCHITECTURE.md is for contributors | Accepted |
+| [0018](0018-scope-is-a-remote-control-with-a-display.md) | The scope is a remote control with a display | Accepted |
+| [0019](0019-features-that-fail-on-the-device-are-not-shipped.md) | Features that fail on the device are not shipped | Accepted |
+| [0020](0020-playback-follows-the-apps-command-list.md) | Playback follows the app's command list | Accepted |
+| [0021](0021-a-pressed-key-is-always-released.md) | A pressed key is always released | Accepted |
+| [0022](0022-now-playing-is-mrp-with-companion-merged.md) | Now playing is MRP, with Companion merged in | Accepted |
+| [0023](0023-tvos-quirks-are-handled-only-with-device-evidence.md) | tvOS quirks are handled only with device evidence | Accepted |
+| [0024](0024-the-library-reports-facts-hosts-own-display-policy.md) | The library reports facts; hosts own their display policy | Accepted |
+| [0025](0025-performance-first-allocations-are-measured.md) | Performance first; allocations are measured | Accepted |
+| [0026](0026-pure-rust-edition-2024-msrv-1-100.md) | Pure Rust, edition 2024, minimum Rust version 1.100 | Accepted |
+| [0027](0027-strict-workspace-lints.md) | Strict workspace lints | Accepted |
+| [0028](0028-dual-license-mit-or-apache-2-0.md) | Dual license MIT or Apache-2.0, and allowed dependency licenses | Accepted |
+| [0029](0029-ship-the-bunatv-license-with-ratv-mrp.md) | Ship the bunatv license with ratv-mrp | Accepted |
+| [0030](0030-every-feature-set-is-checked-in-ci.md) | Every feature set is checked in CI | Accepted |
+| [0031](0031-releases-come-from-tags.md) | Releases come from tags; git only until the first release | Accepted |
+| [0032](0032-tests-wait-for-events-with-one-limit.md) | Tests wait for events, with one limit | Accepted |
+

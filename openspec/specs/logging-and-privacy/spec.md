@@ -1,0 +1,135 @@
+# logging-and-privacy Specification
+
+## Purpose
+
+Defines what the library logs, at which level and in which span, and which secrets it never
+puts in logs or `Debug` output, and which personal data it keeps out of logs.
+
+## Requirements
+
+### Requirement: Logs use tracing and only the ratv crate logs
+The `ratv` crate SHALL log with `tracing`. The protocol crates (`ratv-codec`, `ratv-hap`,
+`ratv-companion`, `ratv-airplay`, `ratv-mrp`, `ratv-discovery`) SHALL NOT log. The features that
+build `tracing` are listed in `build-features-and-platforms`.
+
+#### Scenario: A connection with trace logs on
+- **WHEN** a caller connects and sends requests with trace logs on
+- **THEN** every log line has the target `ratv` or a target that starts with `ratv::`
+
+### Requirement: Log levels have fixed meanings
+The library SHALL log at `warn` only when something went wrong but it continues: a frame of another
+type than `NO_OP` skipped while it waits for a pairing reply. It SHALL log at `debug` connect,
+disconnect, handshake and pairing steps, failed or timed out requests, invalid or ignored messages,
+the end of a scan and Siri steps, and at `trace` each message sent and received with its kind or id.
+No event SHALL be at `info` or `error`; only the `session` spans have level `error`.
+
+#### Scenario: A NO_OP frame before a pairing reply
+- **WHEN** the device sends a `NO_OP` frame before the pairing reply
+- **THEN** the library logs it at `debug`, not at `warn`
+
+#### Scenario: An unknown device event
+- **WHEN** the device sends a Companion event that the library does not know
+- **THEN** the library logs its id at `debug` and drops it
+
+### Requirement: Some ignored Companion data is logged only at trace
+A received Companion frame of a type other than encrypted OPACK SHALL be logged at `trace` as
+"ignoring frame". A Companion `MediaControlStatus` event SHALL NOT get the `debug` line for an
+unknown event, because `_iMC` has the same data.
+
+#### Scenario: A MediaControlStatus event
+- **WHEN** the device sends a `MediaControlStatus` event with debug logs on
+- **THEN** no `debug` line says that the event was ignored
+
+### Requirement: Each connection and pairing has a session span
+Each connection and pairing SHALL run in a span named `session` with the fields `protocol`
+(`companion`, `mrp`, `companion pairing` or `airplay pairing`), `id` (unique in the process) and,
+when there is an address, `addr`. A connection or pairing on a given stream SHALL have no `addr`.
+All logs of that connection, also from its background task, SHALL be in this span.
+
+#### Scenario: Two connections
+- **WHEN** a caller connects Companion and MRP to the same device
+- **THEN** the log lines of each connection carry its own `session` span with its own `id`
+
+### Requirement: Session spans are on at every level
+`session` spans SHALL have level `error` and target `ratv::log`, so that they are on at every log
+level except `off`, and a `warn` line keeps the span fields with a filter at `info` or `warn`. A
+filter for only one other module, for example `ratv::mrp=debug`, turns the spans off.
+
+#### Scenario: A filter at warn
+- **WHEN** the filter is `ratv=warn` and a pairing logs a `warn` line
+- **THEN** the line shows the `protocol`, `id` and `addr` of its `session` span
+
+### Requirement: Span events show the span level
+The `session` spans SHALL keep level `error` with any subscriber. So a subscriber with span events
+on, for example `FmtSpan::NEW`, shows these events at level `ERROR`, and with the `log` feature of
+`tracing` and no `tracing` subscriber, each new `session` span is a `log` record at level `error`.
+
+#### Scenario: Span events on
+- **WHEN** a subscriber with `FmtSpan::NEW` and a filter at `info` sees a connect
+- **THEN** the new `session` span shows as an event at level `ERROR`
+
+### Requirement: AppleTv connects have a parent span
+`AppleTv::connect` and `AppleTv::connect_missing` SHALL run in a `session` span with
+`protocol="apple tv"`, an `id` and no `addr`. The spans of the protocol connections they open SHALL
+be inside it. After `connect_missing`, protocols that stayed open SHALL keep the span of the
+earlier connect.
+
+#### Scenario: One protocol fails to connect
+- **WHEN** `AppleTv::connect` connects Companion and the MRP connect fails
+- **THEN** the log line about the failed protocol is inside the `apple tv` span
+
+### Requirement: Secrets and personal data are not logged
+Without the feature `sensitive-logs`, the library SHALL NOT log credentials, keys, PINs, text
+input, account data or audio. Message logs SHALL name a message by its kind or id and its
+transaction id or identifier, not by its content. The Companion lines for a received message and
+for an invalid OPACK payload SHALL also give the size.
+
+#### Scenario: Text input
+- **WHEN** a caller sets the text of a text field with trace logs on
+- **THEN** no log line holds that text
+
+### Requirement: MRP messages during Siri are logged without content
+Without the feature `sensitive-logs`, the MRP `debug` line for each message sent or received during
+Siri SHALL hold only the message type, its name, the time since Siri started and, for a received
+message, the error. Voice packets SHALL NOT get this line; only the first voice packet SHALL get a
+`debug` line, with the time and the audio length.
+
+#### Scenario: Message received during Siri
+- **WHEN** the device sends an MRP message while Siri is active and debug logs are on
+- **THEN** the log line holds the message type, its name, the time since Siri started and the error, and no message fields
+
+### Requirement: PINs and credential keys are never logged
+The PIN and the credentials, in text, hex or byte string form, SHALL NOT be in any log line, also
+with the feature `sensitive-logs`.
+
+#### Scenario: Pairing with sensitive logs
+- **WHEN** a caller pairs and connects with `sensitive-logs` on and trace logs on
+- **THEN** no log line holds the PIN or the secret key of the credentials
+
+### Requirement: The sensitive-logs feature adds full messages
+With the feature `sensitive-logs`, the library SHALL also log each full received message at
+`trace`, and the fields of MRP messages sent and received during Siri at `debug`, without the
+audio. The feature is for tests and debugging only, because these logs can hold personal data.
+
+#### Scenario: A received Companion message
+- **WHEN** `sensitive-logs` is on and the device sends a Companion message
+- **THEN** a `trace` line holds the whole decoded message
+
+### Requirement: Debug of the connection buffers shows lengths only
+`Debug` of the Companion connection state, the AirPlay channel and the AirPlay data stream SHALL
+show only buffer lengths, flags, counters and limits, because their buffers can hold plain text.
+`Debug` of a `ButtonHold` SHALL show the button, not the client.
+
+#### Scenario: Debug of a connection with buffered data
+- **WHEN** a caller formats the Companion connection state with `{:?}` while its buffers hold a message
+- **THEN** the output shows the buffer lengths and not the message bytes
+
+### Requirement: Field dumps are bounded
+The field text of an MRP message for logs (`ratv_mrp::Fields`) SHALL show messages nested deeper
+than 8 levels as bytes, stop with `...` after 256 fields and plist items, show strings longer
+than 128 bytes, and protobuf bytes that are not short text, a binary plist or a valid message, as
+their length only, and show data that is not valid protobuf as `invalid(<length>)`.
+
+#### Scenario: A plist string of 300 bytes
+- **WHEN** a field holds a binary plist with a 300-byte string
+- **THEN** the field text shows `string(300)` for it

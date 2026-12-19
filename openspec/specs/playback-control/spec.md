@@ -1,0 +1,332 @@
+# playback-control Specification
+
+## Purpose
+
+Lets a caller control playback in the app that plays on the Apple TV, and makes each call follow the
+commands that this app says it supports, so a call does not do something else in the app. Which
+protocol each call needs, and the error without it, is in `apple-tv-handle`.
+
+## Requirements
+
+### Requirement: Playback calls follow the app's command list
+`next`, `previous`, `end_fast_forward` and `end_rewind` SHALL use MRP when the app's MRP command
+list has the command or the list is not known. When the list lacks the command, they SHALL use the
+Companion media control. When only one of the two protocols is open, they SHALL use the open one.
+`end_fast_forward` and `end_rewind` SHALL check the list for the begin command of their direction
+(`BeginFastForward` or `BeginRewind`) and send the end command.
+
+#### Scenario: Command not listed
+- **WHEN** both protocols are open and the app's command list does not have `NextTrack`
+- **THEN** `next` sends the Companion media control `_mcc` 3 and no MRP command
+
+#### Scenario: Command listed
+- **WHEN** both protocols are open and the app's command list has `NextTrack`
+- **THEN** `next` sends the MRP command `NextTrack`
+
+#### Scenario: End checks the begin command
+- **WHEN** both protocols are open, the last `begin_fast_forward` started, and the app's list has `BeginFastForward` but not `EndFastForward`
+- **THEN** `end_fast_forward` sends the MRP command `EndFastForward`
+
+### Requirement: Other playback calls check their own rules first
+`skip`, `begin_fast_forward` and `begin_rewind` SHALL follow the command list rule after their own
+checks: `skip` can seek instead, and the begin calls can skip instead. `play` and `pause` SHALL
+follow the command list rule only when the app lists the command or the list is not known. When the
+list lacks `Play` or `Pause`, they SHALL NOT use the Companion media control. `play_pause` and
+`stop` have their own rules below.
+
+#### Scenario: Play not listed
+- **WHEN** both protocols are open, the app's list has neither `Play` nor `TogglePlayPause`, and the device is paused
+- **THEN** `play` presses the `PlayPause` key and sends no Companion media control `_mcc` 1
+
+### Requirement: Calls wait for the command list after connect
+Right after the MRP connect, each call that checks the command list SHALL first wait until the MRP
+value has a command list that is not empty, at most until `ClientOptions::state_wait` after the end
+of the MRP connect. `Duration::ZERO` SHALL never wait; the default is in `connection-lifecycle`. A
+handle from `from_clients` SHALL count from the end of `mrp::Client::connect`.
+
+#### Scenario: List arrives late
+- **WHEN** a playback call is made 0.1 s after the MRP connect and the command list arrives 0.3 s after the connect
+- **THEN** the call waits for the list and then checks it
+
+#### Scenario: Old client
+- **WHEN** `from_clients` gets an MRP client that connected 2 s ago and `state_wait` is 1 s
+- **THEN** playback calls do not wait
+
+### Requirement: A caller can wait for the command list
+`AppleTv::wait_for_state` SHALL wait until the command list in `now_playing` is not empty, at most
+until `state_wait` after the MRP connect. It SHALL return at once without open MRP or when that time
+is over, and when the receiver closes. If MRP closes while Companion is open, it SHALL wait until
+the time is over. The list can stay empty, for example when nothing plays.
+
+#### Scenario: No MRP
+- **WHEN** MRP is not open and the caller calls `wait_for_state`
+- **THEN** the call returns at once
+
+### Requirement: The calls check the MRP list
+The playback calls SHALL check the command list of the MRP value. `now_playing` has the same list,
+but it is empty when nothing plays after Home (see `merged-now-playing`). A caller should call
+`wait_for_state` before it checks the list itself, so that the check and the call use the same list.
+The calls of `mrp::Client` SHALL NOT wait for the list.
+
+#### Scenario: Check before a call
+- **WHEN** the caller calls `wait_for_state`, then checks `NowPlaying::accepts_rate(1.5)` on the MRP value, and then calls `set_playback_rate(1.5)`
+- **THEN** the call uses the same list as the check
+
+### Requirement: Companion is used after a 404 while the list is unknown
+When the command list is not known and the app answers an MRP playback command with handler
+status 404, the call SHALL send the Companion media control for the same action if Companion is
+open. For `play_pause`, that is the `PlayPause` key.
+
+#### Scenario: App without a handler
+- **WHEN** the list is not known, Companion is open, and the app answers MRP `Play` with handler status 404
+- **THEN** `play` sends the Companion media control `_mcc` 1
+
+### Requirement: Skip, fast forward and rewind check the list again after a 404
+The list may arrive while a call waits for the answer. After a 404 while the list was not known,
+`skip` SHALL check the list again and seek when the app now cannot skip but can seek. Otherwise it
+SHALL use Companion when Companion is open, and else return the error. After any 404, also when the
+list was known, `begin_fast_forward` and `begin_rewind` SHALL check the skip rule again and skip
+when it applies.
+
+#### Scenario: List arrives during a skip
+- **WHEN** the list is not known, Companion is open, the app answers MRP `SkipForward` with handler status 404, and the list that arrived meanwhile has `SeekToPlaybackPosition` but not `SkipForward`, with the position at 100 s
+- **THEN** `skip(30.0)` seeks to 130 s and sends no Companion media control
+
+### Requirement: Play and pause without a listed command
+When the app's list does not have `Play`, `play` SHALL send nothing if the device plays, and else
+toggle. When the list does not have `Pause`, `pause` SHALL send nothing if the device is paused or
+stopped, and else toggle. A toggle SHALL be the MRP command `TogglePlayPause` if the app lists it,
+else the `PlayPause` key. The state SHALL be the merged state.
+
+#### Scenario: Already playing
+- **WHEN** the app's list does not have `Play` and the merged state is `Playing`
+- **THEN** `play` returns `Ok` and sends nothing
+
+### Requirement: Play/pause uses the listed command
+`play_pause` SHALL send the MRP command `TogglePlayPause` when the app lists it or the list is not
+known, and the Companion `PlayPause` key when Companion is chosen. When the list lacks
+`TogglePlayPause`, it SHALL send MRP `Pause` if the device plays and the app lists `Pause`, MRP
+`Play` if it does not play and the app lists `Play`, and else the `PlayPause` key.
+
+#### Scenario: Toggle not listed
+- **WHEN** the app lists `Play` and `Pause` but not `TogglePlayPause`, and the device is paused
+- **THEN** `play_pause` sends the MRP command `Play`
+
+### Requirement: Play/pause in the screensaver wakes the device
+When Companion is open and `last_power_state` is `Screensaver`, `play_pause` SHALL press `Menu` over
+Companion and not toggle. It SHALL then wait as `wait_for_state` does, and call `play` if the state
+is `Paused`. Otherwise it SHALL send only `Menu`, also when the device sends no now playing data;
+when nothing plays, the wait lasts until the end of `state_wait`. From the start of the wake,
+`last_power_state` SHALL read `Awake` until the device sends a state.
+
+#### Scenario: Paused video in the screensaver
+- **WHEN** the device shows the screensaver over a paused item and the caller calls `play_pause`
+- **THEN** `Menu` is pressed, and after the state arrives, playback is resumed as `play` does
+
+#### Scenario: Advertisement in the TV app
+- **WHEN** the device shows the screensaver while the TV app plays an advertisement before a show, and the device sends no now playing data
+- **THEN** `play_pause` only presses `Menu` and does not resume playback
+
+#### Scenario: Calls at the same time
+- **WHEN** two `play_pause` calls start at the same time in the screensaver
+- **THEN** one presses `Menu` and the other toggles
+
+### Requirement: A failed wake gives the screensaver state back
+If `Menu` fails, or the future of `play_pause` is dropped before `Menu` is answered,
+`last_power_state` SHALL be `Screensaver` again, unless the device sent a state since. Then a later
+call SHALL press `Menu` again. If the device sent the screensaver state again during the failed
+wake, a later call SHALL also press `Menu` again.
+
+#### Scenario: Menu fails
+- **WHEN** the `Menu` press of a wake fails and the device sent no state
+- **THEN** `last_power_state` is `Screensaver` and the next `play_pause` presses `Menu`
+
+### Requirement: Stop falls back to pause
+`stop` SHALL send the MRP command `Stop`; Companion has no stop command. When the app's list lacks
+`Stop`, it SHALL call `pause` instead. When the list was not known, the app answered with handler
+status 404, and the list that arrived meanwhile lacks `Stop`, it SHALL also call `pause`.
+
+#### Scenario: Stop not listed
+- **WHEN** the app's list does not have `Stop`
+- **THEN** `stop` pauses as `pause` does
+
+### Requirement: Seek needs a finite position
+`seek(position)` SHALL send the MRP command `SeekToPlaybackPosition` with the position in seconds. A
+position that is not finite SHALL fail with `Error::InvalidArgument(Argument::Position)` and send
+nothing. `mrp::Client::seek` SHALL check the position in the same way.
+
+#### Scenario: NaN position
+- **WHEN** the caller calls `seek(f64::NAN)`
+- **THEN** the call fails with `Error::InvalidArgument(Argument::Position)` and nothing is sent
+
+### Requirement: Skip forward or back
+`skip(seconds)` SHALL send `SkipForward`, or `SkipBackward` for a negative value, with the amount as
+a 32-bit float, or the Companion media control `_mcc` 7 with `_skpS`. A value that is not finite as
+a 32-bit float SHALL fail with `Error::InvalidArgument(Argument::Seconds)` and send nothing.
+`mrp::Client::skip` SHALL check the value in the same way.
+
+#### Scenario: Value too large
+- **WHEN** the caller calls `skip(1e300)`
+- **THEN** the call fails with `Error::InvalidArgument(Argument::Seconds)`
+
+### Requirement: Skip seeks when the app cannot skip
+When the app's list lacks the skip command but has `SeekToPlaybackPosition`, and the position is
+known, `skip` SHALL seek to the position plus the seconds, at least 0.
+
+#### Scenario: App only seeks
+- **WHEN** the app lists `SeekToPlaybackPosition` but not `SkipForward`, and the position is 100 s
+- **THEN** `skip(30.0)` seeks to 130 s
+
+### Requirement: Fast forward and rewind skip for some apps
+`begin_fast_forward` and `begin_rewind` SHALL skip instead when the app lists the skip command of
+that direction and either lacks the begin command or is in `ClientOptions::skip_only_apps`. The
+default list is in `connection-lifecycle`. The skip SHALL use the app's skip interval of that
+direction, see `mrp-now-playing`.
+
+#### Scenario: App in the list
+- **WHEN** the app `com.disney.disneyplus` lists `BeginFastForward` and `SkipForward` with an interval of 15 s
+- **THEN** `begin_fast_forward` skips 15 s forward and sends no `BeginFastForward`
+
+#### Scenario: App that scrubs
+- **WHEN** an app not in the list lists `BeginRewind`
+- **THEN** `begin_rewind` sends `BeginRewind`
+
+### Requirement: End of fast forward and rewind matches the begin
+`end_fast_forward` and `end_rewind` SHALL return `Ok` and send nothing when the last begin of that
+direction skipped, also when the connection closed since. After a begin that started, they SHALL
+send the end command. When the last begin is not known, they SHALL check the skip rule again and
+send the end command only if it does not apply.
+
+#### Scenario: Begin skipped
+- **WHEN** `begin_fast_forward` skipped and then the caller calls `end_fast_forward`
+- **THEN** the call returns `Ok` and sends nothing
+
+### Requirement: Clones of a handle share the last begin
+The state of the last begin SHALL be shared by all clones of a handle, so an end call on one clone
+acts on the begin of another clone. A handle from `connect_missing` SHALL keep this state, unless it
+opened a new MRP connection. A caller should not call the begin and the end of one direction at the
+same time.
+
+#### Scenario: End on a clone
+- **WHEN** `begin_rewind` skipped on a handle and the caller calls `end_rewind` on a clone of that handle
+- **THEN** the call returns `Ok` and sends nothing
+
+### Requirement: Shuffle and repeat need a listed command
+`set_shuffle`, `set_repeat`, `cycle_shuffle` and `cycle_repeat` SHALL fail with `Error::NotListed`
+with the command and send nothing when the app sent a command list without the command of the call:
+`ChangeShuffleMode`, `ChangeRepeatMode`, `AdvanceShuffleMode` or `AdvanceRepeatMode`. Without a
+command list, they SHALL send the command. `mrp::Client::set_shuffle` and `set_repeat` SHALL send
+the command without a check.
+
+#### Scenario: Repeat not listed
+- **WHEN** the app's list does not have `ChangeRepeatMode`
+- **THEN** `set_repeat` fails with `Error::NotListed(Command::ChangeRepeatMode)` and nothing is sent
+
+### Requirement: Only listed playback rates are sent
+For `set_playback_rate(rate)`, a rate that is not finite SHALL fail with
+`Error::InvalidArgument(Argument::Rate)`. A rate that the app does not accept SHALL fail with
+`Error::NotListed(Command::ChangePlaybackRate)`, also without a command list. Neither SHALL be sent.
+Otherwise the call SHALL send the listed rate that `mrp-now-playing` gives for the rate. A caller
+should use `play` to get back to normal speed after a scan.
+
+#### Scenario: Scan rates only
+- **WHEN** the app lists `ChangePlaybackRate` with only the rates 8.0 and 24.0, and the caller asks for 1.5
+- **THEN** the call fails with `Error::NotListed(Command::ChangePlaybackRate)` and nothing is sent
+
+### Requirement: The MRP client checks the rate in the same way
+`mrp::Client::set_playback_rate` SHALL follow the rules of `set_playback_rate`. On a closed
+connection it SHALL fail with `Error::Closed` after the argument check, not with `Error::NotListed`
+from the last list.
+
+#### Scenario: Closed connection
+- **WHEN** the MRP connection has closed and its last list does not accept the rate 1.5
+- **THEN** `mrp::Client::set_playback_rate(1.5)` fails with `Error::Closed`
+
+### Requirement: Chapter calls use the command or a seek
+`next_chapter` and `previous_chapter` SHALL send the chapter command when the app lists it, else
+seek to a chapter start, as the chapter jump of `mrp-now-playing` gives for the MRP value. They
+SHALL fail with `Error::NoChapter` when there is no jump, and with `Error::Closed` when MRP is
+closed. A check on `AppleTv::now_playing` can differ from the MRP value: its position can change a
+bit sooner, and it is empty when nothing plays after Home.
+
+#### Scenario: Chapters without the command
+- **WHEN** the app does not list `NextChapter`, the chapters start at 0, 60 and 120 s, and the position is 70 s
+- **THEN** `next_chapter` seeks to 120 s
+
+### Requirement: Language calls
+`enable_language` and `disable_language` SHALL send `EnableLanguageOption` or
+`DisableLanguageOption` with the option. `disable_subtitles` SHALL turn off the current subtitle
+option when it is known and not automatic, and else send `DisableLanguageOption` with only the
+subtitle type.
+
+#### Scenario: Automatic subtitles
+- **WHEN** the current subtitle option is automatic and the caller calls `disable_subtitles`
+- **THEN** the device gets `DisableLanguageOption` with only the subtitle type
+
+### Requirement: Rating, like and dislike
+`set_rating` SHALL send `RateTrack` with the rating, and a rating that is not finite SHALL fail with
+`Error::InvalidArgument(Argument::Rating)`. `set_liked` and `set_disliked` SHALL send `LikeTrack` or
+`DislikeTrack`, with the option `negative` set to remove the like or dislike.
+
+#### Scenario: Remove a like
+- **WHEN** the caller calls `set_liked(false)`
+- **THEN** the device gets `LikeTrack` with `negative` true
+
+### Requirement: Play an item of the queue
+`play_queue_item(index)` SHALL send `PlayItemInPlaybackQueue` with the queue offset `index + 1`,
+limited to the largest 32-bit integer.
+
+#### Scenario: First item of the queue
+- **WHEN** the caller calls `play_queue_item(0)`
+- **THEN** the device gets `PlayItemInPlaybackQueue` with offset 1
+
+### Requirement: MRP command results become errors
+An MRP playback command SHALL wait for the device's answer. An answer with a send error or a handler
+status that is not 0 SHALL fail with `Error::CommandFailed` with both values. An answer without a
+command result SHALL count as success.
+
+#### Scenario: Command refused
+- **WHEN** a caller calls `mrp::Client::command(Command::Pause)` and the app answers with handler status 404
+- **THEN** the call fails with `Error::CommandFailed` with `handler_status` 404
+
+### Requirement: Companion media control
+`companion::Client::media` SHALL send `_mcc` with the code of the command:
+`Play` 1, `Pause` 2, `NextTrack` 3, `PreviousTrack` 4, `GetVolume` 5, `SetVolume` 6 (value in
+`_vol`), `SkipBy` 7 (value in `_skpS`),
+`FastForwardBegin` 8, `FastForwardEnd` 9, `RewindBegin` 10, `RewindEnd` 11 and
+`GetCaptionSettings` 12.
+
+#### Scenario: Next track
+- **WHEN** the caller calls `media(MediaControl::NextTrack)`
+- **THEN** the device gets `_mcc` 3
+
+### Requirement: The Companion media control checks its values
+`companion::Client::media` SHALL fail with `Error::InvalidArgument` and send nothing for a `SkipBy`
+value that is not finite and for a `SetVolume` value of NaN. A `SetVolume` value SHALL be limited as
+`volume-and-outputs` says. The message type `MediaControl` of `ratv-companion` SHALL send each value
+as is.
+
+#### Scenario: Skip by NaN
+- **WHEN** the caller calls `media(MediaControl::SkipBy(f64::NAN))`
+- **THEN** the call fails with `Error::InvalidArgument(Argument::Seconds)` and nothing is sent
+
+### Requirement: MRP command messages do not check values
+The `ratv-mrp` command builders `seek`, `skip`, `playback_rate` and `rate_track` SHALL NOT check the
+value, so a caller should check the value first; `seek`, `playback_rate` and `rate_track` SHALL put
+it into the message as is. `command` SHALL build a command without options. `skip` SHALL build
+`SkipBackward` for a negative value and `SkipForward` else, also for NaN, with the absolute value as
+the interval.
+
+#### Scenario: Skip back
+- **WHEN** a caller builds `skip(-10.0)`
+- **THEN** the message has the command `SkipBackward` with the interval 10.0
+
+### Requirement: MRP command messages with options
+`like_track` and `dislike_track` of `ratv-mrp` SHALL set the option `negative` to remove the like or
+dislike. `disable_subtitles` SHALL build `DisableLanguageOption` with only the subtitle type; the
+device may then show another subtitle. `play_queue_offset` SHALL build the queue offset, where 1 is
+the next item, and no content item id, because Music rejects the content item id.
+
+#### Scenario: Next queue item
+- **WHEN** a caller builds `play_queue_offset(1)`
+- **THEN** the message has the command `PlayItemInPlaybackQueue` with the queue offset 1 and no content item id

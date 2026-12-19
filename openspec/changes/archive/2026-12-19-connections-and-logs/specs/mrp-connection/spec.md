@@ -1,0 +1,249 @@
+# Spec Delta
+
+## Purpose
+
+Carries Media Remote Protocol (MRP) messages between the library and an Apple TV over AirPlay 2:
+the control, event and data connections, the connect steps, keep-alive, requests and the message
+stream.
+
+## ADDED Requirements
+
+### Requirement: Connect sets up three AirPlay connections
+`mrp::Client::connect` SHALL connect to the AirPlay port and run HAP pair verify on this control
+connection. Then it SHALL send SETUP for the event connection, open the event connection on the
+port of the answer, send RECORD and SETUP of the data stream together, and open the data connection
+on the port of the answer. After pair verify, all three connections SHALL be encrypted with keys
+from the pair-verify secret. Each RTSP and HTTP request SHALL carry the `User-Agent` header
+`AirPlay/550.10`.
+
+#### Scenario: A device that answers every step
+- **WHEN** `connect` is called with valid credentials
+- **THEN** the library holds an open control, event and data connection to the device
+
+### Requirement: Connect checks each control answer
+During connect, a pair-verify, SETUP or RECORD answer with a status other than 200 SHALL fail the
+connect with `Error::Airplay(Status)` with that status. A SETUP answer without the port SHALL fail
+it with `Error::Airplay(MissingField)`.
+
+#### Scenario: RECORD is refused
+- **WHEN** the device answers RECORD with status 500
+- **THEN** `connect` fails with `Error::Airplay(Status(500))`
+
+### Requirement: Connect ends with the device info
+After the data connection is open, the library SHALL send `DEVICE_INFO` as the first MRP message,
+with an identifier, and SHALL wait for the device info of the device before it sends any other MRP
+message. Messages that come in the same read as the device info SHALL be applied, not dropped.
+`connect` SHALL return after the device info came.
+
+#### Scenario: Now playing data in the same read
+- **WHEN** the device sends its device info and a now playing update in one read
+- **THEN** `connect` returns and the update is not lost
+
+### Requirement: Start messages are not awaited
+After the device info, the library SHALL send `SET_CONNECTION_STATE_MESSAGE`,
+`CLIENT_UPDATES_CONFIG_MESSAGE`, `GET_KEYBOARD_SESSION_MESSAGE` and, when the device info names an
+output device, the volume, mute and volume capability queries for it. Each of them SHALL have an
+identifier, except `SET_CONNECTION_STATE_MESSAGE`. `connect` SHALL NOT wait for their answers.
+
+#### Scenario: A device that answers late
+- **WHEN** the device answers `CLIENT_UPDATES_CONFIG_MESSAGE` only after 2 s
+- **THEN** `connect` has already returned a connected client
+
+### Requirement: Event requests are answered with 200
+Every request that the device sends on the event connection SHALL be answered with an empty `200 OK`
+response with `Content-Length: 0`, `Audio-Latency: 0` and the `CSeq` and `Server` headers of the
+request, also while connect waits for an answer on the control connection.
+
+#### Scenario: The device sends an event before it answers RECORD
+- **WHEN** the device sends a request on the event connection before it answers RECORD
+- **THEN** the library answers it with 200 and then reads the RECORD answer
+
+### Requirement: The data stream carries length-prefixed MRP messages
+Each data stream message SHALL have a 32-byte header with its total size, its type (`sync` or
+`rply`) and a sequence number. The library SHALL answer each `sync` with an empty `rply` with the
+same sequence number and skip each `rply`. A message of any other type SHALL be read like a
+`sync` message, with no reply. A payload SHALL be a binary plist `{params: {data: ...}}`, where
+`data` holds MRP messages, each prefixed with its length as a varint.
+
+#### Scenario: A sync message from the device
+- **WHEN** the device sends a `sync` message with sequence number 7
+- **THEN** the library sends a `rply` message with sequence number 7 and reads the MRP messages of the payload
+
+### Requirement: Data stream send skips empty input and panics above u32::MAX
+`DataStream::send` SHALL send nothing when its input is empty. It SHALL panic when the message with
+its header and plist is larger than `u32::MAX` bytes.
+
+#### Scenario: Empty input
+- **WHEN** a caller calls `DataStream::send` with an empty slice
+- **THEN** nothing is queued and the sequence number does not change
+
+### Requirement: Data stream messages are limited to 4 MiB
+A data stream message whose header gives a size below 32 bytes or above 4 MiB SHALL end the
+connection, and `closed` SHALL return `Error::Airplay(TooLarge)` with that size.
+
+#### Scenario: A size of 5 MiB
+- **WHEN** the device sends a data stream header with a size of 5 MiB
+- **THEN** the connection closes and `closed` returns `Error::Airplay(TooLarge(5242880))`
+
+### Requirement: HTTP messages have size limits and can come in parts
+The library SHALL read an HTTP or RTSP message from the device in any number of parts.
+`http::Message::parse` SHALL leave the buffer unchanged while the message is not complete. A message
+head above 16 KiB SHALL fail with `Error::Airplay(HeadTooLarge)`. A `Content-Length` above 1 MiB
+SHALL fail with `Error::Airplay(TooLarge)`. Header names SHALL be compared without case. A written
+request or response SHALL have a `Content-Length` header when its body is not empty.
+
+#### Scenario: A head in one-byte parts
+- **WHEN** the device sends a valid response one byte at a time
+- **THEN** the library reads the same response as when it comes in one piece
+
+### Requirement: AirPlay frames carry at most 1024 bytes
+After pair verify, each AirPlay connection SHALL send its data in frames: a 2-byte little-endian
+length, the encrypted data and a 16-byte tag, with the length as additional data. A sent frame
+SHALL carry at most 1024 bytes of plain data (`BLOCK_LEN`); a received frame can have any 16-bit
+length. The cipher and its counters are in `hap-pairing`.
+
+#### Scenario: A long message
+- **WHEN** the library sends a data stream message of 3000 bytes
+- **THEN** the device receives it in three frames of 1024, 1024 and 952 bytes of plain data
+
+### Requirement: Each AirPlay connection has its own keys
+The keys of each AirPlay connection SHALL be made from the pair-verify secret with HKDF-SHA512, with
+its own salt and key names. On the event connection, the client SHALL write with the `Read` key and
+read with the `Write` key, the opposite of the control connection. The data stream salt SHALL end
+with the seed of its SETUP in decimal. A seed above `i64::MAX` SHALL be sent in the SETUP as a
+negative 8-byte plist integer, while the salt SHALL use its unsigned decimal form.
+
+#### Scenario: The largest seed
+- **WHEN** the data stream SETUP uses the seed `u64::MAX`
+- **THEN** the SETUP holds the plist integer -1 and the salt ends with `18446744073709551615`
+
+### Requirement: A test can act as the AirPlay device
+`ratv_airplay::keys::Side::Device` SHALL give the keys of the device side, so that a test can act
+as the device.
+
+#### Scenario: A fake device reads a message
+- **WHEN** a fake device makes its keys with `Side::Device` from the same pair-verify secret
+- **THEN** it reads each encrypted message that the client sends
+
+### Requirement: The AirPlay connections do no I/O
+`ratv_airplay::Channel` and `ratv_airplay::DataStream` SHALL do no I/O: the caller SHALL pass the
+received bytes in and write the bytes from `take_transmit` itself.
+
+#### Scenario: Bytes in and out
+- **WHEN** a caller puts a received message into the receive buffer of a channel
+- **THEN** `poll_message` returns it, and the channel opened no socket
+
+### Requirement: Feedback requests find a dead connection
+The library SHALL send `POST /feedback` on the control connection every 2 s, with no burst after a
+long write. When a feedback tick finds that the first feedback request sent after the last control
+data is more than 10 s old, the connection SHALL close and `closed` SHALL return
+`Error::NoAnswer("feedback")`. Control data that waits unread SHALL be read before this check.
+
+#### Scenario: The device stops answering feedback
+- **WHEN** the device stops sending data on the control connection
+- **THEN** within about 14 s `closed` returns `Error::NoAnswer("feedback")`
+
+### Requirement: Close sends TEARDOWN
+`mrp::Client::close` and the drop of the last clone SHALL send the rest of the outbox, then an RTSP
+TEARDOWN on the control connection, then close the control, event and data connections at the same
+time. TEARDOWN and the close SHALL take at most 1 s together. How a connection that ends with an
+error closes is in `connection-lifecycle`.
+
+#### Scenario: Close after a button press
+- **WHEN** a caller presses a button and then calls `close`
+- **THEN** the device receives the button message before TEARDOWN, and then all three connections close
+
+### Requirement: Requests match answers by identifier
+`mrp::Client::request` SHALL send any `Payload` with a numeric identifier and return the first
+received message (`Envelope`) with the same identifier. An answer with an error code that is
+not 0 SHALL fail with `Error::Mrp(ratv_mrp::Error::Device { code, description })`; `ErrorCodes`
+names the known codes (see `error-model`).
+
+#### Scenario: An error answer
+- **WHEN** the device answers a request with error code 35 (`CouldNotFindNowPlayingClient`)
+- **THEN** the call fails with `Error::Mrp(Device { code: 35, .. })`
+
+### Requirement: Messages can be sent without a wait
+`mrp::Client::send` SHALL queue any `Payload` without an identifier. `Ok` SHALL only mean that the
+message was queued. It SHALL fail with `Error::Closed` or `Error::QueueFull`, and then nothing is
+sent. The `mrp` module SHALL re-export `Payload`, `proto` and `Envelope`, so own messages need only
+the `ratv` crate.
+
+#### Scenario: An own message
+- **WHEN** a caller calls `send` with a message from `proto` on a connected client
+- **THEN** the call returns `Ok` and the device receives the message without an identifier
+
+### Requirement: All received messages go to a broadcast channel
+`mrp::Client::messages` SHALL return a receiver of each MRP message that the task publishes after
+the receiver was made. Messages that come with the device info during connect SHALL update the state
+but SHALL NOT be published. The channel SHALL hold 64 messages; a receiver that reads too slowly
+SHALL get `RecvError::Lagged`. Each message SHALL be published after the now playing and volume
+values were updated from it, except the first now playing value, which waits as `mrp-now-playing`
+says.
+
+#### Scenario: A volume change
+- **WHEN** the device sends `VOLUME_DID_CHANGE_MESSAGE`
+- **THEN** a receiver gets the message, and `volume()` already has the new level when it does
+
+### Requirement: A kept message keeps its read buffer
+An `Envelope` SHALL share memory with the read buffer it came from, so each kept `Envelope` and each
+unread message keeps that memory in use.
+
+#### Scenario: A kept message
+- **WHEN** a receiver keeps one `Envelope` from a read
+- **THEN** the read buffer of that read stays in use until the `Envelope` is dropped
+
+### Requirement: An invalid MRP header ends the connection
+An MRP message in the data stream whose length prefix or `ProtocolMessage` header cannot be decoded
+(a length past the end of the data, an unsupported wire type, a header string that is not UTF-8)
+SHALL end the connection, and `closed` SHALL return `Error::Mrp` with the decode error.
+
+#### Scenario: A truncated message
+- **WHEN** the data stream holds an MRP message whose length prefix is larger than the data
+- **THEN** the connection closes and `closed` returns `Error::Mrp(Truncated)`
+
+### Requirement: An invalid MRP payload does not end the connection
+A message with a valid header and a payload that cannot be decoded SHALL NOT change the now playing
+or volume state. When it is a now playing or volume message, the library SHALL log it at `debug`.
+The library SHALL still publish the message to `messages` and keep the connection open. During
+connect, a device info payload that cannot be decoded SHALL fail `connect`.
+
+#### Scenario: A now playing message with an invalid payload
+- **WHEN** the device sends a `SET_STATE_MESSAGE` with a valid header and a payload that is not valid protobuf
+- **THEN** the library logs it at `debug`, the now playing value does not change, and the connection stays open
+
+### Requirement: The device info of the connect stays readable
+`mrp::Client::device_info` SHALL return the device info that the device sent during connect,
+including fields 59 (`airPlayServerConnectionInfo`), 60 (`airPlayBidirectionalAudioSessionID`)
+and 61 (`homeKitUserIdentifiers`) that tvOS 27.3 sends.
+
+#### Scenario: A device on tvOS 27.3
+- **WHEN** the device info holds fields 59, 60 and 61
+- **THEN** `device_info()` returns them in the matching fields
+
+### Requirement: Every MRP message type is a typed payload
+Each message of the `proto` module that is a payload of `ProtocolMessage` SHALL implement `Payload`
+with its field number and its message type, so it can be sent with `request` or `send` and read with
+`Envelope::payload`. `Envelope::decode` SHALL NOT copy: header strings and the payload SHALL be
+slices of the input. `ratv_mrp::frames` SHALL split length-prefixed messages and stop after the
+first error.
+
+#### Scenario: Decode an answer
+- **WHEN** a caller gets an `Envelope` that holds a `SetStateMessage`
+- **THEN** `envelope.payload::<proto::SetStateMessage>()` returns it, and asking for another type fails with `UnexpectedPayload`
+
+### Requirement: An IPv6 zone is kept for all connections
+When the AirPlay address is an IPv6 address with a zone (scope id), the event and data connections
+SHALL use the same zone. The session URL of RTSP requests SHALL put an IPv6 address in brackets.
+
+#### Scenario: A link-local address
+- **WHEN** `connect` is called with `[fe80::1%4]:7000`
+- **THEN** the event and data connections also go to `fe80::1` with zone 4
+
+### Requirement: The MRP text input message
+`ratv_mrp::messages::text_input` SHALL build a `TextInputMessage` with the text and the action. The
+`ratv` crate does not use it, and it is not tested on a device.
+
+#### Scenario: Set a text
+- **WHEN** a caller builds `text_input("abc", Set)`
+- **THEN** the message holds the text `abc` and the action `Set`

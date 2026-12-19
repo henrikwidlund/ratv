@@ -1,0 +1,243 @@
+# quality-gates Specification
+
+## Purpose
+
+Defines the checks that every change must pass before it is merged, and the test rules that keep
+those checks reliable: the CI jobs, the lints, the feature loop, generated code, fuzzing,
+allocation tests, wait limits, the log check and the fake devices.
+
+## Requirements
+
+### Requirement: CI runs on every change with warnings as errors
+The CI workflow SHALL run on each push to `main` and on each pull request, with
+`RUSTFLAGS="-D warnings"`. A newer push to a pull request SHALL cancel the older run of that pull
+request; runs on `main` SHALL NOT be canceled.
+
+#### Scenario: Compiler warning
+- **WHEN** a pull request adds code that gives a compiler or clippy warning
+- **THEN** the CI run fails
+
+### Requirement: Format, lint and docs job
+The CI workflow SHALL check the format of the workspace, run clippy on the workspace with all
+targets and all features, and build the docs of the workspace with all features and
+`RUSTDOCFLAGS="-D warnings"`.
+
+#### Scenario: Broken doc link
+- **WHEN** a doc comment links to an item that does not exist
+- **THEN** the docs step fails
+
+### Requirement: Generated MRP code matches the proto files
+The CI workflow SHALL run `proto-gen` and SHALL fail when the generated MRP message code in the
+repository differs from its output. How the code is made is recorded in ADR 0013.
+
+#### Scenario: Edited proto file
+- **WHEN** a pull request changes a `.proto` file but not the generated code
+- **THEN** the generated code step fails
+
+### Requirement: Checks for each feature set
+For each of the feature sets "" (none), `companion`, `mrp`, `discovery`, `companion,mrp`,
+`mrp,opus` and `companion,mrp,discovery`, CI SHALL run on `ratv` with no default features: clippy
+with all targets, a check without dev-dependencies, the doc tests, and the docs with
+`RUSTDOCFLAGS="-D warnings"`.
+
+#### Scenario: Code unused under one feature
+- **WHEN** a function is used only when `companion` is on but is built with `mrp` alone
+- **THEN** the run for the feature set `mrp` fails with a dead code warning
+
+#### Scenario: Doc link to another feature
+- **WHEN** a doc comment of an `mrp` item links to an item of `companion`
+- **THEN** the docs run for the feature set `mrp` fails
+
+### Requirement: Tests on four platforms
+CI SHALL run the tests of the workspace with all features and `--no-fail-fast` on Linux x64,
+Linux arm64, Windows x64 and Windows arm64. On Linux x64 it SHALL also run the tests of `ratv`
+with the default features.
+
+#### Scenario: Failure on one platform
+- **WHEN** a test fails only on Windows arm64
+- **THEN** the other platforms still run to the end and the CI run fails
+
+### Requirement: Minimum Rust version and embedded build
+CI SHALL check the workspace with all targets and all features using the Rust version in
+`rust-version` of the root manifest. CI SHALL build `ratv` with the `embedded` profile for
+`aarch64-unknown-linux-gnu`.
+
+#### Scenario: Newer standard library function
+- **WHEN** a change uses a standard library function that is newer than Rust 1.100
+- **THEN** the minimum Rust version job fails
+
+### Requirement: Fuzz crate checks
+CI SHALL check the format of the fuzz crate and run clippy on it with all targets, on the stable
+toolchain, without running the fuzz targets.
+
+#### Scenario: Fuzz target does not compile
+- **WHEN** a change to a protocol crate breaks a fuzz target
+- **THEN** the fuzz crate job fails
+
+### Requirement: Line coverage of at least 90 percent
+CI SHALL measure the line coverage of the workspace tests with all features and SHALL fail when
+it is below 90 %. The generated MRP message module and the tools SHALL NOT count.
+
+#### Scenario: Untested code
+- **WHEN** a change lowers the line coverage to 89 %
+- **THEN** the coverage job fails
+
+### Requirement: Each job has a time limit
+Each CI job SHALL stop after 30 minutes, except the coverage job, which SHALL stop after 45 minutes,
+and the OpenSpec job, which SHALL stop after 10 minutes. Each job of the release, audit and
+SonarQube workflows SHALL stop after 30 minutes, the job of the OpenSpec version workflow
+after 10 minutes, and the weekly fuzz job after 60 minutes.
+
+#### Scenario: Hanging test
+- **WHEN** a test hangs in the test job
+- **THEN** the job fails after 30 minutes and not at the GitHub default of 6 hours
+
+### Requirement: OpenSpec validation
+CI SHALL validate the open changes and the living specs with the pinned version of the OpenSpec CLI
+and `--strict`, and SHALL fail when one of them is not valid. ADR 0001 records the OpenSpec workflow
+and the pinned version. CI SHALL also check on every pull request that every OpenSpec command
+outside the archived changes names the pinned version. A separate workflow SHALL run the same check
+for changes to the files that usually name the version, and once a week.
+
+#### Scenario: Requirement without a scenario
+- **WHEN** a pull request adds a requirement with no scenario to a spec
+- **THEN** the OpenSpec job fails
+
+#### Scenario: Command without a version
+- **WHEN** a pull request adds an OpenSpec command that names no version to a doc
+- **THEN** the OpenSpec job fails
+
+### Requirement: Workspace lints
+All crates of the workspace, the seven library crates and `proto-gen`, SHALL forbid `unsafe`
+code and non-ASCII identifiers. They SHALL warn on missing docs, unreachable `pub` items, the
+lint group `rust_2018_idioms`, unneeded path qualifiers (`unused_qualifications`), the clippy
+groups `pedantic`, `nursery` and `cargo`, and on `unwrap`, `dbg!`, `todo!`, `unimplemented!`,
+`unreachable!` and `exit`. The fuzz crate is its own workspace and does not use these lints.
+
+#### Scenario: Unwrap in library code
+- **WHEN** library code calls `unwrap` outside a test
+- **THEN** clippy warns and CI fails
+
+### Requirement: Allowed lints
+The lints that the workspace allows SHALL be listed in the root manifest. `unwrap` SHALL be
+allowed in tests. Integration test files and benches MAY allow `clippy::unwrap_used` and
+`clippy::disallowed_methods` at their crate root.
+
+#### Scenario: Unwrap in a test
+- **WHEN** a test calls `unwrap`
+- **THEN** clippy does not warn
+
+### Requirement: Socket calls go through the wrappers with a time limit
+Clippy SHALL reject direct calls to the tokio and standard library TCP connect calls and to the
+tokio write, flush and shutdown calls, and SHALL name the wrapper to use instead.
+
+#### Scenario: Direct write
+- **WHEN** library code calls `write_all` on a tokio stream
+- **THEN** clippy reports it and names `tcp::write_all` as the call to use
+
+### Requirement: Weekly fuzz run
+Each Monday at 04:00 UTC, and on demand, the fuzz workflow SHALL run each fuzz target for 60 s
+on the nightly toolchain with no stored corpus. All targets SHALL run, also after one fails. The
+run SHALL fail when a target fails or when no target is found, and SHALL keep the failing inputs
+for 30 days.
+
+#### Scenario: Crash
+- **WHEN** a fuzz target crashes on an input
+- **THEN** the run runs the other targets, fails, and uploads the input
+
+### Requirement: Fuzz targets for the parsers
+The fuzz crate SHALL have the twelve targets `opack`, `tlv8`, `bplist`, `http`, `companion`,
+`mrp`, `dns`, `txt`, `credentials`, `archive`, `datastream` and `hap`. A change to a parser SHALL
+come with a fuzz target that calls the changed code. The targets `companion`, `datastream` and
+`http` SHALL also feed the input in chunks of changing size and compare the result with a decode
+in one piece. ADR 0006 names a known gap of the `dns` target.
+
+#### Scenario: New parser
+- **WHEN** a pull request adds a parser for a new message type
+- **THEN** it adds a fuzz target and its entry in the fuzz manifest
+
+### Requirement: Allocation tests on hot paths
+The hot paths of `ratv-codec`, `ratv-hap`, `ratv-companion`, `ratv-airplay`, `ratv-mrp`, and the
+now playing code and the Companion message dispatch of `ratv`, SHALL have tests that count heap
+allocations and fail when a change adds one.
+
+#### Scenario: Extra copy
+- **WHEN** a change adds an allocation to the encode of an MRP message into a used buffer
+- **THEN** the allocation test fails
+
+### Requirement: Allocation tests check the effect of each call
+In the allocation tests of the now playing code and the Companion message dispatch of `ratv` and
+of the MRP now playing state, each measured call SHALL also check its effect: a value that differs
+from the value before the call, or, for a call that must change nothing, that nothing changed. So
+a change that skips a code path fails the test.
+
+#### Scenario: Skipped update
+- **WHEN** a change makes a measured now playing update return before it stores the new value
+- **THEN** the allocation test fails, though the number of allocations went down
+
+### Requirement: Benchmarks of the codecs and ciphers
+`ratv-codec`, `ratv-hap`, `ratv-companion` and `ratv-mrp` SHALL have criterion benchmarks for
+their hot paths. CI SHALL check that they compile, through clippy with all targets, but SHALL
+NOT run them.
+
+#### Scenario: Bench run
+- **WHEN** a developer runs `cargo bench -p ratv-codec`
+- **THEN** the OPACK, TLV8 and binary plist benchmarks run
+
+### Requirement: One wait limit for tests
+A test of `ratv` that waits for something that must come SHALL use `WAIT_LIMIT`, 15 s, unless
+it has its own limit, as allowed in "Other limits and waits without a limit are explained". The
+`WAIT_LIMIT` of the unit tests and of the fake devices SHALL be equal, and a test SHALL check that.
+
+#### Scenario: Different limits
+- **WHEN** a change sets the unit test `WAIT_LIMIT` to 10 s and leaves the fakes at 15 s
+- **THEN** the wait limit test fails
+
+### Requirement: Other limits and waits without a limit are explained
+In the test code of `ratv`, a `timeout`, `timeout_at` or `wait_within` call with a limit other
+than `WAIT_LIMIT` SHALL have a `// Own limit: <reason>` comment. A `timeout_at` call always needs
+it. A wait with no limit SHALL have a `// No limit: <reason>` comment. A test SHALL find each such
+call without its comment, in the forms that it knows. It reads the code as text, and its first
+comment lists the forms that it does not see.
+
+#### Scenario: Bare wait
+- **WHEN** a test awaits `rx.recv()` outside a time limit and with no comment
+- **THEN** the wait limit test fails and names the file and line
+
+### Requirement: Log test for secrets and personal data
+A test SHALL check that the logs of pairing and connections hold no PIN and no credential key in
+any common text form, and that personal data shows only with `sensitive-logs`. CI SHALL run it
+with and without that feature. The log rules are specified in `logging-and-privacy`.
+
+#### Scenario: PIN logged
+- **WHEN** a change logs the PIN as a list of bytes
+- **THEN** the log test fails
+
+### Requirement: Fake devices bind to loopback and close cleanly
+The fake devices of the tests SHALL listen only on the loopback address. A fake that closes first
+SHALL shut down its write side and read until the client closes, at most 1 s, unless the test asks
+for a reset on purpose. A fake SHALL fail the test when the client closed without a clean close and
+the test did not allow it, or when a client session started and the test did not check the closes or
+turn that check off with a reason.
+
+#### Scenario: Unchecked close
+- **WHEN** a test starts a client session on a fake device and never checks how the client closed
+- **THEN** the fake fails the test when it is dropped
+
+### Requirement: Tests wait for events, not fixed times
+Tests SHALL wait for a value or event from the client or the fake device, not for a fixed time,
+except a wait that checks that something does not come, or a delay that the test needs on purpose.
+A test on an in-memory stream that depends on timers SHALL run with a paused clock.
+
+#### Scenario: Fake log
+- **WHEN** a test needs a message that the fake device received
+- **THEN** it waits on the log of the fake, which notifies on each write
+
+### Requirement: SonarQube scan scope
+The SonarQube scan SHALL run on pushes to `main` and on pull requests from the same repository,
+not for Dependabot. It SHALL exclude the generated MRP message module (`generated.rs`), the
+`.proto` files, test data, the fuzz crate, the tools and build output.
+
+#### Scenario: Pull request from a fork
+- **WHEN** a pull request comes from a fork
+- **THEN** the SonarQube job is skipped, because the fork gets no secrets
