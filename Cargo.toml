@@ -52,10 +52,13 @@ suboptimal_flops = "allow"
 multiple_crate_versions = "allow"
 # Reports guards that are already dropped at the end of their block.
 significant_drop_tightening = "allow"
+# Names such as `options::PairOptions` repeat the module name on purpose.
 module_name_repetitions = "allow"
+# Errors are described in prose where they matter, not in an `# Errors` section on each call.
 missing_errors_doc = "allow"
 # `expect` is only used for invariants that cannot fail.
 missing_panics_doc = "allow"
+# Wire formats use fixed-size integer fields, so narrowing casts are common.
 cast_possible_truncation = "allow"
 
 [profile.release]

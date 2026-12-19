@@ -283,7 +283,9 @@ impl NowPlaying {
 
     /// Artwork URL for about this size, if the app provides one.
     /// If one size is 0, the other size is used for both. If both are 0, the
-    /// size is 600 x 600. Download it with any HTTP client.
+    /// size is 600 x 600. Without a size template from the app, this is
+    /// [`artwork_url`](Self::artwork_url) at the size the app chose, and the
+    /// sizes are not used. Download it with any HTTP client.
     #[must_use]
     pub fn artwork_url_sized(&self, width: u32, height: u32) -> Option<String> {
         // Some apps send a URL template like `.../{w}x{h}bb.jpg`.

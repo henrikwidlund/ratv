@@ -826,7 +826,8 @@ impl Client {
         self.inner.volume.clone()
     }
 
-    /// All received MRP messages.
+    /// Received MRP messages. The receiver gets only messages sent after this
+    /// call. Call it right after connect to miss as few as possible.
     ///
     /// A receiver that reads too slowly misses old messages and gets
     /// `RecvError::Lagged`. For state, use [`now_playing`](Self::now_playing)
@@ -978,7 +979,8 @@ impl Client {
     /// [`Siri::finish`] fails with it after the timeout. On a closed
     /// connection, this call and sending fail with [`Error::Closed`].
     /// The device does not record when Siri is off in its settings.
-    /// tvOS 27.2 and 27.2.1 record but do not hear the audio.
+    /// tvOS 27.2 and 27.2.1 record but do not hear the audio; tvOS 26.6.1
+    /// and 27.3 hear it.
     /// Registers a voice input device on first use.
     /// Fails with [`Error::SiriActive`] while another [`Siri`] exists.
     pub async fn start_siri(&self) -> Result<Siri, Error> {

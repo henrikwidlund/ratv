@@ -171,7 +171,8 @@ pub enum Error {
     PairingStep {
         /// The reply we waited for, for example `pair-setup M2`.
         step: &'static str,
-        /// Type and payload length of the first frames skipped while waiting.
+        /// Type and payload length of the first frames skipped while waiting,
+        /// at most 8.
         skipped: Vec<(u8, usize)>,
         /// The cause. [`Error::root_cause`] gives the cause of nested steps.
         source: Box<Self>,
@@ -579,8 +580,9 @@ impl Error {
     /// `double_tap` is not covered: when it fails, some of its 4 messages can
     /// still be sent.
     ///
-    /// Not for the error from `closed`. Of the connect errors, only
-    /// [`Error::NoEndpoints`] and [`Error::InvalidArgument`] are covered.
+    /// Not for the error from `closed`. Of the connect errors, rely on it only
+    /// for [`Error::NoEndpoints`] and [`Error::InvalidArgument`]. Other connect
+    /// errors can also give true, for example [`Error::Closed`].
     #[must_use]
     pub const fn is_not_sent(&self) -> bool {
         match self {

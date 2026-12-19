@@ -91,7 +91,8 @@ pub enum Error {
     /// Ed25519 signature check failed.
     #[error("signature verification failed")]
     BadSignature,
-    /// Public key is not a valid curve point.
+    /// Public key is not a valid curve point, or is an X25519 key that gives
+    /// a shared secret of all zeros.
     #[error("invalid public key")]
     InvalidPublicKey,
     /// Device identifier does not match the stored credentials.

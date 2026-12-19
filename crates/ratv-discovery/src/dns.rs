@@ -3,7 +3,9 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 const HEADER_LEN: usize = 12;
+/// Most compression pointers followed in one name, to stop pointer loops.
 const MAX_POINTERS: usize = 64;
+/// Longest name text in bytes, the RFC 1035 limit.
 const MAX_NAME_LEN: usize = 255;
 
 /// DNS parse error.

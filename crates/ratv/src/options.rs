@@ -173,7 +173,8 @@ impl Default for ClientOptions {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PairOptions {
-    /// Name shown with the PIN and in the device settings. Pairing fails
+    /// Name shown in the device settings. Over AirPlay, it is also shown with
+    /// the PIN; Companion sends it only after the PIN. Pairing fails
     /// with [`Error::InvalidArgument`] if it has a control character, for
     /// example a line break.
     pub name: String,

@@ -101,6 +101,8 @@ impl Siri {
     }
 
     /// Sends the rest of the audio and releases Siri. The device then answers.
+    /// Over Companion, audio goes out no faster than real time, so this waits
+    /// until the kept audio is sent, usually less than 100 ms.
     ///
     /// Fails with [`Error::SiriNoAudio`] if no audio was sent, for example
     /// because none was given, and with [`Error::Closed`] on a closed

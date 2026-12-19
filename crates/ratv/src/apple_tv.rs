@@ -716,12 +716,16 @@ impl AppleTv {
     /// sooner, and [`NowPlaying::artwork_data`] and
     /// [`NowPlaying::captions_enabled`] are set when both name the same item.
     /// Without MRP, only the Companion data: title, state, rate, position,
-    /// duration, artwork and subtitles on or off, and the app only for the
-    /// Apple TV app. With both, the value is empty (equal to
+    /// duration, artwork and subtitles on or off, and the app when the app
+    /// sends it (not all apps do). With both, the value is empty (equal to
     /// `NowPlaying::default()`) after Home when MRP has no title and
     /// Companion says that nothing plays, also if MRP still names an app or
-    /// parts of an item. An app that MRP names after that is shown when it
-    /// plays ([`PlaybackState::Playing`] or [`PlaybackState::Seeking`]).
+    /// parts of an item. An app that MRP names after the last change of the
+    /// Companion state or title is shown when it plays
+    /// ([`PlaybackState::Playing`] or [`PlaybackState::Seeking`]). A change
+    /// of only the Companion rate, or of only the MRP state, does not count.
+    /// When the handle is made while Companion is known and empty, the first
+    /// app that MRP names within 2 s does not count either.
     /// The value stays empty until the app plays, MRP sends its title, or
     /// Companion reports an item that is not stopped, for example while the
     /// app starts. If the app stops playing before MRP sends its title, the

@@ -41,7 +41,7 @@ flowchart LR
     pair -->|Credentials| connect["AppleTv::connect<br/>HAP pair verify"]
     connect --> comp["Companion<br/>buttons, apps, power,<br/>volume, text, touch, Siri"]
     connect --> ap["AirPlay 2<br/>RTSP, data stream"]
-    ap --> mrp["MRP<br/>now playing, playback,<br/>queue, volume, Siri"]
+    ap --> mrp["MRP<br/>buttons, now playing, playback,<br/>queue, volume, Siri"]
     comp -->|"state, rate, position,<br/>artwork, subtitles"| np["AppleTv::now_playing"]
     mrp -->|base value| np
 ```
@@ -77,7 +77,7 @@ in the README.
     last clone
   - the Companion reply to `_siriEndpoint`
 - A request that is still in the outbox at its time limit is removed and
-  fails with `Error::SendTimeout`. A request that was sent and gets no
+  fails with `Error::SendTimeout`. A request that left the outbox and gets no
   answer within `timeout` fails with `Error::NoAnswer`. The connection stays
   open, unless Companion closes it after silent timeouts (see "No answer,
   Companion" below).

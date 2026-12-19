@@ -771,6 +771,8 @@ impl Client {
     /// not sent: it shows the current screen, not a change. Its value is in
     /// [`guide_supported`](Self::guide_supported).
     ///
+    /// The receiver gets only events sent after this call. Call it right
+    /// after connect to miss as few as possible.
     /// A receiver that reads too slowly misses old events and gets `RecvError::Lagged`.
     /// The receiver closes when the connection closes.
     #[must_use]
