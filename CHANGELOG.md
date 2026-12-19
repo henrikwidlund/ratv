@@ -57,6 +57,11 @@ First release, version 0.1.0.
   protocol of the press and skips the outbox size limit.
   `companion::Client::button_down` and `mrp::Client::button_down` do the
   same for one protocol.
+- The device does not answer the Companion Screensaver button. So every
+  call that sends it (`AppleTv::key`, `press`, `hold`, `double_tap`,
+  `key_down` and its release, and the matching `companion::Client` calls)
+  only queues it, and `Ok` means only that. These calls do not wait for an
+  answer and do not count toward `ClientOptions::max_silent_timeouts`.
 - `AppleTv::play_pause` in the screensaver, with an open Companion
   connection: sends Menu at once to wake the device and does not toggle.
   Right after the MRP connect, it then waits for the app's command list

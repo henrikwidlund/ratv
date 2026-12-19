@@ -812,7 +812,8 @@ impl AppleTv {
     }
 
     /// Presses and releases a key two times fast.
-    /// Over MRP the device does not answer, so `Ok` only means that the message was queued.
+    /// Over MRP, and for [`Key::Screensaver`], the device does not answer, so
+    /// `Ok` only means that the messages were queued.
     /// When it fails, some of its 4 messages can still be sent, also with an
     /// error where [`Error::is_not_sent`] is true.
     pub async fn double_tap(&self, key: Key) -> Result<(), Error> {
@@ -866,7 +867,8 @@ impl AppleTv {
     /// Sends a key down or up event. Each event takes the protocol that
     /// is open at the time of the call. An up event does not skip the
     /// outbox size limit. To hold a key, use [`key_down`](Self::key_down).
-    /// Over MRP the device does not answer, so `Ok` only means that the message was queued.
+    /// Over MRP, and for [`Key::Screensaver`], the device does not answer, so
+    /// `Ok` only means that the message was queued.
     pub async fn key(&self, key: Key, down: bool) -> Result<(), Error> {
         match self.key_route(key)? {
             Route::Companion(c, hid) => {

@@ -188,6 +188,35 @@ mod mrp_device {
                 assert_graceful(&mrp_log, &comp_log).await;
             }
 
+            /// `key` sends `Key::Screensaver` over Companion. The device does
+            /// not answer it, so down and up are only queued, and Companion
+            /// stays open.
+            #[tokio::test]
+            async fn screensaver_key_does_not_wait() {
+                use std::time::Duration;
+
+                use ratv::{Key, Protocol};
+
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                for down in [true, false] {
+                    // Own limit: shorter than the request timeout. A call that
+                    // waits for the answer that never comes would end it.
+                    let sent = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        tv.key(Key::Screensaver, down),
+                    )
+                    .await;
+                    sent.unwrap().unwrap();
+                }
+                comp_log.wait(|l| l.hid.len() >= 2).await;
+                assert_eq!(comp_log.lock().unwrap().hid, [(11, 1), (11, 2)]);
+                tv.press(Key::Select).await.unwrap();
+                assert!(tv.is_open(Protocol::Companion));
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_eq!(mrp_log.lock().unwrap().buttons, []);
+            }
+
             /// `key_down` presses over Companion, and its `KeyHold` releases
             /// over the same protocol. After Companion closed, the release
             /// fails and is not sent over MRP.

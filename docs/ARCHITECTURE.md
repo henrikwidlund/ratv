@@ -72,7 +72,6 @@ in the README.
   - the release that Companion `double_tap` sends when it fails or its
     future is dropped
   - the Siri release
-  - the screensaver key up
   - the Companion session stop request of `close` and of the drop of the
     last clone
   - the Companion reply to `_siriEndpoint`

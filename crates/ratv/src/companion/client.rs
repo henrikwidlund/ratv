@@ -851,9 +851,16 @@ impl Client {
         self.inner.link.closed().await
     }
 
-    /// Sets the state of a button.
+    /// Sets the state of a button. The device does not answer
+    /// [`HidCommand::Screensaver`], so that event is only queued and `Ok`
+    /// means only that.
     pub async fn button(&self, command: HidCommand, state: ButtonState) -> Result<(), Error> {
-        self.request(&Hid { command, state }).await.map(drop)
+        let msg = Hid { command, state };
+        if command == HidCommand::Screensaver {
+            self.send_event(&msg).await
+        } else {
+            self.request(&msg).await.map(drop)
+        }
     }
 
     /// Clicks a button (press and release). A [`HidCommand::Screensaver`]
@@ -876,16 +883,7 @@ impl Client {
             command,
             armed: true,
         };
-        let down = Hid {
-            command,
-            state: ButtonState::Down,
-        };
-        let result = if command == HidCommand::Screensaver {
-            self.send_event(&down).await
-        } else {
-            self.request(&down).await.map(drop)
-        };
-        if let Err(err) = result {
+        if let Err(err) = self.button(command, ButtonState::Down).await {
             if err.is_not_sent() {
                 hold.armed = false;
             }
@@ -897,6 +895,7 @@ impl Client {
     /// Clicks a button two times fast. [`HidCommand::Home`] opens the app switcher.
     ///
     /// All events are sent before waiting for answers, so the device sees a double click.
+    /// [`HidCommand::Screensaver`] events are only queued, as in [`button`](Self::button).
     /// When it fails, some of the 4 messages can still be sent, also with an
     /// error where [`Error::is_not_sent`] is true.
     pub async fn double_tap(&self, command: HidCommand) -> Result<(), Error> {

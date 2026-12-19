@@ -1482,6 +1482,48 @@ async fn screensaver_hold_does_not_wait() {
     log.assert_closes(1).await;
 }
 
+/// The device does not answer the screensaver button, so `button` only
+/// queues its down and up events. They neither wait nor count as silent
+/// timeouts, so the connection stays open.
+#[tokio::test]
+async fn screensaver_button_does_not_wait() {
+    let (client, log) = connect().await;
+    pause_clock();
+    let short = Duration::from_millis(100);
+    for state in [ButtonState::Down, ButtonState::Up] {
+        // Own limit: shorter than the request timeout. A call that waits for
+        // the answer that never comes would end it.
+        let sent = tokio::time::timeout(short, client.button(HidCommand::Screensaver, state)).await;
+        sent.unwrap().unwrap();
+    }
+    log.wait(|l| l.hid.len() >= 2).await;
+    assert_eq!(log.lock().unwrap().hid, [(11, 1), (11, 2)]);
+    client.press(HidCommand::Select).await.unwrap();
+    assert!(client.is_connected());
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A double tap of the screensaver button only queues its 4 events.
+#[tokio::test]
+async fn screensaver_double_tap_does_not_wait() {
+    let (client, log) = connect().await;
+    pause_clock();
+    let tap = Duration::from_millis(100);
+    // Own limit: shorter than the request timeout. A call that waits for the
+    // answer that never comes would end it.
+    let sent = tokio::time::timeout(tap, client.double_tap(HidCommand::Screensaver)).await;
+    sent.unwrap().unwrap();
+    log.wait(|l| l.hid.len() >= 4).await;
+    assert_eq!(
+        log.lock().unwrap().hid,
+        [(11, 1), (11, 2), (11, 1), (11, 2)]
+    );
+    assert!(client.is_connected());
+    drop(client);
+    log.assert_closes(1).await;
+}
+
 /// The release from a dropped `ButtonHold` skips the outbox limit.
 #[tokio::test]
 async fn button_hold_released_when_outbox_full() {
