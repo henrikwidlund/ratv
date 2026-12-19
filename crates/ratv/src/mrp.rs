@@ -41,14 +41,14 @@ pub use ratv_mrp::{
     cocoa_time, four_cc, language_index, listed, next_chapter_jump, next_chapter_start, position,
     previous_chapter_jump, previous_chapter_start, proto, same_rate, skip_interval, subtitle_state,
 };
-use ratv_mrp::{NowPlayingState, VolumeState, encode, encode_type, frames, messages};
+use ratv_mrp::{NowPlayingState, VolumeState, encode, encode_type, frames, messages, try_encode};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, broadcast, oneshot, watch};
 use tokio::time::Instant;
 use tracing::{Instrument, Span};
 
 use ratv_airplay::Channel;
-use ratv_airplay::datastream::DataStream;
+use ratv_airplay::datastream::{self, DataStream};
 use ratv_airplay::http::Message;
 use ratv_airplay::rtsp::{self, Session};
 use ratv_codec::opack::Encoder;
@@ -95,6 +95,8 @@ pub struct Siri {
     recording: watch::Receiver<u32>,
     /// True after the device started recording.
     started: bool,
+    /// True after kept audio was dropped because the device did not record.
+    gave_up: bool,
     /// Packets kept until the device records.
     pending: VecDeque<Bytes>,
     #[cfg(feature = "opus")]
@@ -141,7 +143,9 @@ impl Siri {
 
     /// Sends signed 16-bit, 16 kHz, mono PCM in chunks of any size.
     /// Do not mix with [`send`](Self::send). Fails with [`Error::Closed`] and
-    /// [`Error::SiriNotRecording`] as [`send`](Self::send) does.
+    /// [`Error::SiriNotRecording`] as [`send`](Self::send) does. When it fails
+    /// with [`Error::SiriNotRecording`], the samples of a frame that is not
+    /// full yet are dropped with the kept audio.
     /// On [`Error::QueueFull`] the audio is kept and sent with the next call;
     /// do not push it again.
     #[cfg(feature = "opus")]
@@ -158,9 +162,10 @@ impl Siri {
     ///
     /// Waits for the device to record if it has not started yet.
     /// Fails with [`Error::SiriNoAudio`] if no audio was sent, for example
-    /// because none was given, with [`Error::SiriNotRecording`] if the device
-    /// does not record within the timeout, and with [`Error::Closed`] on a
-    /// closed connection.
+    /// because none was given, and with [`Error::Closed`] on a closed
+    /// connection. Fails with [`Error::SiriNotRecording`] if the device does
+    /// not record within the timeout, or if a send already failed with it and
+    /// no audio was kept or sent after that.
     /// Fails with [`Error::QueueFull`] if the outbox is full: the rest of the
     /// audio is not sent, and Siri is released.
     pub async fn finish(mut self) -> Result<(), Error> {
@@ -173,7 +178,12 @@ impl Siri {
             let result = self.client.release(Button::Siri).await;
             self.held = false;
             tracing::debug!(parent: &self.client.inner.span, elapsed = ?self.begin.elapsed(), "Siri released without audio");
-            return result.and(Err(Error::SiriNoAudio));
+            let err = if self.gave_up {
+                Error::SiriNotRecording
+            } else {
+                Error::SiriNoAudio
+            };
+            return result.and(Err(err));
         }
         if !self.pending.is_empty() && !self.is_recording() {
             let (start, client) = (self.start, self.client.clone());
@@ -229,6 +239,12 @@ impl Siri {
             if self.pending.len() > MAX_PENDING {
                 tracing::debug!(parent: &self.client.inner.span, "Siri did not start recording");
                 self.pending.clear();
+                // Also drops the samples of a frame that is not full yet.
+                #[cfg(feature = "opus")]
+                {
+                    self.encoder = None;
+                }
+                self.gave_up = true;
                 return Err(Error::SiriNotRecording);
             }
             return Ok(());
@@ -860,7 +876,8 @@ impl Client {
 
     /// Encodes `msg` into the outbox and wakes the background task.
     /// Registers `reply` for the response to `id`. A `release` skips the
-    /// outbox size limit.
+    /// outbox size limit. A message over 4 MiB after encoding fails with
+    /// [`Error::InvalidArgument`] and is not queued.
     fn queue<P: Payload>(
         &self,
         msg: &P,
@@ -889,7 +906,8 @@ impl Client {
             if !release && start > MAX_OUTBOX {
                 return Err(Error::QueueFull);
             }
-            encode(msg, id_text, &mut out.buf);
+            try_encode(msg, id_text, datastream::MAX_MESSAGE_LEN, &mut out.buf)
+                .map_err(|_| Error::InvalidArgument(Argument::MessageSize))?;
             if let (Some(id), Some(reply)) = (id, reply) {
                 out.pending.retain(|(_, tx)| !tx.is_closed());
                 out.pending.push((id, reply));
@@ -910,6 +928,9 @@ impl Client {
     /// with [`Error::SendTimeout`] if the request was still in the outbox
     /// after the time limit.
     /// All three mean that it was not sent, see [`Error::is_not_sent`].
+    /// A request over 4 MiB after encoding fails with
+    /// [`Error::InvalidArgument`] ([`Error::is_too_large`]) and is not sent
+    /// either.
     /// Fails with [`Error::NoAnswer`] if the request left the outbox but got
     /// no answer in time; it may still be in the write, or it may have been
     /// sent. Fails with [`Error::Disconnected`] if the connection closed after
@@ -951,8 +972,9 @@ impl Client {
     }
 
     /// Sends a message without waiting for a response. `Ok` only means that
-    /// the message was queued. Fails with [`Error::Closed`] or
-    /// [`Error::QueueFull`]; then it was not sent.
+    /// the message was queued. Fails with [`Error::Closed`],
+    /// [`Error::QueueFull`], or [`Error::InvalidArgument`] for a message over
+    /// 4 MiB after encoding ([`Error::is_too_large`]); then it was not sent.
     // Async, so waiting for queue space can be added without an API change.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn send<P: Payload>(&self, msg: &P) -> Result<(), Error> {
@@ -976,7 +998,8 @@ impl Client {
     /// Returns right after the press. Audio is kept until the device records,
     /// because audio sent before is lost. Sending fails with
     /// [`Error::SiriNotRecording`] after 30 s of kept audio, and
-    /// [`Siri::finish`] fails with it after the timeout. On a closed
+    /// [`Siri::finish`] fails with it after the timeout, or at once after a
+    /// send failed with it. On a closed
     /// connection, this call and sending fail with [`Error::Closed`].
     /// The device does not record when Siri is off in its settings.
     /// tvOS 27.2 and 27.2.1 record but do not hear the audio; tvOS 26.6.1
@@ -1006,6 +1029,7 @@ impl Client {
             start,
             recording,
             started: false,
+            gave_up: false,
             pending: VecDeque::new(),
             #[cfg(feature = "opus")]
             encoder: None,

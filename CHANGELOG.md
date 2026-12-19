@@ -159,6 +159,10 @@ First release, version 0.1.0.
 - `ended` of `Siri` and `companion::Siri` takes `&self`. `Debug` of
   `Siri`, `companion::Siri` and `mrp::Siri` shows counts and flags, not
   the audio.
+- Over MRP, after `send` or `push_pcm` failed with
+  `Error::SiriNotRecording`, `finish` also fails with it when no audio was
+  kept or sent after that. That give-up also drops the samples of a
+  `push_pcm` frame that is not full yet.
 
 **Connections and options**
 
@@ -191,7 +195,8 @@ First release, version 0.1.0.
   `stall_timeout` retry then works as with MRP.
 - `closed` on `AppleTv` and the clients waits until a connection closes and
   gives the reason. `AppleTv::closed_protocol` waits only on open protocols
-  and says which one closed.
+  and says which one closed. When the background task of a connection
+  panics, the reason is `Error::TaskPanicked`.
 - `companion::Client::connect_stream` and `companion::pair_stream` use a
   stream that the caller opened.
 - `Siri` and `Endpoints` are `#[non_exhaustive]`. Make `Endpoints` with
@@ -225,7 +230,9 @@ First release, version 0.1.0.
   `Outgoing` and the OPACK module (`companion::opack`); write the content
   with `opack::Encoder`, and `Message::field` returns an `opack::Value`.
   `mrp::Client::request` and `send` take any `mrp::Payload`; the message
-  types are in `mrp::proto`.
+  types are in `mrp::proto`. An MRP message over 4 MiB after encoding
+  fails with `Error::InvalidArgument(Argument::MessageSize)`
+  (`is_too_large`) and is not sent.
 - `companion::Client::events` gives the device events, and
   `mrp::Client::messages` gives each received MRP message.
 
@@ -241,6 +248,8 @@ First release, version 0.1.0.
 **Protocol crates**
 
 - `ratv_mrp::Error` implements `Clone`, `PartialEq` and `Eq`.
+- `ratv_mrp::try_encode` is `encode` with a size limit: over the limit it
+  writes nothing and returns the length.
 - Limits for data from the device:
   - A binary plist can use string bytes up to 16 times its size, or up to
     64 KiB if that is more. More gives `bplist::Error::TooManyStringBytes`.

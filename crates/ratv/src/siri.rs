@@ -75,7 +75,8 @@ impl Siri {
     /// Sends signed 16-bit, 16 kHz, mono PCM in chunks of any size.
     /// Do not mix with [`send`](Self::send). Fails with [`Error::Closed`]
     /// and, over MRP, [`Error::SiriNotRecording`] as [`send`](Self::send)
-    /// does.
+    /// does; then the samples of a frame that is not full yet are dropped
+    /// with the kept audio.
     /// On [`Error::QueueFull`] the audio is kept and sent with the next call;
     /// do not push it again. Over Companion, it is also kept if the returned
     /// future is dropped.
@@ -107,7 +108,9 @@ impl Siri {
     /// Fails with [`Error::SiriNoAudio`] if no audio was sent, for example
     /// because none was given, and with [`Error::Closed`] on a closed
     /// connection. Over MRP, waits for the device to record first; fails with
-    /// [`Error::SiriNotRecording`] if it does not start in time. Over
+    /// [`Error::SiriNotRecording`] if it does not start in time, or at once
+    /// if a send already failed with it and no audio was kept or sent after
+    /// that. Over
     /// Companion, after the device stopped recording (see
     /// [`ended`](Self::ended)), and audio was sent, no release is sent and
     /// this does not fail with [`Error::Closed`], see

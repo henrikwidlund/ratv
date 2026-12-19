@@ -151,12 +151,34 @@ impl Envelope {
 ///
 /// Set `identifier` for requests that expect a response.
 pub fn encode<P: Payload>(payload: &P, identifier: Option<&str>, out: &mut BytesMut) {
+    let _ = try_encode(payload, identifier, usize::MAX, out);
+}
+
+/// Like [`encode`], but only if the message with its length prefix is at
+/// most `max` bytes. Otherwise returns that length and writes nothing.
+///
+/// # Errors
+///
+/// Returns the length of the message with its length prefix if it is over
+/// `max`.
+pub fn try_encode<P: Payload>(
+    payload: &P,
+    identifier: Option<&str>,
+    max: usize,
+    out: &mut BytesMut,
+) -> Result<(), usize> {
     let body = payload.encoded_len();
     let field = key_len(P::FIELD) + encoded_len_varint(body as u64) + body;
-    write_header(P::TYPE, identifier, field, out);
+    let len = message_len(P::TYPE, identifier, field);
+    let total = encoded_len_varint(len as u64) + len;
+    if total > max {
+        return Err(total);
+    }
+    write_header(P::TYPE, identifier, len, out);
     encode_key(P::FIELD, WireType::LengthDelimited, out);
     encode_varint(body as u64, out);
     payload.encode_raw(out);
+    Ok(())
 }
 
 /// Appends a length-prefixed `ProtocolMessage` that has only a type,
@@ -166,16 +188,25 @@ pub fn encode_type(
     identifier: Option<&str>,
     out: &mut BytesMut,
 ) {
-    write_header(kind as i32, identifier, 0, out);
+    let len = message_len(kind as i32, identifier, 0);
+    write_header(kind as i32, identifier, len, out);
 }
 
-/// Writes the length prefix, type and identifier. `rest` is the length of what follows.
-fn write_header(kind: i32, identifier: Option<&str>, rest: usize, out: &mut BytesMut) {
+/// Length of a `ProtocolMessage` without its length prefix. `rest` is the
+/// length of what follows the type and identifier.
+fn message_len(kind: i32, identifier: Option<&str>, rest: usize) -> usize {
     let kind = i64::from(kind).cast_unsigned();
     let mut len = key_len(TYPE) + encoded_len_varint(kind) + rest;
     if let Some(id) = identifier {
         len += key_len(IDENTIFIER) + encoded_len_varint(id.len() as u64) + id.len();
     }
+    len
+}
+
+/// Writes the length prefix, type and identifier. `len` is the length of
+/// the message from [`message_len`].
+fn write_header(kind: i32, identifier: Option<&str>, len: usize, out: &mut BytesMut) {
+    let kind = i64::from(kind).cast_unsigned();
     out.reserve(encoded_len_varint(len as u64) + len);
     encode_varint(len as u64, out);
     encode_key(TYPE, WireType::Varint, out);
@@ -275,6 +306,21 @@ mod tests {
         assert!(env.is::<proto::SendButtonEventMessage>());
         assert_eq!(env.payload::<proto::SendButtonEventMessage>().unwrap(), msg);
         assert!(env.error().is_none());
+    }
+
+    #[test]
+    fn try_encode_limit() {
+        let msg = proto::SetConnectionStateMessage { state: Some(2) };
+        let mut full = BytesMut::new();
+        encode(&msg, Some("id"), &mut full);
+        let mut out = BytesMut::from(&b"ab"[..]);
+        assert_eq!(
+            try_encode(&msg, Some("id"), full.len() - 1, &mut out),
+            Err(full.len())
+        );
+        assert_eq!(&out[..], b"ab");
+        assert_eq!(try_encode(&msg, Some("id"), full.len(), &mut out), Ok(()));
+        assert_eq!(&out[2..], &full[..]);
     }
 
     #[test]

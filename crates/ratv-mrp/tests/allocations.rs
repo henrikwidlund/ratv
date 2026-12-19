@@ -14,7 +14,7 @@ use ratv_mrp::proto::{
 };
 use ratv_mrp::{
     Envelope, NowPlaying, NowPlayingState, Payload, PlaybackState, SubtitleState, encode, frames,
-    position,
+    position, try_encode,
 };
 
 fn set_state() -> SetStateMessage {
@@ -45,6 +45,21 @@ fn encode_into_used_buffer() {
         encode(black_box(&msg), None, &mut out);
     });
     assert_eq!(info.count_total, 0, "encode allocated {info:?}");
+}
+
+#[test]
+fn try_encode_into_used_buffer() {
+    let msg = set_state();
+    let mut out = BytesMut::new();
+    try_encode(&msg, None, usize::MAX, &mut out).unwrap();
+    let len = out.len();
+    // Room for a second copy, so the measured call does not grow `out`.
+    out.reserve(len);
+    let info = measure(|| {
+        try_encode(black_box(&msg), None, len, &mut out).unwrap();
+    });
+    assert_eq!(info.count_total, 0, "try_encode allocated {info:?}");
+    assert_eq!(out.len(), 2 * len);
 }
 
 #[test]

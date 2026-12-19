@@ -138,7 +138,8 @@ stateDiagram-v2
 - When the task ends, waiting requests fail at once, the `watch` and
   `broadcast` receivers close (a `watch` receiver keeps the last value),
   and `closed` returns the reason. This also happens when the task panics
-  or is dropped. `closed` then returns `None`, as after `close`.
+  or is dropped. After a panic, `closed` returns `Error::TaskPanicked`.
+  After a drop, it returns `None`, as after `close`.
 - A clean close shuts down the write side and reads until the device
   closes. A socket that is closed with unread data sends a reset, and the
   device can then lose data that it has not read yet.

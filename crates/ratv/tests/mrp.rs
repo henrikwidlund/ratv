@@ -311,6 +311,32 @@ async fn siri_packet_too_large() {
     device.log.assert_closes(3).await;
 }
 
+/// A message over 4 MiB after encoding is refused and not queued. The
+/// connection stays open.
+#[tokio::test]
+async fn message_too_large() {
+    let device = start_device().await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    let big = own_message::get_volume(&"x".repeat(4 * 1024 * 1024));
+    for err in [
+        client.send(&big).await.unwrap_err(),
+        client.request(&big).await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, Error::InvalidArgument(Argument::MessageSize)),
+            "{err}"
+        );
+        assert!(err.is_too_large() && err.is_not_sent(), "{err}");
+    }
+    // A request after the refused ones gets its answer.
+    own_message::volume(&client, "").await;
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
 #[tokio::test]
 async fn siri() {
     let device = start_device().await;
@@ -597,7 +623,8 @@ async fn siri_not_recording() {
         }
     }
     assert!(matches!(result, Err(Error::SiriNotRecording)));
-    drop(siri);
+    // The kept audio was dropped, so `finish` gives the same error.
+    assert!(matches!(siri.finish().await, Err(Error::SiriNotRecording)));
 
     // `finish` waits for the timeout.
     let mut siri = client.start_siri().await.unwrap();
@@ -642,6 +669,43 @@ async fn siri_pcm() {
     let times: Vec<f64> = log.voice.iter().map(|&(t, _)| t).collect();
     assert_eq!(times, [0.0, 320.0, 640.0]);
     assert!(log.voice.iter().all(|&(_, size)| size > 0));
+}
+
+/// When the device does not record, `push_pcm` gives up and also drops the
+/// samples that do not fill a frame yet. So `finish` fails at once and sends
+/// no audio.
+#[cfg(feature = "opus")]
+#[tokio::test]
+async fn siri_pcm_not_recording() {
+    let device = start_device().await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    device.log.lock().unwrap().no_recording = true;
+
+    let mut siri = client.start_siri().await.unwrap();
+    // 330 samples per call: the samples that do not fill a frame grow by 10
+    // each time, so a frame that is not full is left when the send gives up.
+    let mut result = Ok(());
+    for _ in 0..2000 {
+        result = siri.push_pcm(&[0; 330]).await;
+        if result.is_err() {
+            break;
+        }
+    }
+    assert!(matches!(result, Err(Error::SiriNotRecording)), "{result:?}");
+    // Own limit: shorter than the request timeout. A `finish` that waits for
+    // the device to record would end it.
+    let finish = tokio::time::timeout(Duration::from_secs(1), siri.finish()).await;
+    assert!(
+        matches!(finish, Ok(Err(Error::SiriNotRecording))),
+        "{finish:?}"
+    );
+    device.log.wait(|l| l.buttons.len() >= 2).await;
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    assert_eq!(device.log.lock().unwrap().voice, []);
 }
 
 #[cfg(feature = "companion")]

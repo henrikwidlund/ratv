@@ -41,7 +41,8 @@ impl LinkTx {
 }
 
 /// Closes the link and runs `cleanup` when dropped. This also happens when
-/// the background task panics or is dropped.
+/// the background task panics or is dropped. After a panic, the reason is
+/// [`Error::TaskPanicked`].
 pub(crate) struct CloseGuard<F: FnMut()> {
     link: LinkTx,
     /// Reason given to the link. `None` until the task sets it.
@@ -61,7 +62,12 @@ impl<F: FnMut()> CloseGuard<F> {
 
 impl<F: FnMut()> Drop for CloseGuard<F> {
     fn drop(&mut self) {
-        self.link.close(self.reason.take());
+        let reason = if std::thread::panicking() {
+            Some(Arc::new(Error::TaskPanicked))
+        } else {
+            self.reason.take()
+        };
+        self.link.close(reason);
         (self.cleanup)();
     }
 }
@@ -309,6 +315,27 @@ mod tests {
         assert!(matches!(reason.as_deref(), Some(Error::Disconnected)));
     }
 
+    /// A spawned task that holds the guard over an `.await` and then panics
+    /// closes the link with `TaskPanicked`.
+    #[tokio::test]
+    async fn task_panic_gives_reason() {
+        let (tx, link) = Link::new();
+        let task = tokio::spawn(async move {
+            let _guard = CloseGuard::new(tx, || {});
+            tokio::task::yield_now().await;
+            panic!("task failed");
+        });
+        let err = task.await.unwrap_err();
+        assert!(err.is_panic());
+        let reason = tokio::time::timeout(crate::WAIT_LIMIT, link.closed())
+            .await
+            .unwrap();
+        assert!(
+            matches!(reason.as_deref(), Some(Error::TaskPanicked)),
+            "{reason:?}"
+        );
+    }
+
     #[test]
     fn guard_cleans_up_on_panic() {
         let (tx, link) = Link::new();
@@ -320,5 +347,10 @@ mod tests {
         assert!(result.is_err());
         assert!(cleaned.get());
         assert!(!link.is_open());
+        let reason = link.0.borrow().clone().flatten();
+        assert!(
+            matches!(reason.as_deref(), Some(Error::TaskPanicked)),
+            "{reason:?}"
+        );
     }
 }

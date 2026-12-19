@@ -5,7 +5,7 @@
 //! with its length as a varint.
 //!
 //! - [`Envelope`] reads the header fields and keeps the payload encoded.
-//! - [`encode`] writes a length-prefixed message.
+//! - [`encode`] writes a length-prefixed message; [`try_encode`] does the same with a size limit.
 //! - [`messages`] builds the messages a remote control sends.
 //! - [`NowPlayingState`] tracks now playing data.
 //! - [`artwork`] reads the image of the current item.
@@ -41,7 +41,7 @@ pub mod proto {
 
 pub use artwork::{Artwork, artwork};
 pub use dump::Fields;
-pub use envelope::{Envelope, Frames, encode, encode_type, frames};
+pub use envelope::{Envelope, Frames, encode, encode_type, frames, try_encode};
 pub use error::Error;
 pub use player::{
     Chapter, ChapterJump, DEFAULT_PLAYER, LanguageType, MediaSubType, MediaType, NowPlaying,

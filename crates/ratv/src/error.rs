@@ -29,6 +29,8 @@ pub enum Argument {
     /// A pairing PIN that is empty or has a character that is not a digit
     /// from 0 to 9.
     Pin,
+    /// The size of an MRP message: more than 4 MiB after encoding.
+    MessageSize,
 }
 
 impl Argument {
@@ -50,6 +52,7 @@ impl Argument {
             Self::Name => "name",
             Self::MacAddress => "MAC address",
             Self::Pin => "PIN",
+            Self::MessageSize => "message size",
         }
     }
 }
@@ -100,7 +103,8 @@ pub enum Error {
     NoEndpoints,
     /// A value is outside its range, for example a volume of NaN, an option
     /// of a connect or pairing call is not valid, a PIN is not only digits,
-    /// or text is not a MAC address.
+    /// text is not a MAC address, or an MRP message is over 4 MiB after
+    /// encoding.
     #[error("invalid {0}")]
     InvalidArgument(Argument),
     /// The app's command list does not have this command. For
@@ -164,6 +168,10 @@ pub enum Error {
     /// Device sent something unexpected.
     #[error("protocol error: {0}")]
     Protocol(&'static str),
+    /// The background task of the connection panicked, so the connection
+    /// closed. The reason from `closed`. This is a bug in the library.
+    #[error("background task panicked")]
+    TaskPanicked,
     /// A Companion pairing step failed while waiting for the reply.
     /// Network errors are [`Error::Io`] instead.
     #[cfg(feature = "companion")]
@@ -451,7 +459,8 @@ impl Error {
             | Self::SiriNoAudio
             | Self::VolumeNotAvailable
             | Self::NoChapter
-            | Self::Protocol(_) => false,
+            | Self::Protocol(_)
+            | Self::TaskPanicked => false,
         }
     }
 
@@ -488,7 +497,9 @@ impl Error {
         }
     }
 
-    /// True if a Companion message was too large. From a call on an open
+    /// True if a message was too large. Over MRP: our message was over 4 MiB
+    /// after encoding ([`Argument::MessageSize`]); nothing was sent and the
+    /// connection stays open. Over Companion, from a call on an open
     /// connection: our message, for example a very long text or URL. Nothing was
     /// sent and the connection stays open. From `closed`: a frame from the device.
     /// From Companion pairing: a name, model or client id that is too long; the
@@ -497,6 +508,7 @@ impl Error {
     #[must_use]
     pub const fn is_too_large(&self) -> bool {
         match self {
+            Self::InvalidArgument(Argument::MessageSize) => true,
             #[cfg(feature = "companion")]
             Self::Companion(ratv_companion::Error::FrameTooLarge(_)) => true,
             _ => false,
@@ -679,6 +691,7 @@ mod tests {
             Error::NoAnswer("x"),
             Error::Timeout,
             Error::Protocol("x"),
+            Error::TaskPanicked,
         ] {
             assert!(!err.is_not_sent(), "{err}");
         }
@@ -706,6 +719,7 @@ mod tests {
             (Argument::Name, "invalid name"),
             (Argument::MacAddress, "invalid MAC address"),
             (Argument::Pin, "invalid PIN"),
+            (Argument::MessageSize, "invalid message size"),
         ];
         for (argument, text) in texts {
             assert_eq!(Error::InvalidArgument(argument).to_string(), text);
@@ -853,6 +867,8 @@ mod tests {
     #[test]
     fn is_too_large() {
         assert!(!Error::QueueFull.is_too_large());
+        assert!(Error::InvalidArgument(Argument::MessageSize).is_too_large());
+        assert!(!Error::InvalidArgument(Argument::PacketSize).is_too_large());
         #[cfg(feature = "companion")]
         assert!(Error::Companion(ratv_companion::Error::FrameTooLarge(1)).is_too_large());
     }
@@ -955,6 +971,7 @@ mod tests {
             Error::InvalidArgument(Argument::Volume),
             Error::NoEndpoints,
             Error::Protocol("x"),
+            Error::TaskPanicked,
             Error::NoChapter,
             Error::VolumeNotAvailable,
             Error::Hap(ratv_hap::Error::BadSignature),
