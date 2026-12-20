@@ -30,6 +30,10 @@ const RESEND_INTERVAL: Duration = Duration::from_secs(1);
 /// due sooner.
 const FOLLOW_UP_GAP: Duration = Duration::from_millis(100);
 
+/// Receive buffer size. RFC 6762 limits an mDNS packet, with its IP and UDP
+/// headers, to 9000 bytes, so any valid packet fits.
+const MAX_PACKET: usize = 9000;
+
 /// Options for [`scan`].
 ///
 /// Start from `ScanOptions::default()` and change the fields you need.
@@ -121,7 +125,7 @@ async fn run(
         .checked_add(options.timeout)
         .unwrap_or_else(|| start + Duration::from_hours(100 * 365 * 24));
     let mut collector = Collector::new();
-    let mut buf = vec![0u8; 9000];
+    let mut buf = vec![0u8; MAX_PACKET];
     let mut next_send = Instant::now();
     let unicast = options
         .targets

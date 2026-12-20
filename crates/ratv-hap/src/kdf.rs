@@ -5,10 +5,19 @@ use sha2::Sha512;
 
 /// Derives `N` bytes with HKDF-SHA512.
 ///
-/// # Panics
-/// Panics if `N` is larger than 255 * 64 bytes.
+/// ```
+/// let key: [u8; 32] = ratv_hap::kdf::hkdf_sha512(b"salt", b"info", b"key");
+/// ```
+///
+/// `N` is at most 255 * 64 bytes, the most that HKDF-SHA512 gives. A larger
+/// `N` does not compile:
+///
+/// ```compile_fail
+/// let _: [u8; 255 * 64 + 1] = ratv_hap::kdf::hkdf_sha512(b"salt", b"info", b"key");
+/// ```
 #[must_use]
 pub fn hkdf_sha512<const N: usize>(salt: &[u8], info: &[u8], ikm: &[u8]) -> [u8; N] {
+    const { assert!(N <= 255 * 64, "HKDF-SHA512 gives at most 255 * 64 bytes") };
     let mut out = [0u8; N];
     Hkdf::<Sha512>::new(Some(salt), ikm)
         .expand(info, &mut out)
