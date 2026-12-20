@@ -1382,19 +1382,23 @@ impl Client {
     }
 
     /// Adds AirPlay output devices, for example `HomePods`, to the group.
-    /// The new list arrives in [`Volume::outputs`].
+    /// The new list arrives in [`Volume::outputs`]. A UID is the one in
+    /// [`Volume::outputs`], or `discovery::Device::output_uid` of a device
+    /// that is not in the group.
     /// The device does not answer, so `Ok` only means that the message was queued.
     pub async fn add_outputs(&self, uids: &[&str]) -> Result<(), Error> {
         self.send(&messages::add_output_devices(uids)).await
     }
 
-    /// Removes AirPlay output devices from the group.
+    /// Removes AirPlay output devices from the group. UIDs are in
+    /// [`Volume::outputs`].
     /// The device does not answer, so `Ok` only means that the message was queued.
     pub async fn remove_outputs(&self, uids: &[&str]) -> Result<(), Error> {
         self.send(&messages::remove_output_devices(uids)).await
     }
 
-    /// Replaces the output devices of the group.
+    /// Replaces the output devices of the group. UIDs are as in
+    /// [`add_outputs`](Self::add_outputs).
     /// The device does not answer, so `Ok` only means that the message was queued.
     pub async fn set_outputs(&self, uids: &[&str]) -> Result<(), Error> {
         self.send(&messages::set_output_devices(uids)).await
@@ -1413,8 +1417,9 @@ impl Client {
             .ok_or(Error::Protocol("device has no output device UID"))
     }
 
-    /// Ends the session and closes the connections of all clones. Returns
-    /// `Ok` at once when the connection is already closed.
+    /// Ends the session and closes the connections of all clones. Always
+    /// returns `Ok`, at once when the connection is already closed. An error
+    /// while closing is returned by [`closed`](Self::closed).
     ///
     /// When the device does not read, this can take about one or two write
     /// limits ([`ClientOptions::write_timeout`]) plus 1 s for TEARDOWN and

@@ -835,7 +835,8 @@ impl AppleTv {
     }
 
     /// Volume and mute state. Needs MRP. After MRP closes, it keeps the last
-    /// value and closes.
+    /// value and closes. Without MRP, read the volume with
+    /// [`companion::Client::volume`] on [`companion`](Self::companion).
     #[must_use]
     pub fn volume(&self) -> Option<watch::Receiver<mrp::Volume>> {
         self.mrp.as_ref().map(mrp::Client::volume)

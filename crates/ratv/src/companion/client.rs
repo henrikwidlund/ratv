@@ -988,6 +988,9 @@ impl Client {
     /// or a `SetVolume` value of NaN gives [`Error::InvalidArgument`]. A
     /// `SetVolume` value is limited to 0.0 to 1.0, as in
     /// [`set_volume`](Self::set_volume).
+    /// The answer is dropped, so `GetVolume` and `GetCaptionSettings` only
+    /// check that the device answers. Read the volume with
+    /// [`volume`](Self::volume).
     pub async fn media(&self, command: MediaControl) -> Result<(), Error> {
         let command = match command {
             MediaControl::SkipBy(seconds) => {
