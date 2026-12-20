@@ -168,6 +168,9 @@ First release, version 0.1.0.
   current screen.
 - `MediaControlFlags::is_empty`, and `NowPlaying::known_duration` (MRP and
   Companion): the duration only if it is above 0.
+- **BREAKING**: the `MediaControlFlags` constants are of type
+  `MediaControlFlags`, not `u32`. `contains` takes a `MediaControlFlags`,
+  and `|` joins flags.
 - An archived field that is not sent (`$null`) reads as not set, not as
   the text `$null`.
 

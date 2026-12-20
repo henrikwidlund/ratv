@@ -385,26 +385,35 @@ pub struct MediaControlFlags(pub u32);
 
 #[allow(missing_docs)]
 impl MediaControlFlags {
-    pub const PLAY: u32 = 0x0001;
-    pub const PAUSE: u32 = 0x0002;
-    pub const NEXT_TRACK: u32 = 0x0004;
-    pub const PREVIOUS_TRACK: u32 = 0x0008;
-    pub const FAST_FORWARD: u32 = 0x0010;
-    pub const REWIND: u32 = 0x0020;
-    pub const VOLUME: u32 = 0x0100;
-    pub const SKIP_FORWARD: u32 = 0x0200;
-    pub const SKIP_BACKWARD: u32 = 0x0400;
+    pub const PLAY: Self = Self(0x0001);
+    pub const PAUSE: Self = Self(0x0002);
+    pub const NEXT_TRACK: Self = Self(0x0004);
+    pub const PREVIOUS_TRACK: Self = Self(0x0008);
+    pub const FAST_FORWARD: Self = Self(0x0010);
+    pub const REWIND: Self = Self(0x0020);
+    pub const VOLUME: Self = Self(0x0100);
+    pub const SKIP_FORWARD: Self = Self(0x0200);
+    pub const SKIP_BACKWARD: Self = Self(0x0400);
 
-    /// Returns true if all bits in `flag` are set.
+    /// Returns true if all bits in `flags` are set.
     #[must_use]
-    pub const fn contains(self, flag: u32) -> bool {
-        self.0 & flag == flag
+    pub const fn contains(self, flags: Self) -> bool {
+        self.0 & flags.0 == flags.0
     }
 
     /// Returns true if no flag is set.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+}
+
+/// All bits of both.
+impl std::ops::BitOr for MediaControlFlags {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 }
 
@@ -1376,6 +1385,26 @@ mod tests {
         };
         assert!(flags.contains(MediaControlFlags::PLAY | MediaControlFlags::VOLUME));
         assert!(!flags.contains(MediaControlFlags::REWIND));
+        assert!(!flags.contains(MediaControlFlags::PLAY | MediaControlFlags::REWIND));
+        assert!(flags.contains(MediaControlFlags(0)));
+        let all = [
+            (MediaControlFlags::PLAY, 0x0001),
+            (MediaControlFlags::PAUSE, 0x0002),
+            (MediaControlFlags::NEXT_TRACK, 0x0004),
+            (MediaControlFlags::PREVIOUS_TRACK, 0x0008),
+            (MediaControlFlags::FAST_FORWARD, 0x0010),
+            (MediaControlFlags::REWIND, 0x0020),
+            (MediaControlFlags::VOLUME, 0x0100),
+            (MediaControlFlags::SKIP_FORWARD, 0x0200),
+            (MediaControlFlags::SKIP_BACKWARD, 0x0400),
+        ];
+        for (flag, bits) in all {
+            assert_eq!(flag, MediaControlFlags(bits));
+        }
+        assert_eq!(
+            MediaControlFlags::PLAY | MediaControlFlags::VOLUME,
+            MediaControlFlags(0x0101)
+        );
         assert!(!flags.is_empty());
         assert!(MediaControlFlags(0).is_empty());
         assert!(MediaControlFlags::default().is_empty());
