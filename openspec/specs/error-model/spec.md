@@ -86,7 +86,8 @@ without audio.
 
 ### Requirement: InvalidArgument covers every value that is not valid
 `Error::InvalidArgument` SHALL mean that a value is outside its range, an option of a connect or
-pairing call is not valid, a PIN is not only digits, or text is not a MAC address.
+pairing call is not valid, a PIN is not only digits, text is not a MAC address, or an MRP message
+is over 4 MiB.
 
 #### Scenario: Value that is not valid
 - **WHEN** a call fails with `Error::InvalidArgument`
@@ -95,8 +96,8 @@ pairing call is not valid, a PIN is not only digits, or text is not a MAC addres
 ### Requirement: Argument names the value that is not valid
 `Error::InvalidArgument` SHALL name the argument with one `Argument` value: `Volume`, `Position`,
 `Seconds`, `Rate`, `Rating`, `PacketSize`, `Timeout`, `ConnectTimeout`, `StallTimeout`,
-`WriteTimeout`, `Name`, `MacAddress` or `Pin`. The error text SHALL be `invalid ` followed by
-`Argument::as_str`, which is lowercase except for `MAC` and `PIN`. `Argument` SHALL be
+`WriteTimeout`, `Name`, `MacAddress`, `Pin` or `MessageSize`. The error text SHALL be `invalid `
+followed by `Argument::as_str`, which is lowercase except for `MAC` and `PIN`. `Argument` SHALL be
 `#[non_exhaustive]`.
 
 #### Scenario: Packet size text
@@ -262,7 +263,7 @@ for every other error, also other pairing errors. It SHALL NOT look through pair
 - **THEN** `is_rejected` is true
 
 ### Requirement: is_too_large tells that a Companion message was too large
-`Error::is_too_large` SHALL be true only for a Companion frame that is larger than the frame
+`Error::is_too_large` SHALL be true for a Companion frame that is larger than the frame
 limit. From a call on an open connection it is our message, for example a very long text or URL;
 `companion-connection` says what is sent then. From `closed` and from Companion connect after pair
 verify it is a frame from the device. From Companion pairing it is a name, model or client id that
@@ -399,3 +400,19 @@ errors of `ratv-codec`, SHALL implement `Clone`, `PartialEq` and `Eq`. Each SHAL
 #### Scenario: Compare MRP errors
 - **WHEN** a caller compares two `ratv_mrp::Error::Truncated` values
 - **THEN** they are equal, and a clone of one is equal to it
+
+### Requirement: is_too_large tells that an MRP message was too large
+`Error::is_too_large` SHALL also be true for `Error::InvalidArgument(Argument::MessageSize)`: an
+MRP message from a caller that is larger than 4 MiB after encoding.
+
+#### Scenario: Very large MRP message
+- **WHEN** `mrp::Client::send` is called with a message over 4 MiB after encoding
+- **THEN** the call fails with an error where `is_too_large` and `is_not_sent` are true
+
+### Requirement: TaskPanicked names a panic of the background task
+`Error::TaskPanicked` SHALL be the reason from `closed` when the background task of a connection
+panicked. It is a bug in the library. `is_transient` and `is_not_sent` SHALL be false for it.
+
+#### Scenario: Reason after a panic
+- **WHEN** the background task panics
+- **THEN** `closed` returns `Error::TaskPanicked`, and `is_transient` is false

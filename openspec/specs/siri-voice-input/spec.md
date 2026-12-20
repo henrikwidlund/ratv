@@ -162,7 +162,8 @@ audio was sent.
 
 ### Requirement: finish without audio fails with SiriNoAudio
 When no audio was sent, `finish` SHALL still release Siri and then fail with
-`Error::SiriNoAudio`. If the release fails, it SHALL fail with the error of the release.
+`Error::SiriNoAudio`, except over MRP after a send gave up (see "MRP finish keeps the
+not-recording error of a send"). If the release fails, it SHALL fail with the error of the release.
 
 #### Scenario: No audio given
 - **WHEN** a caller calls `finish` without sending audio
@@ -209,7 +210,8 @@ SHALL NOT count: `ended` SHALL stay false and the audio SHALL be sent.
 ### Requirement: PCM input
 `Siri::push_pcm` (its feature gate is in `build-features-and-platforms`) SHALL take
 signed 16-bit, 16 kHz, mono PCM in chunks of any size and encode each 20 ms frame as one Opus
-packet. `finish` SHALL encode the last part frame, filled with silence. A caller should not mix
+packet. `finish` SHALL encode the last part frame, filled with silence, except over MRP after a
+give-up (see "MRP finish keeps the not-recording error of a send"). A caller should not mix
 `push_pcm` with `send`.
 
 #### Scenario: Chunks that do not match frames
@@ -254,3 +256,13 @@ navigation for some minutes.
 #### Scenario: Developer ends a Siri request
 - **WHEN** a developer reads the docs of `Siri::finish`
 - **THEN** the docs say to keep the connection open for about 20 s and to call `finish` before `ended` is true
+
+### Requirement: MRP finish keeps the not-recording error of a send
+Over MRP, when `send` or `push_pcm` failed with `Error::SiriNotRecording` and dropped the kept
+audio, and no audio was kept or sent after that, `finish` SHALL release Siri and then fail with
+`Error::SiriNotRecording`, not with `Error::SiriNoAudio`. If the release fails, it SHALL fail with
+the error of the release. The give-up of `push_pcm` SHALL also drop the last part frame.
+
+#### Scenario: Siri off and finish after the send failed
+- **WHEN** over MRP the device never records, `send` fails with `Error::SiriNotRecording` after 30 s of kept audio, and the caller then calls `finish`
+- **THEN** the Siri button up is sent and `finish` fails with `Error::SiriNotRecording`
