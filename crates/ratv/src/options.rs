@@ -91,8 +91,20 @@ pub struct ClientOptions {
     /// forward and rewind but do not handle them well. For these apps,
     /// `begin_fast_forward` and `begin_rewind` skip instead when the app
     /// lists skip. The default has Disney+, which does not stop when asked:
-    /// it continues, or goes back to the start position.
+    /// it continues, or goes back to the start position. For these apps,
+    /// `skip` while paused acts as while playing, see `seek_skips_while_paused`.
     pub skip_only_apps: Vec<String>,
+    #[cfg_attr(
+        all(feature = "companion", feature = "mrp"),
+        doc = "Used by [`AppleTv::skip`](crate::AppleTv::skip): while the item is"
+    )]
+    #[cfg_attr(
+        not(all(feature = "companion", feature = "mrp")),
+        doc = "Used by `AppleTv::skip`: while the item is"
+    )]
+    /// paused, it seeks instead of sending a skip. The rules are in its
+    /// docs. The default is true.
+    pub seek_skips_while_paused: bool,
 }
 
 impl ClientOptions {
@@ -161,6 +173,7 @@ impl Default for ClientOptions {
             max_silent_timeouts: 2,
             state_wait: Duration::from_secs(1),
             skip_only_apps: vec!["com.disney.disneyplus".into()],
+            seek_skips_while_paused: true,
         }
     }
 }
@@ -232,6 +245,7 @@ mod tests {
         assert_eq!(c.max_silent_timeouts, 2);
         assert_eq!(c.state_wait, Duration::from_secs(1));
         assert_eq!(c.skip_only_apps, ["com.disney.disneyplus"]);
+        assert!(c.seek_skips_while_paused);
     }
 
     #[test]

@@ -2575,3 +2575,96 @@ async fn a_dropped_socket_is_a_plain_close_for_the_fake() {
     let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(log)));
     assert!(dropped.is_err(), "the fake did not see the plain close");
 }
+
+/// Connects `AppleTv` over MRP only to a fake device whose item is paused at
+/// 100 s, with a length of 240 s.
+#[cfg(feature = "companion")]
+async fn paused_device(options: &ClientOptions) -> (Device, ratv::AppleTv) {
+    let device = start_device().await;
+    device.log.lock().unwrap().paused = true;
+    let endpoints = ratv::Endpoints::new(
+        None,
+        Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+    );
+    let tv = ratv::AppleTv::connect(&endpoints, &credentials(), options)
+        .await
+        .unwrap();
+    (device, tv)
+}
+
+/// While paused, skips seek. Fast skips build on the last target, until a
+/// key, `play` or a failed seek ends the chain. After a seek, the next skip
+/// builds on its target. The fake device does not change its position, as
+/// when the device reports the seeks late. Each step of a chain is one
+/// loopback round trip, well within the 3 s of a chain.
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn paused_skips_seek() {
+    use ratv::Key;
+
+    let (device, tv) = paused_device(&options()).await;
+    // Clones share the chain.
+    let clone = tv.clone();
+    tv.skip(10.0).await.unwrap();
+    clone.skip(10.0).await.unwrap();
+    tv.skip(10.0).await.unwrap();
+    // A key can move the position: the next skip starts from the report.
+    tv.press(Key::Select).await.unwrap();
+    tv.skip(10.0).await.unwrap();
+    // So can `play`, here sent as the play/pause key.
+    tv.play().await.unwrap();
+    tv.skip(10.0).await.unwrap();
+    // A seek starts the chain at its target.
+    tv.seek(50.0).await.unwrap();
+    tv.skip(-10.0).await.unwrap();
+    // A failed seek ends the chain.
+    let seek = Command::SeekToPlaybackPosition as i32;
+    device.log.lock().unwrap().not_supported.push(seek);
+    let err = tv.skip(10.0).await.unwrap_err();
+    assert!(matches!(err, Error::CommandFailed { .. }), "{err}");
+    device.log.lock().unwrap().not_supported.clear();
+    tv.skip(10.0).await.unwrap();
+    // Clamped to the length.
+    tv.skip(1000.0).await.unwrap();
+    // The app lists `SkipBackward` but not `BeginRewind`, so rewind skips
+    // 10 s and builds on the chain too.
+    for _ in 0..2 {
+        tv.begin_rewind().await.unwrap();
+        tv.end_rewind().await.unwrap();
+    }
+    tv.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    assert!(
+        log.commands.iter().all(|&c| c == seek),
+        "{:?}",
+        log.commands
+    );
+    assert_eq!(
+        log.seeks,
+        [
+            110.0, 120.0, 130.0, 110.0, 110.0, 50.0, 40.0, 50.0, 110.0, 240.0, 230.0, 220.0
+        ]
+    );
+}
+
+/// With the option off, or for an app in `skip_only_apps`, a skip while
+/// paused sends the skip.
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn paused_skips_can_be_turned_off() {
+    let mut off = options();
+    off.seek_skips_while_paused = false;
+    let mut skip_only = options();
+    skip_only.skip_only_apps = vec!["com.apple.TVMusic".into()];
+    for options in [off, skip_only] {
+        let (device, tv) = paused_device(&options).await;
+        tv.skip(-10.0).await.unwrap();
+        tv.close().await.unwrap();
+        device.log.assert_closes(3).await;
+        let log = device.log.lock().unwrap();
+        assert_eq!(log.commands, [Command::SkipBackward as i32]);
+        assert!(log.seeks.is_empty(), "{:?}", log.seeks);
+    }
+}

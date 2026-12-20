@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::companion::{
@@ -16,6 +17,7 @@ use crate::mrp::{
     self, Artwork, Button, ChapterJump, Command, LanguageOption, NowPlaying, PlaybackState,
     RepeatMode, ShuffleMode,
 };
+use crate::paused_skips::{self, PausedSkips};
 use crate::{Argument, ClientOptions, Credentials, Error, PairOptions, Siri, log, now_playing};
 
 /// Gives back a wake claim of [`AppleTv::play_pause`] when dropped while
@@ -296,6 +298,8 @@ struct Policy {
     state_wait: Duration,
     /// See [`ClientOptions::skip_only_apps`].
     skip_only_apps: Box<[String]>,
+    /// See [`ClientOptions::seek_skips_while_paused`].
+    seek_skips_while_paused: bool,
 }
 
 impl Policy {
@@ -303,6 +307,7 @@ impl Policy {
         Arc::new(Self {
             state_wait: options.state_wait,
             skip_only_apps: options.skip_only_apps.clone().into_boxed_slice(),
+            seek_skips_while_paused: options.seek_skips_while_paused,
         })
     }
 }
@@ -412,6 +417,7 @@ pub struct AppleTv {
     companion: Option<companion::Client>,
     mrp: Option<mrp::Client>,
     scrubs: Arc<Scrubs>,
+    paused: Arc<PausedSkips>,
     policy: Arc<Policy>,
     /// Now playing: merged when Companion connected, else from MRP. After
     /// Companion closes, MRP data only.
@@ -449,7 +455,13 @@ impl AppleTv {
                 connect_clients(endpoints, credentials, options, true, true).await;
             let companion = split(Protocol::Companion, companion);
             let mrp = split(Protocol::Mrp, mrp);
-            let tv = Self::assemble(companion, mrp, Arc::default(), Policy::new(options))?;
+            let tv = Self::assemble(
+                companion,
+                mrp,
+                Arc::default(),
+                Arc::default(),
+                Policy::new(options),
+            )?;
             tv.log_connect();
             Ok(tv)
         }
@@ -460,10 +472,10 @@ impl AppleTv {
     /// Makes a handle from clients that were connected on their own, for
     /// example with [`companion::Client::connect`] and [`mrp::Client::connect`].
     /// Both must be connected to the same device. Uses
-    /// [`ClientOptions::state_wait`] and [`ClientOptions::skip_only_apps`]
-    /// from `options`; playback and volume calls wait as after
-    /// [`connect`](Self::connect), counted from the end of
-    /// [`mrp::Client::connect`].
+    /// [`ClientOptions::state_wait`], [`ClientOptions::skip_only_apps`] and
+    /// [`ClientOptions::seek_skips_while_paused`] from `options`; playback
+    /// and volume calls wait as after [`connect`](Self::connect), counted
+    /// from the end of [`mrp::Client::connect`].
     /// [`connect_error`](Self::connect_error) is `None` for both protocols.
     ///
     /// A client that has closed is kept, as in a handle where that protocol
@@ -479,6 +491,7 @@ impl AppleTv {
         Self::assemble(
             (companion, None),
             (mrp, None),
+            Arc::default(),
             Arc::default(),
             Policy::new(options),
         )
@@ -505,8 +518,9 @@ impl AppleTv {
     ///   are dropped or all its protocols have closed.
     ///
     /// A closed protocol that does not connect again is not in the new handle.
-    /// The new handle keeps [`ClientOptions::state_wait`] and
-    /// [`ClientOptions::skip_only_apps`] of `self`.
+    /// The new handle keeps [`ClientOptions::state_wait`],
+    /// [`ClientOptions::skip_only_apps`] and
+    /// [`ClientOptions::seek_skips_while_paused`] of `self`.
     ///
     /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of
     /// zero, also when all protocols are open.
@@ -587,11 +601,11 @@ impl AppleTv {
         if new_companion.is_none() && new_mrp.is_none() {
             return Err(first_error(companion_error, mrp_error));
         }
-        // A new MRP connection has no scrub state yet.
-        let scrubs = if new_mrp.is_some() {
-            Arc::default()
+        // A new MRP connection has no scrub state and no seeks yet.
+        let (scrubs, paused) = if new_mrp.is_some() {
+            (Arc::default(), Arc::default())
         } else {
-            self.scrubs.clone()
+            (self.scrubs.clone(), self.paused.clone())
         };
         let tv = Self::assemble(
             (
@@ -600,6 +614,7 @@ impl AppleTv {
             ),
             (new_mrp.or_else(|| mrp.cloned()), mrp_error),
             scrubs,
+            paused,
             self.policy.clone(),
         )?;
         tv.log_connect();
@@ -612,6 +627,7 @@ impl AppleTv {
         (companion, companion_error): (Option<companion::Client>, Option<Arc<Error>>),
         (mrp, mrp_error): (Option<mrp::Client>, Option<Arc<Error>>),
         scrubs: Arc<Scrubs>,
+        paused: Arc<PausedSkips>,
         policy: Arc<Policy>,
     ) -> Result<Self, Error> {
         let (now_playing, merge) = match (&companion, &mrp) {
@@ -630,6 +646,7 @@ impl AppleTv {
             companion,
             mrp,
             scrubs,
+            paused,
             policy,
             now_playing,
             merge,
@@ -725,8 +742,10 @@ impl AppleTv {
         }
     }
 
-    /// Route for a key: Companion first.
+    /// Route for a key: Companion first. A key can move the position, so
+    /// this ends the chain of seeks while paused.
     fn key_route(&self, key: Key) -> Result<Route<'_, HidCommand, Button>, Error> {
+        self.paused.end();
         self.route(false, key.hid(), key.button()).ok_or_else(|| {
             if key.button().is_none() {
                 Error::NotConnected(Protocol::Companion)
@@ -1010,6 +1029,7 @@ impl AppleTv {
         command: Command,
         fallback: Option<MediaControl>,
     ) -> Result<(), Error> {
+        self.paused.end();
         self.wait_for_commands().await;
         let support = self.support(check);
         match self.media_route(support, fallback)? {
@@ -1031,6 +1051,7 @@ impl AppleTv {
 
     /// Toggles with the MRP command if the app lists it, else with the play/pause key.
     async fn toggle(&self) -> Result<(), Error> {
+        self.paused.end();
         if self.support(Command::TogglePlayPause) == Support::Yes {
             self.need_mrp()?.command(Command::TogglePlayPause).await
         } else {
@@ -1086,6 +1107,7 @@ impl AppleTv {
     /// sent a state since. If the device sent the screensaver state again
     /// during a failed wake, a later call can press Menu again.
     pub async fn play_pause(&self) -> Result<(), Error> {
+        self.paused.end();
         if let Some(c) = self.open_companion()
             && c.claim_wake()
         {
@@ -1171,20 +1193,98 @@ impl AppleTv {
 
     /// Seeks to `position` seconds. Needs MRP. A position that is not finite
     /// gives [`Error::InvalidArgument`].
+    ///
+    /// While paused, a [`skip`](Self::skip) right after this builds on
+    /// `position`, at least 0 and at most the known length, see
+    /// [`skip`](Self::skip). The app can start playback after a seek while
+    /// paused.
     pub async fn seek(&self, position: f64) -> Result<(), Error> {
         crate::finite(position, Argument::Position)?;
-        self.need_mrp()?.seek(position).await
+        match self.paused_view() {
+            Some(view) => self.paused.seek(view, position, Instant::now()),
+            None => self.paused.end(),
+        }
+        self.chain_seek(position).await
+    }
+
+    /// Sends a seek. If it fails or its future is dropped, this ends the
+    /// chain of seeks while paused: the seek may not have been sent.
+    async fn chain_seek(&self, position: f64) -> Result<(), Error> {
+        let guard = self.paused.end_guard();
+        let result = match self.need_mrp() {
+            Ok(m) => m.seek(position).await,
+            Err(err) => Err(err),
+        };
+        if result.is_ok() {
+            guard.keep();
+        }
+        result
+    }
+
+    /// True if the app of `np` is in [`ClientOptions::skip_only_apps`].
+    fn skip_only(&self, np: &NowPlaying) -> bool {
+        np.app
+            .as_deref()
+            .is_some_and(|a| self.policy.skip_only_apps.iter().any(|s| s == a))
+    }
+
+    /// The values for a seek instead of a skip while paused, or `None` if
+    /// it does not apply, see [`ClientOptions::seek_skips_while_paused`].
+    fn paused_view(&self) -> Option<paused_skips::View> {
+        if !self.policy.seek_skips_while_paused || self.state() != Some(PlaybackState::Paused) {
+            return None;
+        }
+        self.with_now_playing(|np| {
+            if self.skip_only(np)
+                || Support::of(np, Command::SeekToPlaybackPosition) != Support::Yes
+            {
+                return None;
+            }
+            paused_skips::View::of(np, mrp::cocoa_time(SystemTime::now()))
+        })
+        .flatten()
     }
 
     /// Skips `seconds` forward, or backward if negative.
     /// Seeks instead if the app supports seeking but not skipping.
     /// A value that is not finite, or too large for a 32-bit float, gives
     /// [`Error::InvalidArgument`].
+    ///
+    /// Seeks while paused, by default. In the Apple TV app on tvOS 27.2.1,
+    /// skips after a pause are dropped, but a seek moves. So while the item
+    /// is paused, its position is known, MRP is open, the app lists
+    /// [`Command::SeekToPlaybackPosition`] and the app is not in
+    /// [`ClientOptions::skip_only_apps`], this seeks to the position plus
+    /// `seconds`, at least 0 and at most the length when it is known.
+    /// [`ClientOptions::seek_skips_while_paused`] turns this off.
+    ///
+    /// The device reports a seek up to about 1 s later. So a skip within 3 s
+    /// of the last seek of a skip or [`seek`](Self::seek) builds on the
+    /// target of that seek, if the item is the same and the reported
+    /// position is at most 0.5 s outside the range of the start position
+    /// and these targets. A seek of a skip or `seek` that fails or is
+    /// canceled, a skip or seek while not paused, and the key, touch and
+    /// playback calls that can move the position end this. The clones of a
+    /// handle share it.
+    ///
+    /// The app can start playback after a skip or seek while paused, also
+    /// after a plain skip.
     pub async fn skip(&self, seconds: f64) -> Result<(), Error> {
         // MRP sends a 32-bit float. Checked here, so all ways behave the same.
         #[allow(clippy::cast_possible_truncation)]
         crate::finite(f64::from(seconds as f32), Argument::Seconds)?;
         self.wait_for_commands().await;
+        let Some(view) = self.paused_view() else {
+            self.paused.end();
+            return self.send_skip(seconds).await;
+        };
+        let to = self.paused.skip(view, seconds, Instant::now());
+        tracing::debug!(seconds, to, "skip while paused: seek");
+        self.chain_seek(to).await
+    }
+
+    /// Sends the skip, or seeks if the app supports seeking but not skipping.
+    async fn send_skip(&self, seconds: f64) -> Result<(), Error> {
         let check = if seconds < 0.0 {
             Command::SkipBackward
         } else {
@@ -1230,8 +1330,8 @@ impl AppleTv {
     ///
     /// Skips forward instead if the app supports skipping, and does not support
     /// fast forward or is in [`ClientOptions::skip_only_apps`]. The skip uses
-    /// [`NowPlaying::skip_interval`]. Do not call the begin and end of one
-    /// direction at the same time.
+    /// [`NowPlaying::skip_interval`] and acts as [`skip`](Self::skip). Do not
+    /// call the begin and end of one direction at the same time.
     pub async fn begin_fast_forward(&self) -> Result<(), Error> {
         self.begin_scrub(
             Command::BeginFastForward,
@@ -1282,10 +1382,7 @@ impl AppleTv {
             } else {
                 Command::SkipBackward
             };
-            let known_bad = np
-                .app
-                .as_deref()
-                .is_some_and(|a| self.policy.skip_only_apps.iter().any(|s| s == a));
+            let known_bad = self.skip_only(np);
             if Support::of(np, skip) != Support::Yes
                 || (Support::of(np, begin) != Support::No && !known_bad)
             {
@@ -1310,6 +1407,9 @@ impl AppleTv {
         if let Some(s) = self.skip_instead(begin, forward) {
             return self.scrub_skip(forward, s).await;
         }
+        // A scrub moves the position. A skip instead keeps the chain of
+        // seeks while paused, as `skip` does.
+        self.paused.end();
         let support = self.support(begin);
         let result = match self.media_route(support, Some(fallback))? {
             Route::Companion(c, f) => c.media(f).await,
@@ -1449,6 +1549,7 @@ impl AppleTv {
         command: Command,
         jump: impl FnOnce(&NowPlaying, f64) -> Option<ChapterJump>,
     ) -> Result<(), Error> {
+        self.paused.end();
         self.wait_for_commands().await;
         let m = self.need_mrp()?;
         // The last value of a closed connection would give `NoChapter`.
@@ -1503,6 +1604,7 @@ impl AppleTv {
 
     /// Plays `NowPlaying::up_next[index]`. Needs MRP.
     pub async fn play_queue_item(&self, index: usize) -> Result<(), Error> {
+        self.paused.end();
         self.need_mrp()?.play_queue_item(index).await
     }
 
@@ -1534,6 +1636,7 @@ impl AppleTv {
     /// back to normal speed after a scan, use [`play`](Self::play). Without a
     /// command list from the app, no rate is accepted.
     pub async fn set_playback_rate(&self, rate: f32) -> Result<(), Error> {
+        self.paused.end();
         crate::finite(f64::from(rate), Argument::Rate)?;
         self.wait_for_commands().await;
         self.need_mrp()?.set_playback_rate(rate).await
@@ -1646,6 +1749,7 @@ impl AppleTv {
         to: (f64, f64),
         duration: Duration,
     ) -> Result<(), Error> {
+        self.paused.end();
         self.need_companion()?.swipe(from, to, duration).await
     }
 
@@ -1653,6 +1757,7 @@ impl AppleTv {
     /// Other values are limited to this range, and NaN is 0.0. Needs Companion.
     /// The device does not answer, so `Ok` only means that the message was queued.
     pub async fn tap(&self, x: f64, y: f64) -> Result<(), Error> {
+        self.paused.end();
         self.need_companion()?.tap(x, y).await
     }
 

@@ -447,6 +447,10 @@ does not list the command.
   forward and back instead when the app lists skip (apps in
   `ClientOptions::skip_only_apps`).
   HBO Max and Netflix do not list them. Skip works in all three.
+- Skip while paused: the Apple TV app drops skips after a pause. So
+  `AppleTv::skip` seeks while paused, except for apps in `skip_only_apps`.
+  `ClientOptions::seek_skips_while_paused` turns this off. The app can start
+  playback after a skip or seek while paused.
 - Playback speed: some apps list `ChangePlaybackRate` without any rates, or
   with scan rates only. Apple Podcasts then skips to the next episode, and
   the Apple TV app changes its scan speed. So `set_playback_rate` sends only

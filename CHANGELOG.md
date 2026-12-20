@@ -80,6 +80,12 @@ First release, version 0.1.0.
 - `ClientOptions::skip_only_apps` (bundle ids): for these apps,
   `begin_fast_forward` and `begin_rewind` skip when the app lists skip. The
   default has Disney+.
+- `AppleTv::skip` seeks while the item is paused, because the Apple TV app
+  on tvOS 27.2.1 drops skips after a pause. Fast skips build on the last
+  seek, so held and fast skips keep moving the position. Apps in
+  `skip_only_apps` keep the skip. `ClientOptions::seek_skips_while_paused`
+  (on by default) turns this off. The app can start playback after a skip
+  or seek while paused.
 - Audio and subtitle languages: turn on and off, turn off subtitles.
 - Play queue (`NowPlaying::up_next`): read the items after the current one
   and play one with `play_queue_item`.

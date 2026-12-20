@@ -65,4 +65,5 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0035](0035-ci-builds-the-docs-as-docs-rs-does.md) | CI builds the docs as docs.rs does | Accepted |
 | [0036](0036-personal-data-stays-out-of-logs-and-debug.md) | Personal data and secrets stay out of logs and Debug output | Accepted |
 | [0037](0037-performance-first-every-allocation-test-checks-the-effect.md) | Performance first; every allocation test checks the effect | Accepted |
+| [0038](0038-a-skip-while-paused-is-a-seek.md) | A skip while paused is sent as a seek | Accepted |
 

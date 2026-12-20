@@ -64,6 +64,8 @@ struct Log {
     no_item: NoItem,
     /// Nothing plays: the device sends no state at connect.
     idle: bool,
+    /// The item is paused at 100 s.
+    paused: bool,
     /// Does not answer `CLIENT_UPDATES_CONFIG`.
     no_updates_reply: bool,
     /// Queue requests for one item without artwork.
@@ -458,12 +460,12 @@ fn handle(env: &Envelope, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
     if env.is::<proto::ClientUpdatesConfigMessage>() {
         let l = log.lock().unwrap();
         let (no_item, late_commands) = (l.no_item != NoItem::None, l.late_commands);
-        let (idle, reply) = (l.idle, !l.no_updates_reply);
+        let (idle, paused, reply) = (l.idle, l.paused, !l.no_updates_reply);
         drop(l);
         let mut out = if idle {
             Vec::new()
         } else {
-            initial_state(no_item, late_commands)
+            initial_state(no_item, late_commands, paused)
         };
         // The reply comes after the state, like on a real device.
         if reply {
@@ -594,8 +596,8 @@ fn commands_state() -> Vec<u8> {
 
 /// Now playing client and state, sent after `CLIENT_UPDATES_CONFIG`.
 /// With `no_item`, a paused state without an item. With `late_commands`,
-/// without the command list.
-fn initial_state(no_item: bool, late_commands: bool) -> Vec<u8> {
+/// without the command list. With `paused`, the item is paused at 100 s.
+fn initial_state(no_item: bool, late_commands: bool, paused: bool) -> Vec<u8> {
     let client = music_client();
     let mut out = mrp(
         &proto::SetNowPlayingClientMessage {
@@ -609,10 +611,14 @@ fn initial_state(no_item: bool, late_commands: bool) -> Vec<u8> {
             client: Some(client),
             ..Default::default()
         }),
-        playback_state: Some(PlaybackState::Playing as i32),
+        playback_state: Some(if paused {
+            PlaybackState::Paused
+        } else {
+            PlaybackState::Playing
+        } as i32),
         now_playing_info: Some(proto::NowPlayingInfo {
             title: Some("Song".into()),
-            playback_rate: Some(1.0),
+            playback_rate: Some(if paused { 0.0 } else { 1.0 }),
             elapsed_time: Some(100.0),
             timestamp: Some(mrp::cocoa_time(std::time::SystemTime::now())),
             ..Default::default()

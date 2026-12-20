@@ -67,6 +67,8 @@ pub mod mrp;
 mod now_playing;
 #[cfg(any(feature = "companion", feature = "mrp"))]
 mod options;
+#[cfg(all(feature = "companion", feature = "mrp"))]
+mod paused_skips;
 #[cfg(any(feature = "companion", feature = "mrp"))]
 mod rng;
 #[cfg(all(feature = "companion", feature = "mrp"))]
