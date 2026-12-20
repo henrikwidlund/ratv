@@ -8,13 +8,13 @@ use std::hint::black_box;
 use allocation_counter::measure;
 use bytes::{Bytes, BytesMut};
 use ratv_mrp::proto::{
-    Command, CommandInfo, ContentItem, ContentItemMetadata, LanguageOption, NowPlayingClient,
-    NowPlayingInfo, PlaybackQueue, PlayerPath, SetNowPlayingClientMessage, SetStateMessage,
-    SupportedCommands, UpdateContentItemMessage,
+    Command, CommandInfo, ContentItem, ContentItemMetadata, DeviceInfoMessage, LanguageOption,
+    NowPlayingClient, NowPlayingInfo, PlaybackQueue, PlayerPath, SetNowPlayingClientMessage,
+    SetStateMessage, SupportedCommands, UpdateContentItemMessage, VolumeDidChangeMessage,
 };
 use ratv_mrp::{
-    Envelope, NowPlaying, NowPlayingState, Payload, PlaybackState, SubtitleState, encode, frames,
-    position, try_encode,
+    Envelope, NowPlaying, NowPlayingState, Payload, PlaybackState, SubtitleState, VolumeState,
+    encode, frames, position, try_encode,
 };
 
 fn set_state() -> SetStateMessage {
@@ -281,4 +281,46 @@ fn now_playing_helpers() {
     let info = measure(|| subtitles = np.subtitle_state());
     assert_eq!(info.count_total, 0, "subtitle state allocated {info:?}");
     assert_eq!(subtitles, Some(SubtitleState::Track(0)));
+}
+
+#[test]
+fn same_device_info_again() {
+    let member = |uid: &str, name: &str| DeviceInfoMessage {
+        device_uid: Some(uid.into()),
+        name: name.into(),
+        ..Default::default()
+    };
+    let info = env(&DeviceInfoMessage {
+        device_uid: Some("tv".into()),
+        name: "Living Room".into(),
+        is_group_leader: Some(true),
+        grouped_devices: vec![member("hp1", "Kitchen"), member("hp2", "Bedroom")],
+        ..Default::default()
+    });
+    let mut state = VolumeState::new();
+    assert!(state.apply(&info).unwrap());
+    let level = VolumeDidChangeMessage {
+        volume: Some(0.6),
+        output_device_uid: Some("hp1".into()),
+        ..Default::default()
+    };
+    assert!(state.apply(&env(&level)).unwrap());
+    let before = state.volume().clone();
+    assert_eq!(before.outputs.len(), 3);
+    assert_eq!(before.outputs[1].volume, Some(0.6));
+
+    let decode = measure(|| {
+        black_box(info.payload::<DeviceInfoMessage>().unwrap());
+    });
+    assert!(decode.count_total >= 1, "decode allocated {decode:?}");
+    let mut changed = true;
+    let apply = measure(|| changed = state.apply(black_box(&info)).unwrap());
+    // The same device info changes nothing and allocates only for the decode.
+    assert!(!changed);
+    assert_eq!(*state.volume(), before);
+    assert_eq!(state.output_device_uid(), Some("tv"));
+    assert_eq!(
+        apply.count_total, decode.count_total,
+        "device info allocated {apply:?}"
+    );
 }

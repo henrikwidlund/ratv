@@ -81,6 +81,10 @@ const FIRST_VALUE_WAIT: Duration = Duration::from_millis(500);
 
 /// Voice packets kept until the device records: 30 s.
 const MAX_PENDING: usize = 1500;
+/// Bytes that encoded voice packets share: about 1.4 s of audio at the
+/// voice bitrate of 24 kbit/s.
+#[cfg(feature = "opus")]
+const AUDIO_BUFFER: usize = 4096;
 /// Siri listening to voice input, from [`Client::start_siri`].
 ///
 /// Audio is kept until the device starts recording, then sent.
@@ -102,6 +106,9 @@ pub struct Siri {
     #[cfg(feature = "opus")]
     /// Boxed because it is large.
     encoder: Option<Box<ratv_mrp::VoiceEncoder>>,
+    #[cfg(feature = "opus")]
+    /// Buffer that the packets of `encoder` share.
+    audio: BytesMut,
     /// Sample number of the next packet.
     sample: u32,
     /// True while the button is held.
@@ -151,10 +158,10 @@ impl Siri {
     #[cfg(feature = "opus")]
     pub async fn push_pcm(&mut self, pcm: &[i16]) -> Result<(), Error> {
         self.check_open()?;
-        let pending = &mut self.pending;
+        let (pending, audio) = (&mut self.pending, &mut self.audio);
         self.encoder
             .get_or_insert_with(Box::default)
-            .push(pcm, |p| pending.push_back(Bytes::copy_from_slice(p)))?;
+            .push(pcm, |p| keep_packet(pending, audio, p))?;
         self.send_pending().await
     }
 
@@ -171,8 +178,8 @@ impl Siri {
     pub async fn finish(mut self) -> Result<(), Error> {
         #[cfg(feature = "opus")]
         if let Some(encoder) = &mut self.encoder {
-            let pending = &mut self.pending;
-            encoder.flush(|p| pending.push_back(Bytes::copy_from_slice(p)))?;
+            let (pending, audio) = (&mut self.pending, &mut self.audio);
+            encoder.flush(|p| keep_packet(pending, audio, p))?;
         }
         if self.pending.is_empty() && self.sample == 0 {
             let result = self.client.release(Button::Siri).await;
@@ -268,6 +275,19 @@ impl Siri {
         }
         Ok(())
     }
+}
+
+/// Keeps an encoded packet in `audio`, which the kept packets share. Once
+/// they are sent, the next packets reuse the buffer, so a packet needs no
+/// allocation. A full buffer that kept packets still use is replaced by a
+/// new one.
+#[cfg(feature = "opus")]
+fn keep_packet(pending: &mut VecDeque<Bytes>, audio: &mut BytesMut, packet: &[u8]) {
+    if audio.capacity() < packet.len() {
+        audio.reserve(AUDIO_BUFFER.max(packet.len()));
+    }
+    audio.extend_from_slice(packet);
+    pending.push_back(audio.split().freeze());
 }
 
 /// Shows counts and flags, not the audio.
@@ -1033,6 +1053,8 @@ impl Client {
             pending: VecDeque::new(),
             #[cfg(feature = "opus")]
             encoder: None,
+            #[cfg(feature = "opus")]
+            audio: BytesMut::new(),
             sample: 0,
             held: false,
             begin,

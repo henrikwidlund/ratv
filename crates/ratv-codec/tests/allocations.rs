@@ -33,7 +33,8 @@ fn opack_message() -> opack::Value<'static> {
 }
 
 /// Array of 40 strings, each written twice. The object table gets larger
-/// than the size from which the decoder uses a hash set.
+/// than the size from which the encoder and the decoder look up values by
+/// hash.
 fn opack_large_table() -> opack::Value<'static> {
     let items = (0..40)
         .map(|i| opack::Value::Str(Cow::Owned(format!("app{i}"))))
@@ -104,6 +105,23 @@ fn opack_large_table_decode() {
     assert_allocations("opack decode large table", 9, || {
         black_box(opack::decode(black_box(&bytes)).unwrap());
     });
+}
+
+#[test]
+fn opack_large_table_encode() {
+    let msg = opack_large_table();
+    let mut out = Vec::new();
+    msg.encode_into(&mut out);
+    let bytes = out.clone();
+    out.clear();
+    let info = measure(|| black_box(&msg).encode_into(&mut out));
+    // The table entries after the first 16 allocate 4 times, and the hash
+    // map once.
+    assert_eq!(
+        info.count_total, 5,
+        "opack encode large table allocated {info:?}"
+    );
+    assert_eq!(out, bytes);
 }
 
 #[test]

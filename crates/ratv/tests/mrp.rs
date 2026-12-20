@@ -708,6 +708,70 @@ async fn siri_pcm_not_recording() {
     assert_eq!(device.log.lock().unwrap().voice, []);
 }
 
+/// While the device records, encoded packets share one buffer. The counter is
+/// per thread.
+#[cfg(feature = "opus")]
+#[tokio::test]
+async fn siri_pcm_allocations() {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use allocation_counter::measure;
+
+    let device = start_device().await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap();
+    let mut siri = client.start_siri().await.unwrap();
+    // The device sends the recording state before the answer to a later
+    // request, so after this request packets are sent at once.
+    client.command(Command::Play).await.unwrap();
+    // One frame of 320 samples, as an app sends every 20 ms. Noise gives
+    // packets of some size, so the pushes below fill the shared buffer and
+    // must reuse it.
+    let mut seed = 1u32;
+    let pcm: Vec<i16> = (0..320)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as i16
+        })
+        .collect();
+    let field = |siri: &mrp::Siri, name: &str| -> usize {
+        let text = format!("{siri:?}");
+        let rest = &text[text.find(name).unwrap() + name.len()..];
+        rest[..rest.find(',').unwrap()].parse().unwrap()
+    };
+    // The first pushes start the encoder and size the shared buffer and the
+    // outbox.
+    for packets in 1..=3 {
+        siri.push_pcm(&pcm).await.unwrap();
+        device.log.wait(|l| l.voice.len() >= packets).await;
+    }
+    assert_eq!(field(&siri, "packets: "), 3);
+
+    for packets in 4..=250 {
+        let info = measure(|| {
+            let push = pin!(siri.push_pcm(&pcm));
+            // Nothing waits: the packet goes to the outbox at once.
+            let poll = push.poll(&mut Context::from_waker(Waker::noop()));
+            assert!(matches!(poll, Poll::Ready(Ok(()))));
+        });
+        assert_eq!(field(&siri, "packets: "), packets);
+        // The packet list of the voice message.
+        assert_eq!(info.count_total, 1, "push_pcm allocated {info:?}");
+        // The packet was dropped when it was sent, so the next push reuses
+        // the buffer. The wait keeps the outbox from filling.
+        device.log.wait(|l| l.voice.len() >= packets).await;
+    }
+    // The pushes wrote more than the shared buffer holds.
+    assert!(field(&siri, "bytes: ") > 2 * 4096, "{siri:?}");
+    siri.finish().await.unwrap();
+    device.log.wait(|l| l.voice.len() >= 250).await;
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
 #[cfg(feature = "companion")]
 #[tokio::test]
 async fn apple_tv_siri_without_companion_uses_mrp() {

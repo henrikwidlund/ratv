@@ -86,7 +86,10 @@ impl VolumeState {
     /// Sets the connected device and its output devices from its device info.
     /// Returns true if the output devices changed.
     pub fn set_device(&mut self, info: &DeviceInfoMessage) -> bool {
-        self.uid = output_device_uid(info).map(str::to_owned);
+        let uid = output_device_uid(info);
+        if self.uid.as_deref() != uid {
+            self.uid = uid.map(str::to_owned);
+        }
         // The device itself plays audio only when it leads the group and is no proxy.
         let own = (info.is_group_leader == Some(true) && info.is_proxy_group_player != Some(true))
             .then_some((own_output_uid(info), info.name.as_str()));
@@ -94,8 +97,12 @@ impl VolumeState {
             .grouped_devices
             .iter()
             .map(|d| (d.device_uid.as_deref(), d.name.as_str()));
+        let devices = own.into_iter().chain(grouped);
+        if same_outputs(&self.volume.outputs, devices.clone()) {
+            return false;
+        }
         let old = std::mem::take(&mut self.volume.outputs);
-        for (uid, name) in own.into_iter().chain(grouped) {
+        for (uid, name) in devices {
             // A UID that is listed again is skipped: the first entry counts.
             let Some(uid) = uid else { continue };
             if self.volume.outputs.iter().any(|o| o.uid == uid) {
@@ -233,6 +240,26 @@ impl VolumeState {
             _ => true,
         }
     }
+}
+
+/// True if `devices` gives the same outputs as `outputs`, by the rules of
+/// [`VolumeState::set_device`].
+fn same_outputs<'a>(
+    outputs: &[OutputDevice],
+    devices: impl Iterator<Item = (Option<&'a str>, &'a str)>,
+) -> bool {
+    let mut n = 0;
+    for (uid, name) in devices {
+        let Some(uid) = uid else { continue };
+        if outputs[..n].iter().any(|o| o.uid == uid) {
+            continue;
+        }
+        match outputs.get(n) {
+            Some(o) if o.uid == uid && o.name == name => n += 1,
+            _ => return false,
+        }
+    }
+    n == outputs.len()
 }
 
 /// A level from the device, limited to 0.0 to 1.0, or `None` if it is not
@@ -438,6 +465,38 @@ mod tests {
         assert!(t.apply(&env(&twice)).unwrap());
         let names: Vec<_> = t.volume().outputs.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["Living Room", "Kitchen"]);
+        assert!(!t.apply(&env(&twice)).unwrap());
+        // A device without a UID is skipped.
+        let mut no_uid = twice.clone();
+        no_uid
+            .grouped_devices
+            .insert(0, DeviceInfoMessage::default());
+        assert!(!t.apply(&env(&no_uid)).unwrap());
+        // A new UID for volume messages alone does not change the outputs.
+        let mut clustered = twice.clone();
+        clustered.cluster_id = Some("group".into());
+        assert!(!t.apply(&env(&clustered)).unwrap());
+        assert_eq!(t.output_device_uid(), Some("group"));
+        // A device that joins, a new order, a new name, and a device that
+        // leaves, are changes.
+        let mut joined = twice.clone();
+        joined.grouped_devices.push(member("hp3", "Bedroom"));
+        assert!(t.apply(&env(&joined)).unwrap());
+        assert_eq!(t.volume().outputs.len(), 3);
+        joined.grouped_devices.reverse();
+        assert!(t.apply(&env(&joined)).unwrap());
+        let names: Vec<_> = t.volume().outputs.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["Living Room", "Bedroom", "Other"]);
+        joined.grouped_devices[0].name = "Bedroom 2".into();
+        assert!(t.apply(&env(&joined)).unwrap());
+        assert_eq!(t.volume().outputs[1].name, "Bedroom 2");
+        let mut renamed = twice;
+        renamed.grouped_devices[0].name = "Kitchen 2".into();
+        assert!(t.apply(&env(&renamed)).unwrap());
+        assert_eq!(t.volume().outputs[1].name, "Kitchen 2");
+        renamed.grouped_devices.clear();
+        assert!(t.apply(&env(&renamed)).unwrap());
+        assert_eq!(t.volume().outputs.len(), 1);
 
         // Volume of another device goes to its output, not to the connected device.
         let msg = VolumeDidChangeMessage {

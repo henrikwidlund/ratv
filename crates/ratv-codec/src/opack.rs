@@ -7,13 +7,14 @@
 //! so references always resolve to the same index on both sides.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 
 /// Maximum container nesting accepted by the decoder.
 pub const MAX_DEPTH: usize = 32;
 
-/// Object table size from which the decoder looks up values in a hash set.
-/// Below it, a linear search is faster.
+/// Object table size from which the encoder and the decoder look up values
+/// by hash. Below it, a linear search is faster.
 const SET_FROM: usize = 32;
 
 /// Object table entries kept without allocating.
@@ -263,6 +264,9 @@ pub struct Encoder<'b> {
     out: &'b mut Vec<u8>,
     // Byte ranges in `out` of values in the object table.
     objects: Table<(usize, usize)>,
+    // Hash of each value in `objects` to its first index, once the table is
+    // large. Values with the same hash keep the first index.
+    seen: Option<HashMap<u64, usize>>,
     // Values written in the open container. Only in debug builds.
     #[cfg(debug_assertions)]
     values: usize,
@@ -274,6 +278,7 @@ impl<'b> Encoder<'b> {
         Self {
             out,
             objects: Table::new((0, 0)),
+            seen: None,
             #[cfg(debug_assertions)]
             values: 0,
         }
@@ -494,17 +499,33 @@ impl<'b> Encoder<'b> {
         if end - start <= 1 {
             return;
         }
-        let new = &self.out[start..end];
-        let found = self
-            .objects
-            .iter()
-            .position(|(s, e)| self.out[s..e] == *new);
-        match found {
-            Some(index) => {
-                self.out.truncate(start);
-                write_reference(self.out, index);
+        let out = &*self.out;
+        let new = &out[start..end];
+        let hash = self.seen.as_ref().map(|seen| seen.hasher().hash_one(new));
+        let first = hash.and_then(|h| self.seen.as_ref()?.get(&h).copied());
+        let found = match first {
+            // No value in the table has this hash.
+            None if hash.is_some() => None,
+            Some(i) if self.objects.get(i).is_some_and(|(s, e)| out[s..e] == *new) => Some(i),
+            // A small table, or another value with the same hash.
+            _ => self.objects.iter().position(|(s, e)| out[s..e] == *new),
+        };
+        if let Some(index) = found {
+            self.out.truncate(start);
+            write_reference(self.out, index);
+            return;
+        }
+        let index = self.objects.len();
+        self.objects.push((start, end));
+        if let (Some(seen), Some(h)) = (&mut self.seen, hash) {
+            seen.entry(h).or_insert(index);
+        } else if self.seen.is_none() && self.objects.len() >= SET_FROM {
+            let mut seen = HashMap::with_capacity(SET_FROM * 2);
+            for (i, (s, e)) in self.objects.iter().enumerate() {
+                let h = seen.hasher().hash_one(&self.out[s..e]);
+                seen.entry(h).or_insert(i);
             }
-            None => self.objects.push((start, end)),
+            self.seen = Some(seen);
         }
     }
 }
@@ -1120,6 +1141,26 @@ mod tests {
             ]
         );
         assert_eq!(decode(&out).unwrap(), v);
+    }
+
+    #[test]
+    fn reference_after_hash_collision() {
+        let mut out = Vec::new();
+        let mut e = Encoder::new(&mut out);
+        // 32 values start the hash map.
+        for i in 0..32 {
+            e.str(&format!("s{i}"));
+        }
+        // "new" gets the hash entry of "s0", as another value with the same
+        // hash would.
+        let seen = e.seen.as_mut().unwrap();
+        let hash = seen.hasher().hash_one(&b"\x43new"[..]);
+        seen.insert(hash, 0);
+        e.str("new").str("new").str("s0");
+        assert_eq!(
+            out[out.len() - 6..],
+            [0x43, b'n', b'e', b'w', 0xA0 + 32, 0xA0]
+        );
     }
 
     #[test]
