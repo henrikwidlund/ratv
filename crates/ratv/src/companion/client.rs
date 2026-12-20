@@ -163,8 +163,9 @@ struct Shared {
     now_playing_known: AtomicU8,
     /// Request that [`Client::refresh`] waits for, see [`PROBE_NOW_PLAYING`].
     refresh_probe: AtomicU8,
-    /// When the device started to sleep: the last `turn_off` that succeeded,
-    /// or an asleep event when no sleep was known. `None` while it is awake.
+    /// When the device started to sleep: the first `turn_off` that succeeded
+    /// or asleep event after the last awake, screensaver or idle event, or
+    /// `turn_on` that succeeded. `None` while it is awake.
     asleep_at: Mutex<Option<tokio::time::Instant>>,
     /// Last power state, see [`attention_code`] and [`WOKE`].
     /// [`NO_ATTENTION`] until the device says.
@@ -327,12 +328,13 @@ impl Shared {
         self.refresh_probe.store(probe, Ordering::Relaxed);
     }
 
-    /// After the power state fetch of the connect.
-    fn power_answered(&self, reply: Result<Bytes, Error>) {
+    /// After a power state fetch of the connect or of [`Client::refresh`].
+    /// `span` is the session span for the log.
+    fn power_answered(&self, reply: Result<Bytes, Error>, span: &Span) {
         let state = reply.and_then(|r| Ok(message::attention_response(&Message::decode(&r)?)?));
         match state {
             Ok(state) => self.power_fetched(state),
-            Err(err) => tracing::debug!(%err, "FetchAttentionState failed"),
+            Err(err) => tracing::debug!(parent: span, %err, "FetchAttentionState failed"),
         }
     }
 
@@ -514,7 +516,7 @@ impl Client {
         // If the device sent the now playing event, it came before this reply.
         shared.fetches_answered(playing.is_ok(), actions.is_ok());
         shared.set_refresh_probe(unanswered(&playing), unanswered(&power));
-        shared.power_answered(power);
+        shared.power_answered(power, &client.inner.span);
         // Older tvOS versions may not support these.
         for (id, result) in [
             ("_touchStart", touch_start),
@@ -897,22 +899,39 @@ impl Client {
     /// All events are sent before waiting for answers, so the device sees a double click.
     /// [`HidCommand::Screensaver`] events are only queued, as in [`button`](Self::button).
     /// When it fails, some of the 4 messages can still be sent, also with an
-    /// error where [`Error::is_not_sent`] is true.
+    /// error where [`Error::is_not_sent`] is true. When it fails or its
+    /// future is dropped, a release is queued, unless the first press was
+    /// not sent.
     pub async fn double_tap(&self, command: HidCommand) -> Result<(), Error> {
         let mut held = ButtonHold {
             client: self.clone(),
             command,
             armed: true,
         };
+        // Each error says if it comes from the first press.
+        let event = |state: ButtonState, first: bool| async move {
+            self.button(command, state)
+                .await
+                .map_err(|err| (err, first))
+        };
         // `try_join!` polls in order, and each request is queued on its first poll.
-        tokio::try_join!(
-            self.button(command, ButtonState::Down),
-            self.button(command, ButtonState::Up),
-            self.button(command, ButtonState::Down),
-            self.button(command, ButtonState::Up),
-        )?;
-        held.armed = false;
-        Ok(())
+        let result = tokio::try_join!(
+            event(ButtonState::Down, true),
+            event(ButtonState::Up, false),
+            event(ButtonState::Down, false),
+            event(ButtonState::Up, false),
+        );
+        match result {
+            Ok(_) => {
+                held.armed = false;
+                Ok(())
+            }
+            Err((err, first)) => {
+                // No release without a press.
+                held.armed = !(first && err.is_not_sent());
+                Err(err)
+            }
+        }
     }
 
     /// Holds a button for `duration`. The button is released also if the
@@ -1027,8 +1046,10 @@ impl Client {
     /// the now playing fetch. If that fetch got no answer in time during
     /// connect, this call does not send it. It asks for the power state to
     /// check the connection, and [`now_playing`](Self::now_playing) stays as
-    /// it was. If the power state fetch of the connect got no answer either,
-    /// this call only asks for the flags and does not check the connection,
+    /// it was. The answer sets [`last_power_state`](Self::last_power_state)
+    /// as a [`power_state`](Self::power_state) answer does. If the power
+    /// state fetch of the connect got no answer either, this call only asks
+    /// for the flags and does not check the connection,
     /// see [`refresh_checks_connection`](Self::refresh_checks_connection).
     /// The flags are then usually not set when it returns.
     /// An answer that came after the time limit of the connect step counts
@@ -1043,13 +1064,17 @@ impl Client {
         })
         .await?;
         let result = match self.inner.shared.refresh_probe.load(Ordering::Relaxed) {
-            PROBE_NOW_PLAYING => self.request(&FetchNowPlaying).await,
-            PROBE_POWER => self.request(&FetchAttentionState).await,
+            PROBE_NOW_PLAYING => self.request(&FetchNowPlaying).await.map(drop),
+            PROBE_POWER => self.request(&FetchAttentionState).await.map(|reply| {
+                self.inner
+                    .shared
+                    .power_answered(Ok(reply), &self.inner.span);
+            }),
             _ => return Ok(()),
         };
         match result {
             Err(err) if err.is_rejected() => Ok(()),
-            result => result.map(drop),
+            result => result,
         }
     }
 
@@ -1064,7 +1089,7 @@ impl Client {
 
     /// Last known power state, without a request. Read when connecting and
     /// updated with each [`Event::SystemStatus`], also an unknown one. A
-    /// fetch answer, from the connect or from
+    /// fetch answer, from the connect, from [`refresh`](Self::refresh) or from
     /// [`power_state`](Self::power_state), sets it only while there was no
     /// event and no known fetch answer, for example when the fetch during
     /// connect failed. A fetch answer that is [`AttentionState::Unknown`] is
@@ -1250,34 +1275,48 @@ impl Client {
     /// tvOS 27 ignores a Wake that comes less than about 5 s after the device
     /// starts to sleep. So this waits until 6 s have passed since the sleep
     /// started, then sends the Wake. It can take up to 6 s. The sleep start is
-    /// the time of the last [`turn_off`](Self::turn_off) that succeeded, or
-    /// of an asleep power state event when no sleep was known. This event
-    /// also comes for a sleep from another remote. An awake, screensaver or
-    /// idle event clears the sleep start. A sleep that started before this
-    /// connection was made is not known.
+    /// the time of the first [`turn_off`](Self::turn_off) that succeeded or
+    /// asleep power state event, whichever came first. This event also comes
+    /// for a sleep from another remote. An awake, screensaver or idle event,
+    /// or a `turn_on` that succeeded, clears the sleep start. A sleep that
+    /// started before this connection was made is not known. Fails at once
+    /// with [`Error::Closed`] when the connection is closed.
     ///
     /// `Ok` does not mean that the device woke. Commands sent after it work,
     /// also before [`power_state`](Self::power_state) returns `Awake`, which
     /// takes about 5 s.
     pub async fn turn_on(&self) -> Result<(), Error> {
+        if !self.inner.link.is_open() {
+            return Err(Error::Closed);
+        }
         if let Some(wait) = self.inner.shared.wake_wait() {
             tracing::debug!(parent: &self.inner.span, ?wait, "waiting before Wake");
             tokio::time::sleep(wait).await;
         }
-        self.press(HidCommand::Wake).await
+        self.press(HidCommand::Wake).await?;
+        // The awake event comes later, so a `turn_off` right after this
+        // starts a new sleep.
+        *self
+            .inner
+            .shared
+            .asleep_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        Ok(())
     }
 
     /// Puts the device to sleep.
     pub async fn turn_off(&self) -> Result<(), Error> {
         self.press(HidCommand::Sleep).await?;
         // The asleep event comes later, so a `turn_on` right after this must
-        // know already.
-        *self
-            .inner
+        // know already. A known sleep start is kept: the device has slept
+        // since then.
+        self.inner
             .shared
             .asleep_at
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(tokio::time::Instant::now());
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(tokio::time::Instant::now);
         Ok(())
     }
 
@@ -1796,7 +1835,7 @@ mod tests {
         assert_eq!(attention_from(code), AttentionState::Screensaver);
         // An unknown state from the device is kept over the connect fetch answer.
         shared.power_event(AttentionState::Unknown);
-        shared.power_answered(Ok(attention_reply(3)));
+        shared.power_answered(Ok(attention_reply(3)), &Span::none());
         let code = shared.attention.load(Ordering::Relaxed);
         assert_eq!(attention_from(code), AttentionState::Unknown);
     }

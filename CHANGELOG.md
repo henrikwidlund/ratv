@@ -36,6 +36,8 @@ First release, version 0.1.0.
 - A unicast scan waits up to 100 ms after an answer before it asks for
   missing records.
 - Discovery asks for the records of an instance name that has a dot.
+- A DNS name label over 63 bytes is cut at a char boundary, so it stays
+  valid UTF-8.
 - Discovery asks for all missing records in each round, in queries of at
   most 1200 bytes each.
 - `ratv_discovery::Collector` keeps at most 1024 instances, 1024 hosts and
@@ -62,6 +64,8 @@ First release, version 0.1.0.
   `key_down` and its release, and the matching `companion::Client` calls)
   only queues it, and `Ok` means only that. These calls do not wait for an
   answer and do not count toward `ClientOptions::max_silent_timeouts`.
+- When a Companion `double_tap` fails or its future is dropped, a release
+  is queued, unless its first press was not sent.
 - `AppleTv::play_pause` in the screensaver, with an open Companion
   connection: sends Menu at once to wake the device and does not toggle.
   Right after the MRP connect, it then waits for the app's command list
@@ -90,10 +94,10 @@ First release, version 0.1.0.
 
 - `last_power_state` on `AppleTv` and `companion::Client`: the last known
   power state. Reading it sends no request. Each power state event sets it,
-  also an event with an unknown state. A fetch answer (at connect or from
-  `power_state`) sets it only if no event and no known answer came before.
-  An unknown fetch answer is not stored, so a later answer can still set
-  it.
+  also an event with an unknown state. A fetch answer (at connect, from
+  `refresh` or from `power_state`) sets it only if no event and no known
+  answer came before. An unknown fetch answer is not stored, so a later
+  answer can still set it.
 - `refresh` on `AppleTv`, `companion::Client` and `mrp::Client`: asks the
   device for its state again, for example after the host was asleep.
   Companion asks for the media control flags and now playing, MRP for the
@@ -102,6 +106,11 @@ First release, version 0.1.0.
   `refresh` asks for the power state and not for now playing. If the
   power state fetch got no answer either, `refresh` only asks for the
   flags and `companion::Client::refresh_checks_connection` is false.
+- `turn_on` waits until 6 s have passed since the sleep started, because
+  tvOS 27 ignores an earlier wake. The sleep start is the first `turn_off`
+  that worked or asleep event after the last awake, screensaver or idle
+  event, or `turn_on` that worked. On a closed connection, `turn_on` fails
+  at once with `Error::Closed`.
 - Now playing: title, artist, state, rate, position, duration, artwork,
   audio and subtitle languages, chapters, and the extra fields of the Apple
   TV app (genre, age rating, season, episode, episode title). MRP data

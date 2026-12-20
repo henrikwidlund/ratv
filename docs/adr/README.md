@@ -48,7 +48,7 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0018](0018-scope-is-a-remote-control-with-a-display.md) | The scope is a remote control with a display | Accepted |
 | [0019](0019-features-that-fail-on-the-device-are-not-shipped.md) | Features that fail on the device are not shipped | Accepted |
 | [0020](0020-playback-follows-the-apps-command-list.md) | Playback follows the app's command list | Accepted |
-| [0021](0021-a-pressed-key-is-always-released.md) | A pressed key is always released | Accepted |
+| [0021](0021-a-pressed-key-is-always-released.md) | A pressed key is always released | Superseded by [0033](0033-a-pressed-key-is-always-released-no-release-without-a-press.md) |
 | [0022](0022-now-playing-is-mrp-with-companion-merged.md) | Now playing is MRP, with Companion merged in | Accepted |
 | [0023](0023-tvos-quirks-are-handled-only-with-device-evidence.md) | tvOS quirks are handled only with device evidence | Accepted |
 | [0024](0024-the-library-reports-facts-hosts-own-display-policy.md) | The library reports facts; hosts own their display policy | Accepted |
@@ -60,4 +60,5 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0030](0030-every-feature-set-is-checked-in-ci.md) | Every feature set is checked in CI | Accepted |
 | [0031](0031-releases-come-from-tags.md) | Releases come from tags; git only until the first release | Accepted |
 | [0032](0032-tests-wait-for-events-with-one-limit.md) | Tests wait for events, with one limit | Accepted |
+| [0033](0033-a-pressed-key-is-always-released-no-release-without-a-press.md) | A pressed key is always released, and no release without a press | Accepted |
 

@@ -1547,6 +1547,30 @@ async fn button_hold_released_when_outbox_full() {
     log.assert_closes(1).await;
 }
 
+/// A double tap whose first press does not fit in the outbox sends no
+/// release.
+#[tokio::test]
+async fn double_tap_not_pressed_sends_no_release() {
+    let (client, log, blocked) = connect_gated().await;
+    // Its release skips the outbox limit and marks the end.
+    let hold = client.button_down(HidCommand::Select).await.unwrap();
+    block_writes(&client, &blocked).await;
+    let mut queued = 0;
+    while client.send_event(&Filler(256 * 1024)).await.is_ok() {
+        queued += 1;
+        assert!(queued < 8, "outbox not full");
+    }
+    let err = client.double_tap(HidCommand::Up).await.unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    drop(hold);
+    unblock_writes(&blocked);
+    // A release from the double tap would come before the one of the hold.
+    log.wait(|l| l.hid.len() >= 2).await;
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
 #[tokio::test]
 async fn too_large_message_fails_and_connection_stays() {
     let (creds, controller) = pair().await;
@@ -1705,6 +1729,61 @@ async fn turn_on_waits_after_asleep_event() {
     assert!(took >= Duration::from_secs(6), "{took:?}");
     assert_eq!(log.lock().unwrap().hid.last(), Some(&(13, 2)));
     drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A `turn_off` while the device is known to sleep keeps the start of that
+/// sleep, so `turn_on` waits only until 6 s after it.
+#[tokio::test(start_paused = true)]
+async fn turn_off_keeps_known_sleep_start() {
+    let (client, log) = connect_with(Log::default()).await;
+    log.lock().unwrap().status_event = Some(1);
+    let mut events = client.events();
+    let start = tokio::time::Instant::now();
+    settle(&client).await;
+    let event = tokio::time::timeout(WAIT_LIMIT, events.recv()).await;
+    assert!(matches!(
+        event.unwrap().unwrap(),
+        Event::SystemStatus(AttentionState::Asleep)
+    ));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    client.turn_off().await.unwrap();
+    let took = turn_on_after(&client, start).await;
+    assert!(took >= Duration::from_secs(6), "{took:?}");
+    // From the `turn_off`, it would be 10 s.
+    assert!(took < Duration::from_secs(7), "{took:?}");
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A `turn_off` right after a `turn_on`, before the awake event, starts a
+/// new sleep, so the next `turn_on` waits again.
+#[tokio::test(start_paused = true)]
+async fn turn_off_after_turn_on_starts_new_sleep() {
+    let (client, log) = connect_with(Log::default()).await;
+    let start = tokio::time::Instant::now();
+    client.turn_off().await.unwrap();
+    let took = turn_on_after(&client, start).await;
+    assert!(took >= Duration::from_secs(6), "{took:?}");
+    let start = tokio::time::Instant::now();
+    client.turn_off().await.unwrap();
+    let took = turn_on_after(&client, start).await;
+    assert!(took >= Duration::from_secs(6), "{took:?}");
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// `turn_on` on a closed connection fails at once, also right after a sleep.
+#[tokio::test(start_paused = true)]
+async fn turn_on_closed_fails_at_once() {
+    let (client, log) = connect_with(Log::default()).await;
+    client.turn_off().await.unwrap();
+    client.close().await.unwrap();
+    let start = tokio::time::Instant::now();
+    let err = client.turn_on().await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(1), "{took:?}");
     log.assert_closes(1).await;
 }
 
@@ -1934,6 +2013,24 @@ async fn refresh_asks_power_state_without_now_playing_answer() {
         let l = log.lock().unwrap();
         assert_eq!((l.now_playing_fetches, l.attention_fetches), (1, 4));
     }
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// The power state answer of a refresh sets the last power state when the
+/// answer of the connect was unknown.
+#[tokio::test]
+async fn refresh_power_answer_sets_last_power_state() {
+    let log = Log {
+        attention_once: Some(0),
+        attention: Some(2),
+        ..Log::default()
+    };
+    let (client, log) = connect_no_now_playing(log, WAIT_LIMIT).await;
+    assert!(client.refresh_checks_connection());
+    assert_eq!(client.last_power_state(), AttentionState::Unknown);
+    client.refresh().await.unwrap();
+    assert_eq!(client.last_power_state(), AttentionState::Screensaver);
     client.close().await.unwrap();
     log.assert_closes(1).await;
 }

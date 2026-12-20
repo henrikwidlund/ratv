@@ -70,7 +70,7 @@ in the README.
     and `tap` send, also when the call fails or its future is dropped (MRP
     `double_tap` uses `press`)
   - the release that Companion `double_tap` sends when it fails or its
-    future is dropped
+    future is dropped, unless its first down event was not sent
   - the Siri release
   - the Companion session stop request of `close` and of the drop of the
     last clone

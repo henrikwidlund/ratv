@@ -109,7 +109,8 @@ impl Query {
 }
 
 /// Writes `name` as uncompressed labels. A trailing dot is optional.
-/// Labels longer than 63 bytes are cut.
+/// Labels longer than 63 bytes are cut to at most 63 bytes at a char
+/// boundary.
 pub fn write_name(out: &mut Vec<u8>, name: &str) {
     for label in name
         .trim_end_matches('.')
@@ -121,9 +122,10 @@ pub fn write_name(out: &mut Vec<u8>, name: &str) {
     out.push(0);
 }
 
-/// Writes one label. A label longer than 63 bytes is cut.
+/// Writes one label. A label longer than 63 bytes is cut to at most 63
+/// bytes at a char boundary, so it stays valid UTF-8.
 fn write_label(out: &mut Vec<u8>, label: &str) {
-    let bytes = &label.as_bytes()[..label.len().min(63)];
+    let bytes = &label.as_bytes()[..label.floor_char_boundary(63)];
     out.push(bytes.len() as u8);
     out.extend_from_slice(bytes);
 }
@@ -417,6 +419,23 @@ mod tests {
     }
 
     #[test]
+    fn long_label_is_cut_at_char_boundary() {
+        // 2-byte chars: byte 63 is in the middle of the 32nd char.
+        let label = "é".repeat(40);
+        let mut out = Vec::new();
+        write_name(&mut out, &format!("{label}.local"));
+        assert_eq!(out[0], 62);
+        assert_eq!(&out[1..63], "é".repeat(31).as_bytes());
+        assert_eq!(&out[63..], b"\x05local\x00");
+
+        let mut q = Query::new();
+        q.instance_question(&label, "_airplay._tcp.local", RecordType::TXT);
+        let msg = q.finish();
+        assert_eq!(msg[12], 62);
+        assert_eq!(&msg[13..75], "é".repeat(31).as_bytes());
+    }
+
+    #[test]
     fn response_roundtrip() {
         let mut r = Response::new();
         r.ptr("_airplay._tcp.local", "Living Room._airplay._tcp.local")
@@ -505,6 +524,19 @@ mod tests {
         #[test]
         fn parse_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..300)) {
             let _ = parse(&bytes);
+        }
+
+        #[test]
+        fn label_is_a_utf8_prefix(label in "\\PC{0,80}") {
+            let mut out = Vec::new();
+            write_label(&mut out, &label);
+            let len = usize::from(out[0]);
+            prop_assert!(len <= 63);
+            prop_assert_eq!(out.len(), 1 + len);
+            let written = std::str::from_utf8(&out[1..]).unwrap();
+            prop_assert!(label.starts_with(written));
+            // Cut only as much as needed.
+            prop_assert!(len == label.len() || len + 4 > 63);
         }
     }
 }
