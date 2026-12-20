@@ -6,7 +6,7 @@
 | **Supersedes** | [ADR 0012](0012-personal-data-and-secrets-stay-out-of-logs.md)     |
 | **Date**       | 2026-12-20                                                         |
 | **Deciders**   | `@henrikwidlund`                                                   |
-| **Related**    | [ADR 0011](0011-logs-use-tracing-with-session-spans.md), `logging-and-privacy`, [change](../../openspec/changes/debug-privacy/), [README.md](../../README.md), [crates/ratv/tests/logs.rs](../../crates/ratv/tests/logs.rs) |
+| **Related**    | [ADR 0011](0011-logs-use-tracing-with-session-spans.md), `logging-and-privacy`, OpenSpec change `debug-privacy`, [README.md](../../README.md), [crates/ratv/tests/logs.rs](../../crates/ratv/tests/logs.rs) |
 
 ## Context
 

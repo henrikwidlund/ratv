@@ -243,3 +243,12 @@ When the first down event of a Companion `double_tap` fails with an error where
 #### Scenario: Outbox full before the double tap
 - **WHEN** the outbox is over 1 MiB and the caller calls a Companion `double_tap`
 - **THEN** the call fails with `Error::QueueFull` and the device gets no event of the key
+
+### Requirement: Touch phases have fixed wire values
+A Companion touch event SHALL carry its phase in `_tPh`: 1 for `TouchPhase::Press`, 3 for
+`TouchPhase::Hold`, 4 for `TouchPhase::Release` and 5 for `TouchPhase::Click`. `swipe` and `tap`
+SHALL send a press as `Press`, a move as `Hold` and a release as `Release`.
+
+#### Scenario: A release
+- **WHEN** the caller calls `companion::Client::touch` with `TouchPhase::Release`
+- **THEN** the touch event has `_tPh` 4

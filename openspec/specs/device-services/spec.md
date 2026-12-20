@@ -33,10 +33,12 @@ said. A wake by `play_pause` sets it to `Awake` for a time, see `playback-contro
 - **THEN** `last_power_state` returns `Screensaver`
 
 ### Requirement: Turn off records the start of the sleep
-`turn_off` SHALL press the `Sleep` key over Companion. When the press works and no sleep start is
-known, the client SHALL store the time as the start of the sleep. An `Asleep` event SHALL also
-store it when no sleep start is known. An `Awake`, `Screensaver` or `Idle` event SHALL clear it,
-and so SHALL a `turn_on` whose press works.
+`turn_off` SHALL press the `Sleep` key over Companion. When a Companion `press` of `Sleep` works,
+also one from `turn_off`, and no sleep start is known, the client SHALL store the time as the
+start of the sleep. An `Asleep` event SHALL also store it when no sleep start is known. An
+`Awake`, `Screensaver` or `Idle` event SHALL clear it, and so SHALL a Companion `press` of `Wake`
+that works and was sent 6 s or more after the start, also one from `turn_on`. Other key calls
+SHALL NOT change it.
 
 #### Scenario: Sleep from another remote
 - **WHEN** no sleep start is known and the device sends an `Asleep` event
@@ -49,6 +51,18 @@ and so SHALL a `turn_on` whose press works.
 #### Scenario: Turn off while asleep
 - **WHEN** the device sent an `Asleep` event 4 s ago and the caller calls `turn_off` and then `turn_on`
 - **THEN** the `Wake` key is pressed about 6 s after the event
+
+#### Scenario: Sleep key press
+- **WHEN** the caller presses `Key::Sleep` over Companion and right after it calls `turn_on`
+- **THEN** the `Wake` key is pressed about 6 s after the `Sleep` press
+
+#### Scenario: Wake key press after the wait
+- **WHEN** the caller calls `turn_off`, presses `Key::Wake` 7 s later, and then calls `turn_off` and `turn_on`
+- **THEN** the second `Wake` is pressed about 6 s after the second `turn_off`
+
+#### Scenario: Wake key press too early
+- **WHEN** the caller calls `turn_off`, presses `Key::Wake` right after it, and then calls `turn_on`
+- **THEN** the `Wake` of `turn_on` is pressed about 6 s after the `turn_off`
 
 ### Requirement: Turn on waits until a wake can work
 tvOS 27 ignores a wake that comes less than about 5 s after the device starts to sleep. `turn_on`
@@ -187,3 +201,18 @@ the wait after a sleep.
 #### Scenario: Closed right after sleep
 - **WHEN** the caller calls `turn_off`, closes the connection and calls `turn_on`
 - **THEN** `turn_on` fails with `Error::Closed` without a wait
+
+### Requirement: The text field comes from the _tiStart answer
+The library SHALL read the focused text field from the keyed archive in `_tiD` of the `_tiStart`
+answer. An answer without `_tiD` SHALL mean that no text field has focus. The text SHALL be
+`contextBeforeInput` of the document state, and empty when it is not set or `$null`. A `_tiD`
+that is not a binary plist, or that has no session UUID, SHALL fail with
+`Error::Companion(InvalidField)`.
+
+#### Scenario: A field with no text
+- **WHEN** the `_tiStart` answer has a `_tiD` archive whose `contextBeforeInput` is `$null`
+- **THEN** `text` returns `Ok(Some(""))`
+
+#### Scenario: Data that is not a plist
+- **WHEN** the `_tiStart` answer has a `_tiD` that is not a binary plist
+- **THEN** the text call fails with `Error::Companion(InvalidField("_tiD"))`

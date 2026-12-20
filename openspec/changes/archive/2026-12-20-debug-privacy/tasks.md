@@ -17,4 +17,4 @@
 - [x] 3.2 `README.md` "Logging" and `CHANGELOG.md` entries
 - [x] 3.3 Run the verification lines of the project context
 - [x] 3.4 `npx -y @fission-ai/openspec@2.4.1 validate debug-privacy --strict --no-interactive` passes
-- [ ] 3.5 At archive: the Purpose of `openspec/specs/logging-and-privacy/spec.md` says that personal data stays out of logs and `Debug` output
+- [x] 3.5 At archive: the Purpose of `openspec/specs/logging-and-privacy/spec.md` says that personal data stays out of logs and `Debug` output

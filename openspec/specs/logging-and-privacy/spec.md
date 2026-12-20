@@ -3,7 +3,7 @@
 ## Purpose
 
 Defines what the library logs, at which level and in which span, and which secrets it never
-puts in logs or `Debug` output, and which personal data it keeps out of logs.
+puts in logs or `Debug` output, and which personal data it keeps out of logs and `Debug` output.
 
 ## Requirements
 
@@ -116,13 +116,19 @@ audio. The feature is for tests and debugging only, because these logs can hold 
 - **THEN** a `trace` line holds the whole decoded message
 
 ### Requirement: Debug of the connection buffers shows lengths only
-`Debug` of the Companion connection state, the AirPlay channel and the AirPlay data stream SHALL
-show only buffer lengths, flags, counters and limits, because their buffers can hold plain text.
-`Debug` of a `ButtonHold` SHALL show the button, not the client.
+`Debug` of the Companion connection state, the AirPlay channel, the AirPlay data stream and the
+outbox of the Companion and MRP clients SHALL show only buffer lengths, flags, counters and
+limits, because their buffers can hold plain text and audio. So `Debug` of `companion::Client`,
+`mrp::Client` and `AppleTv` SHALL show no message bytes. `Debug` of a `ButtonHold` SHALL show the
+button, not the client. This holds with and without the feature `sensitive-logs`.
 
 #### Scenario: Debug of a connection with buffered data
 - **WHEN** a caller formats the Companion connection state with `{:?}` while its buffers hold a message
 - **THEN** the output shows the buffer lengths and not the message bytes
+
+#### Scenario: Debug of a client with queued text
+- **WHEN** a caller formats an `AppleTv` with `{:?}` while text input waits in the outbox
+- **THEN** the output shows the outbox length and not the text
 
 ### Requirement: Field dumps are bounded
 The field text of an MRP message for logs (`ratv_mrp::Fields`) SHALL show messages nested deeper
@@ -133,3 +139,16 @@ their length only, and show data that is not valid protobuf as `invalid(<length>
 #### Scenario: A plist string of 300 bytes
 - **WHEN** a field holds a binary plist with a 300-byte string
 - **THEN** the field text shows `string(300)` for it
+
+### Requirement: Debug of account data and text input shows lengths only
+`Debug` of `ratv_companion::Account` SHALL show the lengths of its id and name, and `Debug` of
+`ratv_companion::text_input::TextSession` SHALL show the lengths of its UUID and text, not their
+content, also with the feature `sensitive-logs`.
+
+#### Scenario: Debug of an account
+- **WHEN** a caller formats an `Account` with id `id-123` and name `Jane Doe` with `{:?}`
+- **THEN** the output is `Account { id_len: 6, name_len: 8 }`
+
+#### Scenario: Debug of a text session
+- **WHEN** a caller formats a `TextSession` with a 16-byte UUID and the text `typed secret` with `{:?}`
+- **THEN** the output is `TextSession { uuid_len: 16, text_len: 12 }`
