@@ -223,7 +223,7 @@ const fn attention_from(code: u8) -> AttentionState {
 /// Bit in [`Shared::media_controls`] that marks the flags as known.
 const MEDIA_KNOWN: u64 = 1 << 32;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Outbox {
     /// OPACK payloads to send, each after its length as `u32` little endian.
     buf: Vec<u8>,
@@ -235,6 +235,18 @@ struct Outbox {
     close: bool,
     /// Set when requests time out and nothing is received.
     stalled: bool,
+}
+
+/// Shows lengths and flags only: the buffer can hold text input.
+impl std::fmt::Debug for Outbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Outbox")
+            .field("buf_len", &self.buf.len())
+            .field("pending", &self.pending.len())
+            .field("close", &self.close)
+            .field("stalled", &self.stalled)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Response payload, or the error the device sent.
@@ -2071,5 +2083,14 @@ mod tests {
         assert!(info.count_total <= 1, "response allocated {info:?}");
         assert!(matches!(reply_rx.try_recv(), Ok(Ok(_))));
         assert!(shared.outbox().pending.is_empty());
+    }
+
+    #[test]
+    fn outbox_debug_shows_no_content() {
+        let shared = Shared::default();
+        shared.outbox().buf.extend_from_slice(b"typed secret");
+        let text = format!("{shared:?}");
+        assert!(!text.contains("typed secret"), "{text}");
+        assert!(text.contains("buf_len: 12"), "{text}");
     }
 }

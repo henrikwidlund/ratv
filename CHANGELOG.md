@@ -253,6 +253,8 @@ First release, version 0.1.0.
   span fields when the filter is `info` or `warn`. Titles, account names,
   text input and the fields of MRP messages sent and received during Siri
   are in the logs only with feature `sensitive-logs`.
+- `Debug` of `companion::Client`, `mrp::Client` and `AppleTv` shows the
+  outbox length, not the queued messages, also with `sensitive-logs`.
 
 **Protocol crates**
 
@@ -271,5 +273,8 @@ First release, version 0.1.0.
   `FrameTooLarge`.
 - `Debug` of `ratv_companion::Connection`, `ratv_airplay::Channel` and
   `ratv_airplay::DataStream` shows buffer lengths, not content.
+- `Debug` of `ratv_companion::Account` and
+  `ratv_companion::text_input::TextSession` shows the lengths of their
+  fields, not the account data or text.
 
 [Unreleased]: https://github.com/henrikwidlund/ratv/commits/main

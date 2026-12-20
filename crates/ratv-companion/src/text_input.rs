@@ -13,13 +13,23 @@ use crate::Error;
 use crate::message::{Message, MessageType, Outgoing};
 
 /// Focused text field.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TextSession {
     /// Session UUID bytes, used as target of text operations.
     pub uuid: Vec<u8>,
     /// Text before the cursor.
     pub text: String,
+}
+
+/// Shows lengths only: the text is text input.
+impl core::fmt::Debug for TextSession {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TextSession")
+            .field("uuid_len", &self.uuid.len())
+            .field("text_len", &self.text.len())
+            .finish()
+    }
 }
 
 /// Reads the focused text field from a `_tiStart` response.
@@ -280,5 +290,15 @@ mod tests {
             m.field("_tiV").and_then(ratv_codec::opack::Value::as_i64),
             Some(1)
         );
+    }
+
+    #[test]
+    fn session_debug_shows_lengths_only() {
+        let session = TextSession {
+            uuid: UUID.to_vec(),
+            text: "typed secret".into(),
+        };
+        let text = format!("{session:?}");
+        assert_eq!(text, "TextSession { uuid_len: 16, text_len: 12 }");
     }
 }

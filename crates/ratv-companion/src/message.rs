@@ -490,13 +490,23 @@ impl Outgoing for SwitchAccount<'_> {
 }
 
 /// A user account on the device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Account {
     /// Id for [`SwitchAccount`].
     pub id: String,
     /// Display name.
     pub name: String,
+}
+
+/// Shows lengths only: the fields are personal data.
+impl core::fmt::Debug for Account {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Account")
+            .field("id_len", &self.id.len())
+            .field("name_len", &self.name.len())
+            .finish()
+    }
 }
 
 /// Reads the account list from a [`FetchAccounts`] response.
@@ -1435,5 +1445,15 @@ mod tests {
             Message::decode(&[0x09]),
             Err(Error::InvalidField("_i"))
         ));
+    }
+
+    #[test]
+    fn account_debug_shows_lengths_only() {
+        let account = Account {
+            id: "id-123".into(),
+            name: "Jane Doe".into(),
+        };
+        let text = format!("{account:?}");
+        assert_eq!(text, "Account { id_len: 6, name_len: 8 }");
     }
 }

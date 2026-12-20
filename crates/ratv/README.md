@@ -381,6 +381,8 @@ connect step.
 Credentials, keys, PINs, text, account data and audio are not logged. Feature
 `sensitive-logs` adds full messages at `trace`, and the fields of MRP
 messages sent and received during Siri at `debug`.
+`Debug` of the clients, `AppleTv`, `Account` and `TextSession` shows lengths,
+not the text, account data or audio, also with `sensitive-logs`.
 
 ```sh
 RUST_LOG=ratv=debug cargo run --example remote -- tv.credentials play

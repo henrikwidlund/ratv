@@ -39,7 +39,7 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0009](0009-connections-close-cleanly-within-one-second.md) | Connections close cleanly within one second | Accepted |
 | [0010](0010-the-caller-owns-reconnects.md) | The caller owns reconnects | Accepted |
 | [0011](0011-logs-use-tracing-with-session-spans.md) | Logs use tracing with session spans | Accepted |
-| [0012](0012-personal-data-and-secrets-stay-out-of-logs.md) | Personal data and secrets stay out of logs | Accepted |
+| [0012](0012-personal-data-and-secrets-stay-out-of-logs.md) | Personal data and secrets stay out of logs | Superseded by [0036](0036-personal-data-stays-out-of-logs-and-debug.md) |
 | [0013](0013-mrp-code-is-generated-and-committed.md) | MRP code is generated and committed | Accepted |
 | [0014](0014-apple-tv-picks-the-protocol-per-call.md) | `AppleTv` picks the protocol for each call from a fixed table | Accepted |
 | [0015](0015-errors-are-typed.md) | Errors are typed; callers never match error text | Accepted |
@@ -63,4 +63,5 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0033](0033-a-pressed-key-is-always-released-no-release-without-a-press.md) | A pressed key is always released, and no release without a press | Accepted |
 | [0034](0034-every-feature-set-is-checked-in-ci-discovery-sets-included.md) | Every feature set is checked in CI, discovery sets included | Accepted |
 | [0035](0035-ci-builds-the-docs-as-docs-rs-does.md) | CI builds the docs as docs.rs does | Accepted |
+| [0036](0036-personal-data-stays-out-of-logs-and-debug.md) | Personal data and secrets stay out of logs and Debug output | Accepted |
 

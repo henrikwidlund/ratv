@@ -570,7 +570,7 @@ struct Shared {
     output_uid: Mutex<Option<String>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Outbox {
     /// Encoded messages to send.
     buf: BytesMut,
@@ -582,6 +582,18 @@ struct Outbox {
     close: Option<oneshot::Sender<()>>,
     /// Set when the last client is dropped. The task then closes as for `close`.
     dropped: bool,
+}
+
+/// Shows lengths and flags only: the buffer can hold text input and audio.
+impl core::fmt::Debug for Outbox {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Outbox")
+            .field("buf_len", &self.buf.len())
+            .field("pending", &self.pending.len())
+            .field("close", &self.close.is_some())
+            .field("dropped", &self.dropped)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Outbox {
@@ -2059,5 +2071,14 @@ mod tests {
         // Only once.
         state.publish_first();
         assert!(!rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn outbox_debug_shows_no_content() {
+        let shared = Shared::default();
+        shared.outbox().buf.extend_from_slice(b"typed secret");
+        let text = format!("{shared:?}");
+        assert!(!text.contains("typed secret"), "{text}");
+        assert!(text.contains("buf_len: 12"), "{text}");
     }
 }
