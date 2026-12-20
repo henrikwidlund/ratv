@@ -148,10 +148,11 @@ zero does not mean that a player is in front.
 - **THEN** `media_controls` has `PLAY` and `PAUSE` set
 
 ### Requirement: Media control flag values
-`MediaControlFlags` SHALL have the bits `PLAY` 0x0001, `PAUSE` 0x0002, `NEXT_TRACK` 0x0004,
+`MediaControlFlags` SHALL have the constants `PLAY` 0x0001, `PAUSE` 0x0002, `NEXT_TRACK` 0x0004,
 `PREVIOUS_TRACK` 0x0008, `FAST_FORWARD` 0x0010, `REWIND` 0x0020, `VOLUME` 0x0100,
-`SKIP_FORWARD` 0x0200 and `SKIP_BACKWARD` 0x0400. `contains` SHALL be true when all bits of the flag
-are set, and `is_empty` when no bit is set.
+`SKIP_FORWARD` 0x0200 and `SKIP_BACKWARD` 0x0400, each of type `MediaControlFlags`. `contains`
+SHALL take a `MediaControlFlags` and be true when all its bits are set, and `is_empty` when no bit
+is set.
 
 #### Scenario: Two bits
 - **WHEN** the flags are 0x0003
@@ -216,3 +217,10 @@ that is not a binary plist, or that has no session UUID, SHALL fail with
 #### Scenario: Data that is not a plist
 - **WHEN** the `_tiStart` answer has a `_tiD` that is not a binary plist
 - **THEN** the text call fails with `Error::Companion(InvalidField("_tiD"))`
+
+### Requirement: Media control flags join with |
+`|` on two `MediaControlFlags` SHALL give the flags with the bits of both.
+
+#### Scenario: Play and volume
+- **WHEN** a caller joins `MediaControlFlags::PLAY | MediaControlFlags::VOLUME`
+- **THEN** the result is `MediaControlFlags(0x0101)`

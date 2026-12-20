@@ -321,3 +321,11 @@ it, SHALL be replaced with one U+FFFD, so the entry is kept and nothing fails.
 #### Scenario: A value with a bad byte
 - **WHEN** a TXT record holds the entry `n\xFFm=\xC3x`
 - **THEN** the TXT record has one entry with key `n\u{FFFD}m` and value `\u{FFFD}x`
+
+### Requirement: A scan with no service types returns at once
+With an empty `ScanOptions::services`, the scan SHALL return an empty list at once, without binding
+a socket and without sending a query.
+
+#### Scenario: No service types
+- **WHEN** `ScanOptions::services` is empty and the timeout is 5 s
+- **THEN** the scan returns an empty list at once and binds no socket
