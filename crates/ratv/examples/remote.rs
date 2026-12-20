@@ -175,7 +175,7 @@ async fn wait_for_answer() {
 
 /// Sends a CAF file to Siri, one packet every 20 ms.
 async fn ask_siri(tv: &AppleTv, path: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let file = bytes::Bytes::from(tokio::fs::read(path).await?);
+    let file = tokio::fs::read(path).await?;
     let packets = caf::packets(&file)?;
     let mut siri = tv.start_siri().await?;
     println!("pressed, sending {} packets", packets.len());
@@ -186,7 +186,7 @@ async fn ask_siri(tv: &AppleTv, path: &str) -> Result<(), Box<dyn std::error::Er
             println!("the TV stopped recording");
             break;
         }
-        siri.send(file.slice_ref(packet)).await?;
+        siri.send(packet).await?;
     }
     siri.finish().await?;
     wait_for_answer().await;

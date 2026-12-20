@@ -771,6 +771,54 @@ async fn siri_pcm_allocations() {
     device.log.assert_closes(3).await;
 }
 
+/// Over MRP, `ratv::Siri::send` copies the packet into a new `Bytes`, and
+/// the send shares it, which adds its reference count: two allocations per
+/// send while the device records. The counter is per thread.
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn apple_tv_siri_send_allocations() {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use allocation_counter::measure;
+    use ratv::{AppleTv, Endpoints, Siri};
+
+    let device = start_device().await;
+    let endpoints = Endpoints::new(
+        None,
+        Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+    );
+    let tv = AppleTv::connect(&endpoints, &credentials(), &options())
+        .await
+        .unwrap();
+    let mut siri = tv.start_siri().await.unwrap();
+    assert!(matches!(siri, Siri::Mrp(_)));
+    // The device sends the recording state before the answer to a later
+    // request, so after this request packets are sent at once.
+    tv.mrp().unwrap().command(Command::Play).await.unwrap();
+    let packet = [7u8; 40];
+    // The first sends size the outbox.
+    for packets in 1..=3 {
+        siri.send(&packet).await.unwrap();
+        device.log.wait(|l| l.voice.len() >= packets).await;
+    }
+    for packets in 4..=50 {
+        let info = measure(|| {
+            let send = pin!(siri.send(&packet));
+            // Nothing waits: the packet goes to the outbox at once.
+            let poll = send.poll(&mut Context::from_waker(Waker::noop()));
+            assert!(matches!(poll, Poll::Ready(Ok(()))));
+        });
+        assert_eq!(info.count_total, 2, "send allocated {info:?}");
+        // The packet was sent. The wait keeps the outbox from filling.
+        device.log.wait(|l| l.voice.len() >= packets).await;
+    }
+    siri.finish().await.unwrap();
+    tv.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    assert_eq!(device.log.lock().unwrap().voice.len(), 50);
+}
+
 #[cfg(feature = "companion")]
 #[tokio::test]
 async fn apple_tv_siri_without_companion_uses_mrp() {

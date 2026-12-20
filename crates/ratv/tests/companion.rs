@@ -2661,6 +2661,67 @@ async fn siri_pcm() {
     assert_eq!(log.siri[1].split('+').count(), 3);
 }
 
+/// Over Companion, `ratv::Siri::send` keeps the packet in buffers that grow
+/// only for the first event, so a send that sends no event allocates
+/// nothing. The counter is per thread.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn apple_tv_siri_send_allocations() {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use allocation_counter::measure;
+    use ratv::{AppleTv, Endpoints, Siri};
+
+    let (creds, controller) = pair().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = Fake::default();
+    let device_log = log.clone();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        device_session(tcp, controller, device_log).await;
+    });
+    let endpoints = Endpoints::new(Some(addr), None);
+    let tv = AppleTv::connect(&endpoints, &creds, &options())
+        .await
+        .unwrap();
+    let mut siri = tv.start_siri().await.unwrap();
+    assert!(matches!(siri, Siri::Companion(_)));
+    let kept = |siri: &Siri| -> usize {
+        let text = format!("{siri:?}");
+        let rest = &text[text.find("kept: ").unwrap() + "kept: ".len()..];
+        rest[..rest.find(',').unwrap()].parse().unwrap()
+    };
+    let packet = [7u8; 40];
+    // The first event sizes the buffers.
+    for _ in 0..5 {
+        siri.send(&packet).await.unwrap();
+    }
+    assert_eq!(kept(&siri), 0);
+    for _ in 0..10 {
+        for count in 1..=4 {
+            let info = measure(|| {
+                let send = pin!(siri.send(&packet));
+                // Fewer than 5 packets are kept: nothing waits.
+                let poll = send.poll(&mut Context::from_waker(Waker::noop()));
+                assert!(matches!(poll, Poll::Ready(Ok(()))));
+            });
+            assert_eq!(kept(&siri), count);
+            assert_eq!(info.count_total, 0, "send allocated {info:?}");
+        }
+        // Sends an event with the 5 kept packets.
+        siri.send(&packet).await.unwrap();
+        assert_eq!(kept(&siri), 0);
+    }
+    siri.finish().await.unwrap();
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
+    let log = log.lock().unwrap();
+    assert_eq!(log.siri.len(), 13, "{:?}", log.siri);
+    assert!(log.siri[1..12].iter().all(|e| e == "40+40+40+40+40"));
+}
+
 #[cfg(feature = "mrp")]
 #[tokio::test]
 async fn apple_tv_siri_uses_companion() {

@@ -65,10 +65,14 @@ impl Siri {
     /// On [`Error::QueueFull`] the packet is kept and sent with the next
     /// call; do not send it again. Over Companion, it is also kept if the
     /// returned future is dropped.
-    pub async fn send(&mut self, packet: impl Into<Bytes>) -> Result<(), Error> {
+    /// Over Companion, the packet is copied into the buffer of packets that
+    /// are not sent yet, which allocates nothing once the buffer has grown.
+    /// Over MRP, the packet is copied into a new `Bytes`; to keep a packet
+    /// without a copy, use [`mrp::Siri::send`](crate::mrp::Siri::send).
+    pub async fn send(&mut self, packet: &[u8]) -> Result<(), Error> {
         match self {
-            Self::Companion(s) => s.send(&packet.into()).await,
-            Self::Mrp(s) => s.send(packet).await,
+            Self::Companion(s) => s.send(packet).await,
+            Self::Mrp(s) => s.send(Bytes::copy_from_slice(packet)).await,
         }
     }
 

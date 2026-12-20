@@ -172,6 +172,10 @@ First release, version 0.1.0.
 **Siri**
 
 - Siri voice input as Opus packets, or as PCM with feature `opus`.
+- **BREAKING**: `Siri::send` takes a `&[u8]`. Over Companion, a send that
+  sends no event allocates nothing once its buffers have grown. Over MRP
+  it copies the packet; to keep a packet without a copy, use
+  `mrp::Siri::send`, which takes `impl Into<Bytes>`.
 - `ended` of `Siri` and `companion::Siri` takes `&self`. `Debug` of
   `Siri`, `companion::Siri` and `mrp::Siri` shows counts and flags, not
   the audio.

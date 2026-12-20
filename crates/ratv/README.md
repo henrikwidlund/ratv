@@ -286,7 +286,7 @@ Siri must be on, see [Apple TV setup](#apple-tv-setup). Audio is Opus,
 async fn ask_siri(tv: &ratv::AppleTv, packets: Vec<Vec<u8>>) -> Result<(), ratv::Error> {
     let mut siri = tv.start_siri().await?; // holds the Siri key
     for packet in packets {
-        siri.send(packet).await?;          // one packet every 20 ms (wait not shown)
+        siri.send(&packet).await?;         // one packet every 20 ms (wait not shown)
     }
     siri.finish().await                    // the TV then answers
 }
