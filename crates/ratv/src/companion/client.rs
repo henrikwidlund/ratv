@@ -163,9 +163,10 @@ struct Shared {
     now_playing_known: AtomicU8,
     /// Request that [`Client::refresh`] waits for, see [`PROBE_NOW_PLAYING`].
     refresh_probe: AtomicU8,
-    /// When the device started to sleep: the first `turn_off` that succeeded
-    /// or asleep event after the last awake, screensaver or idle event, or
-    /// `turn_on` that succeeded. `None` while it is awake.
+    /// When the device started to sleep: the first Sleep click that
+    /// succeeded or asleep event after the last awake, screensaver or idle
+    /// event, or Wake click that succeeded 6 s or more after the start. See
+    /// [`Shared::clicked`]. `None` while it is awake.
     asleep_at: Mutex<Option<tokio::time::Instant>>,
     /// Last power state, see [`attention_code`] and [`WOKE`].
     /// [`NO_ATTENTION`] until the device says.
@@ -297,6 +298,25 @@ impl Shared {
             }
             AttentionState::Unknown => {}
             _ => *at = None,
+        }
+    }
+
+    /// Updates the sleep start after a click that worked. A Sleep click
+    /// stores it when none is known. A Wake click sent at `sent`, 6 s or
+    /// more after the start, clears it; an earlier Wake can be ignored by
+    /// the device, so it keeps the start.
+    fn clicked(&self, command: HidCommand, sent: tokio::time::Instant) {
+        if !matches!(command, HidCommand::Sleep | HidCommand::Wake) {
+            return;
+        }
+        let mut at = self
+            .asleep_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if command == HidCommand::Sleep {
+            at.get_or_insert_with(tokio::time::Instant::now);
+        } else if at.is_some_and(|t| sent.saturating_duration_since(t) >= WAKE_AFTER_SLEEP) {
+            *at = None;
         }
     }
 
@@ -879,8 +899,17 @@ impl Client {
 
     /// Clicks a button (press and release). A [`HidCommand::Screensaver`]
     /// press is only queued, as in [`button_down`](Self::button_down).
+    ///
+    /// A [`HidCommand::Sleep`] or [`HidCommand::Wake`] click that works sets
+    /// or clears the sleep start that [`turn_on`](Self::turn_on) waits for,
+    /// as [`turn_off`](Self::turn_off) and `turn_on` do. This click does not
+    /// wait: a Wake less than 6 s after the sleep start can be ignored by
+    /// the device. Use `turn_on` to wake the device.
     pub async fn press(&self, command: HidCommand) -> Result<(), Error> {
-        self.button_down(command).await?.release().await
+        let sent = tokio::time::Instant::now();
+        self.button_down(command).await?.release().await?;
+        self.inner.shared.clicked(command, sent);
+        Ok(())
     }
 
     /// Presses a button and keeps it down until the returned
@@ -1287,10 +1316,14 @@ impl Client {
     /// tvOS 27 ignores a Wake that comes less than about 5 s after the device
     /// starts to sleep. So this waits until 6 s have passed since the sleep
     /// started, then sends the Wake. It can take up to 6 s. The sleep start is
-    /// the time of the first [`turn_off`](Self::turn_off) that succeeded or
+    /// the time of the first [`turn_off`](Self::turn_off) or
+    /// [`press`](Self::press) of [`HidCommand::Sleep`] that succeeded, or
     /// asleep power state event, whichever came first. This event also comes
     /// for a sleep from another remote. An awake, screensaver or idle event,
-    /// or a `turn_on` that succeeded, clears the sleep start. A sleep that
+    /// or a `turn_on` or `press` of [`HidCommand::Wake`] that succeeded and
+    /// was sent 6 s or more after the start, clears the sleep start. Other
+    /// button calls, such as [`hold`](Self::hold) and
+    /// [`double_tap`](Self::double_tap), do not change it. A sleep that
     /// started before this connection was made is not known. Fails at once
     /// with [`Error::Closed`] when the connection is closed.
     ///
@@ -1305,31 +1338,17 @@ impl Client {
             tracing::debug!(parent: &self.inner.span, ?wait, "waiting before Wake");
             tokio::time::sleep(wait).await;
         }
-        self.press(HidCommand::Wake).await?;
-        // The awake event comes later, so a `turn_off` right after this
-        // starts a new sleep.
-        *self
-            .inner
-            .shared
-            .asleep_at
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        Ok(())
+        // The press clears the sleep start. The awake event comes later, so
+        // a `turn_off` right after this starts a new sleep.
+        self.press(HidCommand::Wake).await
     }
 
     /// Puts the device to sleep.
     pub async fn turn_off(&self) -> Result<(), Error> {
-        self.press(HidCommand::Sleep).await?;
-        // The asleep event comes later, so a `turn_on` right after this must
-        // know already. A known sleep start is kept: the device has slept
-        // since then.
-        self.inner
-            .shared
-            .asleep_at
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_with(tokio::time::Instant::now);
-        Ok(())
+        // The press stores the sleep start. The asleep event comes later, so
+        // a `turn_on` right after this must know already. A known sleep start
+        // is kept: the device has slept since then.
+        self.press(HidCommand::Sleep).await
     }
 
     /// Stops the session and closes the connection of all clones. Returns
@@ -1810,6 +1829,29 @@ mod tests {
         // Awake: no wait, and the next sleep starts new.
         shared.power_event(AttentionState::Awake);
         assert_eq!(*shared.asleep_at.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn clicks_set_and_clear_sleep_start() {
+        let shared = Shared::default();
+        let at = || *shared.asleep_at.lock().unwrap();
+        // Other buttons and a Wake while awake change nothing.
+        shared.clicked(HidCommand::Select, tokio::time::Instant::now());
+        shared.clicked(HidCommand::Wake, tokio::time::Instant::now());
+        assert_eq!(at(), None);
+        shared.clicked(HidCommand::Sleep, tokio::time::Instant::now());
+        let start = at().unwrap();
+        // A second Sleep keeps the start.
+        shared.clicked(HidCommand::Sleep, start + WAKE_AFTER_SLEEP);
+        assert_eq!(at(), Some(start));
+        // A Wake that can be too early keeps it.
+        shared.clicked(HidCommand::Wake, start + Duration::from_secs(5));
+        assert_eq!(at(), Some(start));
+        shared.clicked(HidCommand::Select, start + WAKE_AFTER_SLEEP);
+        assert_eq!(at(), Some(start));
+        // A Wake 6 s after the start clears it.
+        shared.clicked(HidCommand::Wake, start + WAKE_AFTER_SLEEP);
+        assert_eq!(at(), None);
     }
 
     /// `FetchAttentionState` response with `state`.

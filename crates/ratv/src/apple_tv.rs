@@ -804,6 +804,9 @@ impl AppleTv {
     /// Presses and releases a key.
     /// Over MRP, and for [`Key::Screensaver`], the device does not answer,
     /// so `Ok` only means that the message was queued.
+    /// Over Companion, [`Key::Sleep`] and [`Key::Wake`] set and clear the
+    /// sleep start that [`turn_on`](Self::turn_on) waits for, see
+    /// [`companion::Client::press`](crate::companion::Client::press).
     pub async fn press(&self, key: Key) -> Result<(), Error> {
         match self.key_route(key)? {
             Route::Companion(c, hid) => c.press(hid).await,

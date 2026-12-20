@@ -1787,6 +1787,64 @@ async fn turn_on_closed_fails_at_once() {
     log.assert_closes(1).await;
 }
 
+/// Time of `AppleTv::turn_on` after a sleep that started at `start`.
+#[cfg(feature = "mrp")]
+async fn tv_turn_on_after(tv: &ratv::AppleTv, start: tokio::time::Instant) -> Duration {
+    tokio::time::timeout(WAIT_LIMIT, tv.turn_on())
+        .await
+        .unwrap()
+        .unwrap();
+    start.elapsed()
+}
+
+/// A Sleep key press stores the sleep start, so `turn_on` right after it
+/// waits until the Wake can work.
+#[cfg(feature = "mrp")]
+#[tokio::test(start_paused = true)]
+async fn turn_on_waits_after_sleep_key() {
+    let (tv, log) = apple_tv_with(Log::default()).await;
+    let start = tokio::time::Instant::now();
+    tv.press(ratv::Key::Sleep).await.unwrap();
+    let took = tv_turn_on_after(&tv, start).await;
+    assert!(took >= Duration::from_secs(6), "{took:?}");
+    assert_eq!(log.lock().unwrap().hid.last(), Some(&(13, 2)));
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// A Wake key press 6 s after the sleep start clears it, so the next
+/// `turn_off` starts a new sleep and `turn_on` waits again.
+#[cfg(feature = "mrp")]
+#[tokio::test(start_paused = true)]
+async fn wake_key_clears_sleep_start() {
+    let (tv, log) = apple_tv_with(Log::default()).await;
+    tv.turn_off().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    tv.press(ratv::Key::Wake).await.unwrap();
+    let start = tokio::time::Instant::now();
+    tv.turn_off().await.unwrap();
+    let took = tv_turn_on_after(&tv, start).await;
+    assert!(took >= Duration::from_secs(6), "{took:?}");
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// A Wake key press less than 6 s after the sleep start can be ignored by
+/// the device, so it keeps the start and `turn_on` still waits for it.
+#[cfg(feature = "mrp")]
+#[tokio::test(start_paused = true)]
+async fn early_wake_key_keeps_sleep_start() {
+    let (tv, log) = apple_tv_with(Log::default()).await;
+    let start = tokio::time::Instant::now();
+    tv.turn_off().await.unwrap();
+    tv.press(ratv::Key::Wake).await.unwrap();
+    let took = tv_turn_on_after(&tv, start).await;
+    assert!(took >= Duration::from_secs(6), "{took:?}");
+    assert!(took < Duration::from_secs(7), "{took:?}");
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
 /// Waits until the device has read all messages that were sent before.
 async fn settle(client: &companion::Client) {
     client.volume().await.unwrap();

@@ -108,9 +108,10 @@ First release, version 0.1.0.
   flags and `companion::Client::refresh_checks_connection` is false.
 - `turn_on` waits until 6 s have passed since the sleep started, because
   tvOS 27 ignores an earlier wake. The sleep start is the first `turn_off`
-  that worked or asleep event after the last awake, screensaver or idle
-  event, or `turn_on` that worked. On a closed connection, `turn_on` fails
-  at once with `Error::Closed`.
+  or Companion `press` of the Sleep key that worked, or asleep event, after
+  the last awake, screensaver or idle event, or `turn_on` or Wake key
+  `press` that worked 6 s or more after the start. On a closed connection,
+  `turn_on` fails at once with `Error::Closed`.
 - Now playing: title, artist, state, rate, position, duration, artwork,
   audio and subtitle languages, chapters, and the extra fields of the Apple
   TV app (genre, age rating, season, episode, episode title). MRP data
