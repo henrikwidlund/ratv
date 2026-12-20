@@ -21,8 +21,9 @@ Current State Analysis at commit `e98d9a0`:
   `key_down`, `key`, and through them `app_switcher`, `context_menu` and `control_center`. Touch
   calls: `swipe` (`:1643`) and `tap` (`:1655`).
 - Device facts (uc-intg-appletv driver, tvOS 27.2.1, Apple TV app, skip interval 10 s): after a
-  pause, the first skip is dropped (MRP skip, Companion skip and the Right key). Skips less than
-  about 4 s apart are dropped too. A seek always moves and ends this. A seek shows in the
+  pause, the first skip is dropped (MRP skip, Companion skip and the Right key). Skips that follow
+  less than about 4 s apart show no new position while paused; at play, the video jumps by all of
+  them. A seek always moves and ends this. A seek shows in the
   position report after up to about 1 s. After a skip or seek that moves, the app sometimes starts
   playback, also after a plain skip. Disney+ did not keep the position after a seek. The driver
   checked the same rule in its own code on the device: one skip moved +10 s, three skips 200 ms

@@ -2,11 +2,11 @@
 
 ## Why
 
-In the Apple TV app on tvOS 27.2.1, a skip after a pause does nothing: the device answers, but
-the position does not move. This holds for the MRP skip, the Companion skip and the Right key.
-Skips that follow less than about 4 s apart are dropped too, so a held skip button and fast taps
-never move. A seek always moves, also as the first command after a pause. A caller of
-`AppleTv::skip` cannot see that the skip was dropped.
+In the Apple TV app on tvOS 27.2.1, a skip after a pause does nothing: the device answers, but the
+position does not move. This holds for the MRP skip, the Companion skip and the Right key. Skips
+that follow less than about 4 s apart show no new position while paused, so a held skip button and
+fast taps seem to do nothing; at play, the video jumps by all of them. A seek always moves, also as
+the first command after a pause. A caller of `AppleTv::skip` cannot see that the skip was dropped.
 
 ## What Changes
 

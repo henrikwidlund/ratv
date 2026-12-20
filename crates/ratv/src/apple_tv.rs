@@ -1252,8 +1252,8 @@ impl AppleTv {
     /// [`Error::InvalidArgument`].
     ///
     /// Seeks while paused, by default. In the Apple TV app on tvOS 27.2.1,
-    /// skips after a pause are dropped, but a seek moves. So while the item
-    /// is paused, its position is known, MRP is open, the app lists
+    /// skips after a pause show no new position, but a seek moves. So while
+    /// the item is paused, its position is known, MRP is open, the app lists
     /// [`Command::SeekToPlaybackPosition`] and the app is not in
     /// [`ClientOptions::skip_only_apps`], this seeks to the position plus
     /// `seconds`, at least 0 and at most the length when it is known.

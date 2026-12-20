@@ -10,12 +10,12 @@
 
 ## Context
 
-In the Apple TV app on tvOS 27.2.1, the first skip after a pause does nothing: the device
-answers, but the position does not move. The MRP skip, the Companion skip and the Right key all
-act this way. Skips less than about 4 s apart are dropped too, so a held skip button and fast taps
-never move. A seek always moves, also as the first command, and ends this state. The device
-reports a seek up to about 1 s later. A seek while playing pauses the video in the same app.
-Disney+ did not keep the position after a seek.
+In the Apple TV app on tvOS 27.2.1, the first skip after a pause does nothing: the device answers,
+but the position does not move. The MRP skip, the Companion skip and the Right key all act this way.
+Skips that follow less than about 4 s apart show no new position while paused, so a held skip button
+and fast taps seem to do nothing; at play, the video jumps by all of them. A seek always moves, also
+as the first command, and ends this state. The device reports a seek up to about 1 s later. A seek
+while playing pauses the video in the same app. Disney+ did not keep the position after a seek.
 
 ## Decision
 

@@ -1,10 +1,12 @@
 //! Skips while paused, sent as seeks, see
 //! [`ClientOptions::seek_skips_while_paused`](crate::ClientOptions::seek_skips_while_paused).
 //!
-//! In the Apple TV app on tvOS 27.2.1, a skip after a pause is dropped: the
-//! device answers, but the position does not move. Skips less than about 4 s
-//! apart are dropped too. A seek always moves. The device reports a seek up
-//! to about 1 s later, so fast skips build on the last seek target.
+//! In the Apple TV app on tvOS 27.2.1, the first skip after a pause is
+//! dropped: the device answers, but the position does not move. Skips that
+//! follow less than about 4 s apart show no new position while paused; at
+//! play, the video jumps by all of them. A seek always moves. The device
+//! reports a seek up to about 1 s later, so fast skips build on the last seek
+//! target.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Mutex, PoisonError};
