@@ -77,34 +77,47 @@ fn opack() {
     let mut out = Vec::new();
     msg.encode_into(&mut out);
     let bytes = out.clone();
+    out.clear();
     assert_allocations("opack encode into used buffer", 0, || {
-        out.clear();
         black_box(&msg).encode_into(&mut out);
     });
+    assert_eq!(out, bytes);
+    out.clear();
     assert_allocations("opack encoder", 0, || {
-        out.clear();
         opack::Encoder::new(&mut out).dict(2, |e| {
             e.str("_i").str("_iMC").str("_x").int(123_456);
         });
     });
+    let short = opack::Value::Dict(vec![
+        ("_i".into(), "_iMC".into()),
+        ("_x".into(), opack::Value::Int(123_456)),
+    ]);
+    assert_eq!(out, short.encode());
     let scalar = opack::Value::from("_iMC").encode();
+    let mut value = None;
     assert_allocations("opack decode scalar", 0, || {
-        black_box(opack::decode(black_box(&scalar)).unwrap());
+        value = Some(opack::decode(black_box(&scalar)).unwrap());
     });
+    assert_eq!(value, Some(opack::Value::from("_iMC")));
+    let mut value = None;
     // One for each container. The endless inner dict grows once.
     assert_allocations("opack decode", 3, || {
-        black_box(opack::decode(black_box(&bytes)).unwrap());
+        value = Some(opack::decode(black_box(&bytes)).unwrap());
     });
+    assert_eq!(value, Some(msg));
 }
 
 #[test]
 fn opack_large_table_decode() {
-    let bytes = opack_large_table().encode();
+    let msg = opack_large_table();
+    let bytes = msg.encode();
+    let mut value = None;
     // The endless array allocates 4 times, the table entries after the first
     // 16 allocate 4 times, and the hash set once.
     assert_allocations("opack decode large table", 9, || {
-        black_box(opack::decode(black_box(&bytes)).unwrap());
+        value = Some(opack::decode(black_box(&bytes)).unwrap());
     });
+    assert_eq!(value, Some(msg));
 }
 
 #[test]

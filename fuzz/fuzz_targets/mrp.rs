@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use ratv_mrp::proto::Command;
+use ratv_mrp::proto::{Command, DeviceInfoMessage};
 use ratv_mrp::{
     ChapterJump, Error, Fields, NowPlayingState, PlaybackState, SubtitleState, VolumeState,
     artwork, frames,
@@ -48,6 +48,20 @@ fuzz_target!(|data: &[u8]| {
             // Each UID is listed once.
             for (i, o) in v.outputs.iter().enumerate() {
                 assert!(v.outputs[..i].iter().all(|p| p.uid != o.uid));
+            }
+            // The output list of a device info does not depend on the list
+            // before it: a new state gives the same devices in the same order.
+            // Volumes of devices that stay in the group are kept, so only the
+            // UIDs and names are compared.
+            if env.is::<DeviceInfoMessage>() {
+                let mut fresh = VolumeState::new();
+                assert!(fresh.apply(&env).is_ok());
+                fn ids(o: &ratv_mrp::OutputDevice) -> (&str, &str) {
+                    (&o.uid, &o.name)
+                }
+                let outputs = &fresh.volume().outputs;
+                assert!(v.outputs.iter().map(ids).eq(outputs.iter().map(ids)));
+                assert_eq!(volume.output_device_uid(), fresh.output_device_uid());
             }
             assert!(!volume.apply(&env).unwrap());
         }

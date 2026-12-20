@@ -313,10 +313,10 @@ fn same_device_info_again() {
     assert_eq!(before.outputs.len(), 3);
     assert_eq!(before.outputs[1].volume, Some(0.6));
 
-    let decode = measure(|| {
-        black_box(info.payload::<DeviceInfoMessage>().unwrap());
-    });
+    let mut decoded = None;
+    let decode = measure(|| decoded = Some(info.payload::<DeviceInfoMessage>().unwrap()));
     assert!(decode.count_total >= 1, "decode allocated {decode:?}");
+    assert_eq!(decoded.map(|d| d.name), Some("Living Room".into()));
     let mut changed = true;
     let apply = measure(|| changed = state.apply(black_box(&info)).unwrap());
     // The same device info changes nothing and allocates only for the decode.

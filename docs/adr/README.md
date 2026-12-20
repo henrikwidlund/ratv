@@ -52,7 +52,7 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0022](0022-now-playing-is-mrp-with-companion-merged.md) | Now playing is MRP, with Companion merged in | Accepted |
 | [0023](0023-tvos-quirks-are-handled-only-with-device-evidence.md) | tvOS quirks are handled only with device evidence | Accepted |
 | [0024](0024-the-library-reports-facts-hosts-own-display-policy.md) | The library reports facts; hosts own their display policy | Accepted |
-| [0025](0025-performance-first-allocations-are-measured.md) | Performance first; allocations are measured | Accepted |
+| [0025](0025-performance-first-allocations-are-measured.md) | Performance first; allocations are measured | Superseded by [0037](0037-performance-first-every-allocation-test-checks-the-effect.md) |
 | [0026](0026-pure-rust-edition-2024-msrv-1-100.md) | Pure Rust, edition 2024, minimum Rust version 1.100 | Accepted |
 | [0027](0027-strict-workspace-lints.md) | Strict workspace lints | Accepted |
 | [0028](0028-dual-license-mit-or-apache-2-0.md) | Dual license MIT or Apache-2.0, and allowed dependency licenses | Accepted |
@@ -64,4 +64,5 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0034](0034-every-feature-set-is-checked-in-ci-discovery-sets-included.md) | Every feature set is checked in CI, discovery sets included | Accepted |
 | [0035](0035-ci-builds-the-docs-as-docs-rs-does.md) | CI builds the docs as docs.rs does | Accepted |
 | [0036](0036-personal-data-stays-out-of-logs-and-debug.md) | Personal data and secrets stay out of logs and Debug output | Accepted |
+| [0037](0037-performance-first-every-allocation-test-checks-the-effect.md) | Performance first; every allocation test checks the effect | Accepted |
 
