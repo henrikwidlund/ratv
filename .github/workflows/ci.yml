@@ -54,7 +54,7 @@ jobs:
       - name: Checks per feature
         shell: bash
         run: |
-          for f in "" companion mrp discovery companion,mrp mrp,opus companion,mrp,discovery; do
+          for f in "" companion mrp discovery companion,mrp companion,discovery mrp,discovery mrp,opus companion,mrp,discovery; do
             echo "::group::features '$f'"
             cargo clippy --locked -p ratv --no-default-features --features "$f" --all-targets
             # Without dev-dependencies, which turn on more tokio and ratv-hap features.
@@ -172,6 +172,33 @@ jobs:
 
       - name: Build
         run: cargo build --locked -p ratv --profile embedded --target ${{ matrix.target }}
+
+  docsrs:
+    name: Docs as docs.rs builds them
+    runs-on: ubuntu-latest
+    # A step that hangs fails the job at this limit, not at the 6 hour
+    # default.
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # docs.rs builds with nightly and the `docsrs` cfg, which turns on
+      # `doc_cfg`. A new nightly can break this build while the stable docs
+      # build still passes.
+      # No cache: the cache key holds the rustc version, which changes each
+      # day on nightly.
+      - name: Install Rust
+        run: rustup toolchain install nightly --profile minimal && rustup default nightly
+
+      # The same flags as docs.rs: no `-D warnings`.
+      - name: Docs
+        run: cargo doc --locked --workspace --no-deps --all-features
+        env:
+          RUSTFLAGS: ""
+          RUSTDOCFLAGS: --cfg docsrs
 
   fuzz:
     name: Fuzz targets

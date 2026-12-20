@@ -57,8 +57,10 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0027](0027-strict-workspace-lints.md) | Strict workspace lints | Accepted |
 | [0028](0028-dual-license-mit-or-apache-2-0.md) | Dual license MIT or Apache-2.0, and allowed dependency licenses | Accepted |
 | [0029](0029-ship-the-bunatv-license-with-ratv-mrp.md) | Ship the bunatv license with ratv-mrp | Accepted |
-| [0030](0030-every-feature-set-is-checked-in-ci.md) | Every feature set is checked in CI | Accepted |
+| [0030](0030-every-feature-set-is-checked-in-ci.md) | Every feature set is checked in CI | Superseded by [0034](0034-every-feature-set-is-checked-in-ci-discovery-sets-included.md) |
 | [0031](0031-releases-come-from-tags.md) | Releases come from tags; git only until the first release | Accepted |
 | [0032](0032-tests-wait-for-events-with-one-limit.md) | Tests wait for events, with one limit | Accepted |
 | [0033](0033-a-pressed-key-is-always-released-no-release-without-a-press.md) | A pressed key is always released, and no release without a press | Accepted |
+| [0034](0034-every-feature-set-is-checked-in-ci-discovery-sets-included.md) | Every feature set is checked in CI, discovery sets included | Accepted |
+| [0035](0035-ci-builds-the-docs-as-docs-rs-does.md) | CI builds the docs as docs.rs does | Accepted |
 

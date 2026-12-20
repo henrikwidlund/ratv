@@ -42,6 +42,7 @@ fn frame_cipher() {
     let mut round = || {
         sender.seal(black_box(&plain), &mut wire);
         receiver.open(&mut wire, &mut out).unwrap();
+        assert_eq!(out[..], plain);
         out.clear();
     };
     // The first round moves `wire` to shared storage.
@@ -55,7 +56,9 @@ fn data_stream_send() {
     let (mut stream, _) = pair();
     let mut round = || {
         stream.send(black_box(&MESSAGES));
-        black_box(stream.take_transmit());
+        let wire = stream.take_transmit();
+        assert!(!wire.is_empty());
+        black_box(wire);
     };
     // The first round sizes the buffers and moves `tx` to shared storage.
     round();
@@ -75,6 +78,7 @@ fn data_stream_roundtrip() {
             assert_eq!(&data[..], messages);
             // The reply to the `sync` message goes back to the sender.
             let reply = receiver.take_transmit();
+            assert!(!reply.is_empty());
             sender.receive_buffer(4096).extend_from_slice(&reply);
             assert!(sender.poll().unwrap().is_none());
         }
@@ -100,7 +104,10 @@ fn data_stream_split_read() {
         receiver.receive_buffer(4096).extend_from_slice(second);
         let data = receiver.poll().unwrap().unwrap();
         assert_eq!(&data[..], MESSAGES);
-        black_box(receiver.take_transmit());
+        // The reply to the `sync` message.
+        let reply = receiver.take_transmit();
+        assert!(!reply.is_empty());
+        black_box(reply);
     };
     // The first round grows `rx` and moves the buffers to shared storage.
     round();

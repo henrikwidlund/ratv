@@ -61,8 +61,8 @@ behavior change reviewable next to the code.
 - Complete the artifacts, then **apply** — work through the `tasks.md` checklist. Every pull
   request passes the checks CI runs: `cargo fmt --all --check`, clippy, the tests and the docs over
   the feature sets, the build with the minimum supported Rust version, the embedded build, the
-  fuzz crate checks, the generated MRP code check, the coverage limit, and
-  `npx @fission-ai/openspec@2.4.1 validate --changes --strict`, `--specs --strict` and
+  docs as docs.rs builds them, the fuzz crate checks, the generated MRP code check, the coverage
+  limit, and `npx @fission-ai/openspec@2.4.1 validate --changes --strict`, `--specs --strict` and
   `python3 tools/openspec-version.py` ([CONTRIBUTING.md](../CONTRIBUTING.md)).
 - A change that affects how the library talks to the device is also tested with a real Apple TV.
   The developer chooses how to run the test; what matters is that it runs and that the developer

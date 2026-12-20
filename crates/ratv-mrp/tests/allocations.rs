@@ -40,11 +40,11 @@ fn encode_into_used_buffer() {
     let mut out = BytesMut::new();
     // The first call sizes `out`.
     encode(&msg, None, &mut out);
-    let info = measure(|| {
-        out.clear();
-        encode(black_box(&msg), None, &mut out);
-    });
+    let bytes = out.clone();
+    out.clear();
+    let info = measure(|| encode(black_box(&msg), None, &mut out));
     assert_eq!(info.count_total, 0, "encode allocated {info:?}");
+    assert_eq!(out, bytes);
 }
 
 #[test]
@@ -70,12 +70,16 @@ fn frame_split() {
     let bytes = out.freeze();
     // The first clone moves the buffer to shared storage.
     drop(bytes.clone());
+    // Whether each frame has the identifier `id`. Room for more frames than
+    // expected, so a push in the measured call does not allocate.
+    let mut with_id = Vec::with_capacity(4);
     let info = measure(|| {
         for env in frames(black_box(bytes.clone())) {
-            black_box(env.unwrap());
+            with_id.push(env.unwrap().identifier() == Some("id"));
         }
     });
     assert_eq!(info.count_total, 0, "frame split allocated {info:?}");
+    assert_eq!(with_id, [false, true]);
 }
 
 #[test]
@@ -83,11 +87,11 @@ fn payload_decode() {
     let env = env(&set_state());
     // The first decode moves the buffer to shared storage.
     drop(env.payload::<SetStateMessage>());
-    let info = measure(|| {
-        black_box(env.payload::<SetStateMessage>().unwrap());
-    });
+    let mut msg = None;
+    let info = measure(|| msg = Some(env.payload::<SetStateMessage>().unwrap()));
     // The `artist` string.
     assert!(info.count_total <= 1, "payload decode allocated {info:?}");
+    assert_eq!(msg, Some(set_state()));
 }
 
 #[test]

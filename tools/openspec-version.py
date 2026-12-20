@@ -29,7 +29,8 @@ REGISTRY = 'https://registry.npmjs.org/@fission-ai%2Fopenspec/latest'
 RELEASES = 'https://github.com/Fission-AI/OpenSpec/releases'
 EXCLUDE = ['openspec/changes/archive', 'tools/openspec-version.py']
 PIN = re.compile(re.escape(PACKAGE) + r'@([0-9A-Za-z](?:[0-9A-Za-z.\-]*[0-9A-Za-z])?)')
-UNPINNED = re.compile(re.escape(PACKAGE) + r'(?![\w-])(?!@[0-9A-Za-z<])')
+# The package name after `/` is a URL path, such as the npm page of the package, not a command.
+UNPINNED = re.compile(r'(?<!/)' + re.escape(PACKAGE) + r'(?![\w-])(?!@[0-9A-Za-z<])')
 VERSION = re.compile(r'^\d+\.\d+\.\d+$')
 
 

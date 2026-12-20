@@ -137,14 +137,25 @@ fn tlv8() {
     assert_allocations("tlv8 write into sized buffer", 0, || {
         tlv8::write(&mut out, 9, black_box(&[1; 600]));
     });
+    assert_eq!(Tlv8::decode(&out).unwrap().get(9), Some(&[1; 600][..]));
+    let mut items = None;
     // The item list.
     assert_allocations("tlv8 decode", 1, || {
-        black_box(Tlv8::decode(black_box(&small)).unwrap());
+        items = Some(Tlv8::decode(black_box(&small)).unwrap());
     });
+    let items = items.unwrap();
+    assert_eq!(items.get(6), Some(&[2][..]));
+    assert_eq!(items.get(3), Some(&[7; 32][..]));
+    assert_eq!(items.get(5), Some(&[9; 120][..]));
+    let mut items = None;
     // The item list, and 3 for joining the fragments.
     assert_allocations("tlv8 decode fragmented", 4, || {
-        black_box(Tlv8::decode(black_box(&fragmented)).unwrap());
+        items = Some(Tlv8::decode(black_box(&fragmented)).unwrap());
     });
+    let items = items.unwrap();
+    assert_eq!(items.get(6), Some(&[2][..]));
+    assert_eq!(items.get(5), Some(&[9; 120][..]));
+    assert_eq!(items.get(9), Some(&[1; 600][..]));
 }
 
 #[test]
@@ -153,15 +164,18 @@ fn bplist() {
     let mut out = Vec::new();
     msg.encode_into(&mut out);
     let bytes = out.clone();
+    out.clear();
     // The offset table.
     assert_allocations("bplist encode into used buffer", 1, || {
-        out.clear();
         black_box(&msg).encode_into(&mut out);
     });
+    assert_eq!(out, bytes);
+    let mut value = None;
     // One for each container.
     assert_allocations("bplist decode", 3, || {
-        black_box(bplist::decode(black_box(&bytes)).unwrap());
+        value = Some(bplist::decode(black_box(&bytes)).unwrap());
     });
+    assert_eq!(value, Some(msg));
 }
 
 /// Plist with one container that holds `len` references to itself.

@@ -101,6 +101,8 @@ fuzz_target!(|data: &[u8]| {
         assert!(devices.iter().map(|d| d.services.len()).sum::<usize>() <= 1024);
         for device in devices.iter().chain(&c.complete_devices()) {
             let _ = (device.name(), device.model(), device.identifier());
+            let _ = (device.output_uid(), device.os_version());
+            let _ = device.airplay_features();
             let _ = device.is_apple_tv();
             assert_eq!(device.identifiers().next(), device.identifier());
             let _ = device.socket_addr(ServiceKind::Companion);

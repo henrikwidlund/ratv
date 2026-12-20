@@ -26,7 +26,8 @@ fn frame_roundtrip() {
     let mut round = || {
         client.send(FrameType::E_OPACK, black_box(&payload));
         device.receive(&client.take_transmit());
-        black_box(device.poll_frame().unwrap().unwrap());
+        let frame = device.poll_frame().unwrap().unwrap();
+        assert_eq!(frame.payload, payload[..]);
     };
     // The first round moves `rx` and `tx` to shared storage.
     round();
@@ -45,7 +46,8 @@ fn split_frame_through_receive_buffer() {
         device.receive_buffer(4096).extend_from_slice(first);
         assert!(device.poll_frame().unwrap().is_none());
         device.receive_buffer(4096).extend_from_slice(second);
-        black_box(device.poll_frame().unwrap().unwrap());
+        let frame = device.poll_frame().unwrap().unwrap();
+        assert_eq!(frame.payload, payload[..]);
     };
     // The first round grows `rx` and moves `rx` and `tx` to shared storage.
     round();

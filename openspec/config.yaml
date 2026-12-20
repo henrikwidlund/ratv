@@ -32,7 +32,8 @@ context: |
   `cargo fmt --all --check`; `cargo clippy --locked --workspace --all-targets --all-features`;
   `cargo run --locked -p proto-gen` and then `git diff --exit-code
   crates/ratv-mrp/src/generated.rs crates/ratv-mrp/src/payloads.rs`; for each feature set `$f` in
-  "", companion, mrp, discovery, companion,mrp, mrp,opus and companion,mrp,discovery:
+  "", companion, mrp, discovery, companion,mrp, companion,discovery, mrp,discovery, mrp,opus and
+  companion,mrp,discovery:
   `cargo clippy --locked -p ratv --no-default-features --features "$f" --all-targets`,
   `cargo check --locked -p ratv --no-default-features --features "$f"`,
   `cargo test --locked -p ratv --no-default-features --features "$f" --doc` and
@@ -41,7 +42,8 @@ context: |
   --all-features`; `cargo test --locked --workspace --all-features --no-fail-fast`;
   `cargo test --locked -p ratv`; `cargo +1.100 check --locked --workspace --all-targets
   --all-features`; `cargo build --locked -p ratv --profile embedded --target
-  aarch64-unknown-linux-gnu`; `cargo fmt --manifest-path fuzz/Cargo.toml --check`;
+  aarch64-unknown-linux-gnu`; `RUSTFLAGS= RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --locked
+  --workspace --no-deps --all-features`; `cargo fmt --manifest-path fuzz/Cargo.toml --check`;
   `cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets`; `cargo llvm-cov --locked
   --workspace --all-features --summary-only --ignore-filename-regex '(generated\.rs|tools/)'
   --fail-under-lines 90`; `npx --yes @fission-ai/openspec@2.4.1 validate --changes --strict

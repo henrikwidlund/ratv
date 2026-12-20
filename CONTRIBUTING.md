@@ -92,7 +92,7 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
     cargo run --locked -p proto-gen && git diff --exit-code crates/ratv-mrp/src/generated.rs crates/ratv-mrp/src/payloads.rs
     cargo fmt --manifest-path fuzz/Cargo.toml --check
     cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets
-    for f in "" companion mrp discovery companion,mrp mrp,opus companion,mrp,discovery; do
+    for f in "" companion mrp discovery companion,mrp companion,discovery mrp,discovery mrp,opus companion,mrp,discovery; do
       cargo clippy --locked -p ratv --no-default-features --features "$f" --all-targets
       cargo check --locked -p ratv --no-default-features --features "$f"
       cargo test --locked -p ratv --no-default-features --features "$f" --doc
@@ -101,7 +101,7 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
     ```
     - All checks must pass.
     - CI also runs these checks. Run them in the same shell, so that
-      `RUSTFLAGS` is set. The last three need an extra toolchain, target or
+      `RUSTFLAGS` is set. The last four need an extra toolchain, target or
       tool:
         ```
         cargo publish --workspace --dry-run --locked
@@ -109,6 +109,8 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
         cargo +1.100 check --locked --workspace --all-targets --all-features
         cargo build --locked -p ratv --profile embedded --target aarch64-unknown-linux-gnu
         cargo llvm-cov --locked --workspace --all-features --summary-only --ignore-filename-regex '(generated\.rs|tools/)' --fail-under-lines 90
+        # The docs as docs.rs builds them.
+        RUSTFLAGS= RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --locked --workspace --no-deps --all-features
         ```
     - CI also checks the OpenSpec changes and specs and that every command
       names the same OpenSpec version. This needs Node 22.20 or newer and
@@ -215,8 +217,9 @@ Steps for each release:
    Run `cargo check` and `cargo check --manifest-path fuzz/Cargo.toml`, and
    commit the changed `Cargo.lock` and `fuzz/Cargo.lock` too. CI uses
    `--locked`.
-3. Build the docs as docs.rs does. CI does not run this check. It needs the
-   nightly toolchain:
+3. Build the docs as docs.rs does. CI runs this check on each pull request,
+   but docs.rs uses the nightly toolchain of the day it builds, so run it
+   again. It needs the nightly toolchain:
     ```
     RUSTFLAGS= RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --locked --workspace --no-deps --all-features
     ```
