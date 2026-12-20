@@ -243,7 +243,19 @@ mod tests {
         assert_eq!(s.text, "");
 
         assert_eq!(session(&start_response(None)).unwrap(), None);
-        assert!(session(&start_response(Some(b"not a plist"))).is_err());
+        assert!(matches!(
+            session(&start_response(Some(b"not a plist"))),
+            Err(Error::InvalidField("_tiD"))
+        ));
+        let no_uuid = Value::Dict(vec![
+            ("$top".into(), Value::Dict(Vec::new())),
+            ("$objects".into(), Value::Array(vec![Value::from("$null")])),
+        ])
+        .encode();
+        assert!(matches!(
+            session(&start_response(Some(&no_uuid))),
+            Err(Error::InvalidField("sessionUUID"))
+        ));
     }
 
     fn operation(data: &[u8], path: &[&str]) -> Option<String> {

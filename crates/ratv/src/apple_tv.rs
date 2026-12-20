@@ -98,6 +98,32 @@ impl std::fmt::Display for Protocol {
     }
 }
 
+/// Checks that code outside the crate cannot match [`Protocol`] without a
+/// wildcard arm.
+///
+/// ```compile_fail
+/// fn name(p: ratv::Protocol) -> &'static str {
+///     match p {
+///         ratv::Protocol::Companion => "Companion",
+///         ratv::Protocol::Mrp => "MRP",
+///     }
+/// }
+/// ```
+///
+/// The same match with a wildcard arm compiles.
+///
+/// ```
+/// fn name(p: ratv::Protocol) -> &'static str {
+///     match p {
+///         ratv::Protocol::Companion => "Companion",
+///         ratv::Protocol::Mrp => "MRP",
+///         _ => "other",
+///     }
+/// }
+/// ```
+#[cfg(doctest)]
+struct ProtocolMatch;
+
 /// Starts pairing. The device shows a PIN when this returns.
 ///
 /// Uses Companion if `endpoints` has it, else AirPlay. Credentials from

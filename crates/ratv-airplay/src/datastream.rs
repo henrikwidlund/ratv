@@ -490,6 +490,15 @@ mod tests {
                 .and_then(Value::as_bytes),
             Some(&b"x"[..])
         );
+        // The next message has the next sequence number.
+        client.send(b"y");
+        let mut wire = client.take_transmit();
+        plain.clear();
+        dec.open(&mut wire, &mut plain).unwrap();
+        assert_eq!(
+            u64::from_be_bytes(plain[20..28].try_into().unwrap()),
+            0x1_0000_0006
+        );
     }
 
     #[test]

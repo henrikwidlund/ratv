@@ -1335,6 +1335,20 @@ mod tests {
         });
         assert_eq!(int(&m, "_tPh"), Some(4));
         assert_eq!(int(&m, "_cy"), Some(20));
+        for (phase, value) in [
+            (TouchPhase::Press, 1),
+            (TouchPhase::Hold, 3),
+            (TouchPhase::Click, 5),
+        ] {
+            let m = roundtrip(&Touch {
+                timestamp_ns: 5,
+                finger: 1,
+                x: 10,
+                y: 20,
+                phase,
+            });
+            assert_eq!(int(&m, "_tPh"), Some(value));
+        }
         roundtrip(&TextInputStart);
         roundtrip(&TextInputStop);
     }

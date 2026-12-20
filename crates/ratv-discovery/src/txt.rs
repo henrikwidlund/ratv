@@ -94,6 +94,12 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_becomes_replacement_char() {
+        let t = Txt::parse(b"\x06n\xFFm=\xC3x");
+        assert_eq!(t.iter().collect::<Vec<_>>(), [("n\u{FFFD}m", "\u{FFFD}x")]);
+    }
+
+    #[test]
     fn features() {
         assert_eq!(
             parse_features("0x4A7FDFD5,0xBC157FDE"),
