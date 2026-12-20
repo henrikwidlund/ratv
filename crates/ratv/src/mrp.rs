@@ -111,6 +111,9 @@ pub struct Siri {
     audio: BytesMut,
     /// Sample number of the next packet.
     sample: u32,
+    /// Voice message that each packet reuses, so a packet allocates nothing.
+    /// Boxed because it is large.
+    voice: Box<proto::SendVoiceInputMessage>,
     /// True while the button is held.
     held: bool,
     /// When [`Client::start_siri`] was called.
@@ -258,12 +261,16 @@ impl Siri {
         }
         while let Some(packet) = self.pending.front() {
             let len = packet.len();
-            let msg = messages::voice_input(packet.clone(), self.sample);
-            self.client.send(&msg).await?;
+            refill_voice(&mut self.voice, packet.clone(), self.sample);
+            let sent = self.client.send(&*self.voice).await;
+            // Drops the packet, so the next packets can reuse the shared
+            // buffer.
+            clear_voice(&mut self.voice);
+            sent?;
             let elapsed = self.begin.elapsed();
             if self.sample == 0 {
                 #[cfg(feature = "sensitive-logs")]
-                tracing::debug!(parent: &self.client.inner.span, ?elapsed, audio = len, fields = %VoiceFields(&msg), "first voice packet");
+                tracing::debug!(parent: &self.client.inner.span, ?elapsed, audio = len, fields = %VoiceFields(&self.voice), "first voice packet");
                 #[cfg(not(feature = "sensitive-logs"))]
                 tracing::debug!(parent: &self.client.inner.span, ?elapsed, audio = len, "first voice packet");
             }
@@ -274,6 +281,38 @@ impl Siri {
             self.sample = self.sample.wrapping_add(messages::VOICE_FRAMES);
         }
         Ok(())
+    }
+}
+
+/// Puts `packet` and its start sample into `msg`, a message from
+/// [`messages::voice_input`]. Gives the same message as
+/// `messages::voice_input(packet, start)` without an allocation. A message
+/// without a buffer or time, or without exactly one packet description, is
+/// replaced by a new one, which allocates.
+fn refill_voice(msg: &mut proto::SendVoiceInputMessage, packet: Bytes, start: u32) {
+    let len = u32::try_from(packet.len()).unwrap_or(u32::MAX);
+    let parts = msg
+        .data_block
+        .as_mut()
+        .and_then(|d| Some((d.buffer.as_mut()?, d.time.as_mut()?)));
+    let Some((buffer, time)) = parts else {
+        *msg = messages::voice_input(packet, start);
+        return;
+    };
+    let [desc] = buffer.packet_descriptions.as_mut_slice() else {
+        *msg = messages::voice_input(packet, start);
+        return;
+    };
+    desc.data_byte_size = Some(len);
+    buffer.maximum_packet_size = Some(len.into());
+    buffer.contents = Some(packet);
+    time.timestamp = Some(f64::from(start));
+}
+
+/// Drops the audio of a message from [`refill_voice`].
+fn clear_voice(msg: &mut proto::SendVoiceInputMessage) {
+    if let Some(b) = msg.data_block.as_mut().and_then(|d| d.buffer.as_mut()) {
+        b.contents = None;
     }
 }
 
@@ -1068,6 +1107,7 @@ impl Client {
             #[cfg(feature = "opus")]
             audio: BytesMut::new(),
             sample: 0,
+            voice: Box::new(messages::voice_input(Bytes::new(), 0)),
             held: false,
             begin,
             bytes: 0,
@@ -1932,6 +1972,29 @@ fn dispatch(env: Envelope, shared: &Shared, messages: &broadcast::Sender<Envelop
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reused voice message is the same as a new one for each packet.
+    #[test]
+    fn refill_voice_matches_voice_input() {
+        let mut msg = messages::voice_input(Bytes::new(), 0);
+        for (packet, start) in [(&b"first"[..], 0), (b"second packet", 320), (b"", 640)] {
+            let packet = Bytes::from_static(packet);
+            refill_voice(&mut msg, packet.clone(), start);
+            assert_eq!(msg, messages::voice_input(packet, start));
+            clear_voice(&mut msg);
+            let buffer = msg.data_block.as_ref().and_then(|d| d.buffer.as_ref());
+            assert_eq!(buffer.and_then(|b| b.contents.as_ref()), None);
+        }
+        // A message of another shape is replaced.
+        let mut other = proto::SendVoiceInputMessage::default();
+        refill_voice(&mut other, Bytes::from_static(b"x"), 960);
+        assert_eq!(other, messages::voice_input(Bytes::from_static(b"x"), 960));
+        if let Some(b) = other.data_block.as_mut().and_then(|d| d.buffer.as_mut()) {
+            b.packet_descriptions.clear();
+        }
+        refill_voice(&mut other, Bytes::from_static(b"y"), 1280);
+        assert_eq!(other, messages::voice_input(Bytes::from_static(b"y"), 1280));
+    }
 
     /// After a long write, one feedback request is sent, not a burst.
     #[tokio::test(start_paused = true)]

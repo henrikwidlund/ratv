@@ -708,8 +708,8 @@ async fn siri_pcm_not_recording() {
     assert_eq!(device.log.lock().unwrap().voice, []);
 }
 
-/// While the device records, encoded packets share one buffer. The counter is
-/// per thread.
+/// While the device records, encoded packets share one buffer and reuse one
+/// voice message, so a push allocates nothing. The counter is per thread.
 #[cfg(feature = "opus")]
 #[tokio::test]
 async fn siri_pcm_allocations() {
@@ -758,8 +758,7 @@ async fn siri_pcm_allocations() {
             assert!(matches!(poll, Poll::Ready(Ok(()))));
         });
         assert_eq!(field(&siri, "packets: "), packets);
-        // The packet list of the voice message.
-        assert_eq!(info.count_total, 1, "push_pcm allocated {info:?}");
+        assert_eq!(info.count_total, 0, "push_pcm allocated {info:?}");
         // The packet was dropped when it was sent, so the next push reuses
         // the buffer. The wait keeps the outbox from filling.
         device.log.wait(|l| l.voice.len() >= packets).await;
