@@ -56,7 +56,8 @@ pub struct ScanOptions {
     /// address `[::]` also sends to IPv4 targets, if the system allows IPv4
     /// on IPv6 sockets. A specific IPv6 address sends only to IPv6 targets.
     pub bind: SocketAddr,
-    /// Service types to look for.
+    /// Service types to look for. With none, the scan returns an empty list
+    /// at once.
     pub services: Vec<ServiceKind>,
 }
 
@@ -85,8 +86,8 @@ impl Default for ScanOptions {
 /// [`Error::Io`] if the socket cannot be bound, or if every send failed
 /// (for example when the network is down). The error is the last send error
 /// and comes when the timeout ends. If at least one query was sent and nobody
-/// answered, or the timeout is zero, returns an empty list. With no targets,
-/// returns an empty list at once; the socket is not bound.
+/// answered, or the timeout is zero, returns an empty list. With no targets
+/// or no services, returns an empty list at once; the socket is not bound.
 pub async fn scan(options: &ScanOptions) -> Result<Vec<Device>, Error> {
     run(options, None::<fn(&Device) -> bool>).await
 }
@@ -113,7 +114,7 @@ async fn run(
     options: &ScanOptions,
     mut stop: Option<impl FnMut(&Device) -> bool>,
 ) -> Result<Vec<Device>, Error> {
-    if options.targets.is_empty() {
+    if options.targets.is_empty() || options.services.is_empty() {
         return Ok(Vec::new());
     }
     let socket = bind(options.bind)?;
@@ -452,6 +453,22 @@ mod tests {
         };
         let start = Instant::now();
         assert_eq!(scan(&options).await.unwrap(), []);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn no_services_returns_at_once() {
+        // A bind that fails shows that the socket is not bound.
+        let used = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let options = ScanOptions {
+            timeout: Duration::from_secs(5),
+            bind: used.local_addr().unwrap(),
+            services: Vec::new(),
+            ..ScanOptions::default()
+        };
+        let start = Instant::now();
+        assert_eq!(scan(&options).await.unwrap(), []);
+        assert_eq!(scan_until(&options, |_| true).await.unwrap(), []);
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 

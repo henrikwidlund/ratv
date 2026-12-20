@@ -48,6 +48,8 @@ First release, version 0.1.0.
   and sends nothing if the PIN is empty or has a character that is not a
   digit from 0 to 9. A typo then does not send a wrong proof to the
   device, which can make the device refuse new tries for a time.
+- A scan with no service types in `ScanOptions::services` returns an
+  empty list at once, as a scan with no targets does.
 
 **Remote control**
 
