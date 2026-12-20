@@ -26,7 +26,8 @@ item and a skip or seek while not paused SHALL end this, so the next skip starts
 - **THEN** the library seeks to 110 s, 120 s and 130 s
 
 #### Scenario: Play between skips
-- **WHEN** the item is paused at 100 s and the caller calls `skip(10.0)`, `play` and `skip(10.0)`
+- **WHEN** the item is paused at 100 s and stays paused, and the caller calls `skip(10.0)`, `play`
+  and `skip(10.0)`
 - **THEN** both skips seek from the reported position
 
 ### Requirement: Clones share the seeks of skips while paused

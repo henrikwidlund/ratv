@@ -62,10 +62,10 @@ connection, with the checks and errors of a client connect in `connection-lifecy
 
 ### Requirement: A handle is made from clients that connected on their own
 `AppleTv::from_clients` SHALL make a handle from a Companion client, an MRP client, or both,
-connected on their own. A caller should pass clients of the same device. It SHALL use
-`state_wait` and `skip_only_apps` of the given options; see `playback-control`. `connect_error`
-SHALL be `None` for both protocols. A client that has closed SHALL be kept, as in a handle where
-that protocol closed.
+connected on their own. A caller should pass clients of the same device. It SHALL use those of
+the given options that `playback-control` names. `connect_error` SHALL be `None` for
+both protocols. A client that has closed SHALL be kept, as in a handle where that protocol
+closed.
 
 #### Scenario: Handle from an MRP client
 - **WHEN** a caller passes `None` for Companion and a connected MRP client
@@ -84,7 +84,8 @@ it panics outside a Tokio runtime. A caller should call it inside a Tokio runtim
 `AppleTv::connect_missing` SHALL connect only the protocols that are not open and return a new
 handle with them and the open protocols of the old handle. The open protocols SHALL stay
 connected, and the old handle SHALL NOT get the new protocols. It SHALL return `None` when all
-protocols are open. The new handle SHALL keep `state_wait` and `skip_only_apps` of the old one.
+protocols are open. The new handle SHALL keep the options of the old one that
+`playback-control` names.
 
 #### Scenario: MRP closed and connects again
 - **WHEN** MRP of a handle has closed, Companion is open, and `connect_missing` is called
