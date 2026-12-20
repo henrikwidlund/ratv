@@ -277,6 +277,11 @@ fn now_playing_helpers() {
     let info = measure(|| pos = np.position(black_box(106.0)));
     assert_eq!(info.count_total, 0, "position allocated {info:?}");
     assert_eq!(pos, Some(16.0));
+    // 107 s after 2001-01-01.
+    let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(978_307_307);
+    let info = measure(|| pos = np.position_at(black_box(at)));
+    assert_eq!(info.count_total, 0, "position_at allocated {info:?}");
+    assert_eq!(pos, Some(17.0));
     let mut listed = None;
     let info = measure(|| listed = np.listed(black_box(Command::Pause)));
     assert_eq!(info.count_total, 0, "listed allocated {info:?}");

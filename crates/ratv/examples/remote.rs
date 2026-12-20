@@ -45,7 +45,7 @@ use std::time::{Duration, SystemTime};
 
 use ratv::companion::MediaControl;
 use ratv::discovery::{Device, ScanOptions, scan};
-use ratv::mrp::{self, RepeatMode, ShuffleMode, cocoa_time};
+use ratv::mrp::{self, RepeatMode, ShuffleMode};
 use ratv::{AppleTv, ClientOptions, Endpoints, Key};
 
 #[tokio::main(flavor = "current_thread")]
@@ -542,7 +542,7 @@ async fn watch(tv: &AppleTv) -> Result<(), Box<dyn std::error::Error>> {
             np.state.map_or("-", |s| s.as_str_name()),
             np.title.as_deref().unwrap_or("-"),
             np.artist.as_deref().unwrap_or("-"),
-            opt(np.position(cocoa_time(SystemTime::now())).map(f64::round)),
+            opt(np.position_at(SystemTime::now()).map(f64::round)),
             opt(np.duration.map(f64::round)),
             np.artwork_id.as_deref().unwrap_or("-"),
             np.supported_rates,
@@ -600,8 +600,7 @@ async fn progress(tv: &AppleTv) -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "{mark} {} {:.1}/{} s rate {}",
             np.state.map_or("-", |s| s.as_str_name()),
-            np.position(cocoa_time(SystemTime::now()))
-                .unwrap_or(f64::NAN),
+            np.position_at(SystemTime::now()).unwrap_or(f64::NAN),
             opt(np.duration.map(f64::round)),
             opt(np.rate),
         );

@@ -171,6 +171,8 @@ First release, version 0.1.0.
 - **BREAKING**: the `MediaControlFlags` constants are of type
   `MediaControlFlags`, not `u32`. `contains` takes a `MediaControlFlags`,
   and `|` joins flags.
+- `position_at` on `mrp::NowPlaying` and `companion::NowPlaying`: the
+  position at a `SystemTime`, with no conversion to MRP time by the caller.
 - An archived field that is not sent (`$null`) reads as not set, not as
   the text `$null`.
 

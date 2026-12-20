@@ -22,7 +22,7 @@ use std::io::BufRead;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
 
-use ratv::mrp::{self, Button, Client, ClientOptions, Command, PairOptions, cocoa_time};
+use ratv::mrp::{self, Button, Client, ClientOptions, Command, PairOptions};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -111,7 +111,7 @@ async fn watch(client: &Client) {
     loop {
         {
             let np = rx.borrow_and_update();
-            let pos = np.position(cocoa_time(SystemTime::now()));
+            let pos = np.position_at(SystemTime::now());
             println!(
                 "{:?} | {} | {} - {} | {:.0?}/{:.0?} s | app {}",
                 np.state,

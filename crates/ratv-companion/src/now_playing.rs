@@ -3,12 +3,17 @@
 //! Each event holds a keyed archive of `TVRCNowPlayingInfo`. Most events
 //! hold only the fields that changed.
 
+use std::time::{Duration, SystemTime};
+
 use bytes::Bytes;
 use ratv_codec::bplist::{self, Value as P};
 use ratv_codec::opack::{Encoder, Value};
 
 use crate::Error;
 use crate::message::{Message, Outgoing};
+
+/// Start of MRP time (2001-01-01) after the Unix epoch.
+const COCOA_EPOCH: Duration = Duration::from_hours(271_752);
 
 /// Makes the device send [`event::NOW_PLAYING_INFO`](crate::message::event::NOW_PLAYING_INFO)
 /// now. The response is empty. A paused item may not be sent.
@@ -210,6 +215,18 @@ impl NowPlaying {
             Some(d) if d > 0.0 => Some(pos.min(d)),
             _ => Some(pos),
         }
+    }
+
+    /// Position in seconds at `time`, see [`position`](Self::position).
+    /// For the position now, pass `SystemTime::now()`.
+    #[must_use]
+    pub fn position_at(&self, time: SystemTime) -> Option<f64> {
+        // MRP time: seconds since 2001-01-01, negative before.
+        let now = match time.duration_since(SystemTime::UNIX_EPOCH + COCOA_EPOCH) {
+            Ok(d) => d.as_secs_f64(),
+            Err(e) => -e.duration().as_secs_f64(),
+        };
+        self.position(now)
     }
 
     /// [`duration`](Self::duration) if it is above 0. Live content can
@@ -427,6 +444,16 @@ mod tests {
         for now in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
             assert_eq!(skew.position(now), None, "{now}");
         }
+        // 2001-01-01 is 978307200 s after the Unix epoch.
+        let unix = SystemTime::UNIX_EPOCH + Duration::from_secs(978_307_200 + 105);
+        assert_eq!(skew.position_at(unix), Some(15.0));
+        // A time before 2001 is a negative MRP time.
+        let early = NowPlaying {
+            elapsed_timestamp: Some(-10.0),
+            ..skew.clone()
+        };
+        let before = SystemTime::UNIX_EPOCH + COCOA_EPOCH - Duration::from_secs(5);
+        assert_eq!(early.position_at(before), Some(15.0));
         let live = NowPlaying {
             duration: Some(0.0),
             ..skew

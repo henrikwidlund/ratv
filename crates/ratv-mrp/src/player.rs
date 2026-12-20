@@ -271,6 +271,13 @@ impl NowPlaying {
         )
     }
 
+    /// Position in seconds at `time`, see [`position`](Self::position).
+    /// For the position now, pass `SystemTime::now()`.
+    #[must_use]
+    pub fn position_at(&self, time: SystemTime) -> Option<f64> {
+        self.position(cocoa_time(time))
+    }
+
     /// [`duration`](Self::duration) if it is above 0. Live content can
     /// send 0.
     #[must_use]
@@ -2156,6 +2163,27 @@ mod tests {
         };
         assert_eq!(backward.position(5000.0), None);
         assert_eq!(np.position(f64::NAN), None);
+    }
+
+    #[test]
+    fn position_at() {
+        let np = NowPlaying {
+            elapsed: Some(10.0),
+            elapsed_timestamp: Some(100.0),
+            rate: Some(1.0),
+            duration: Some(20.0),
+            ..NowPlaying::default()
+        };
+        let at = |secs| SystemTime::UNIX_EPOCH + COCOA_EPOCH + Duration::from_secs(secs);
+        assert_eq!(np.position_at(at(105)), Some(15.0));
+        assert_eq!(np.position_at(at(200)), Some(20.0));
+        // A time before 2001 is a negative MRP time.
+        let early = NowPlaying {
+            elapsed_timestamp: Some(-10.0),
+            ..np
+        };
+        let before = SystemTime::UNIX_EPOCH + COCOA_EPOCH - Duration::from_secs(5);
+        assert_eq!(early.position_at(before), Some(15.0));
     }
 
     #[test]
