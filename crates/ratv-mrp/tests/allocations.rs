@@ -10,7 +10,8 @@ use bytes::{Bytes, BytesMut};
 use ratv_mrp::proto::{
     Command, CommandInfo, ContentItem, ContentItemMetadata, DeviceInfoMessage, LanguageOption,
     NowPlayingClient, NowPlayingInfo, PlaybackQueue, PlayerPath, SetNowPlayingClientMessage,
-    SetStateMessage, SupportedCommands, UpdateContentItemMessage, VolumeDidChangeMessage,
+    SetStateMessage, SupportedCommands, UpdateContentItemMessage, VolumeControlAvailabilityMessage,
+    VolumeDidChangeMessage,
 };
 use ratv_mrp::{
     Envelope, NowPlaying, NowPlayingState, Payload, PlaybackState, SubtitleState, VolumeState,
@@ -331,5 +332,48 @@ fn same_device_info_again() {
     assert_eq!(
         apply.count_total, decode.count_total,
         "device info allocated {apply:?}"
+    );
+}
+
+#[test]
+fn flags_without_absolute() {
+    let mut state = VolumeState::new();
+    let info = DeviceInfoMessage {
+        device_uid: Some("tv".into()),
+        name: "Living Room".into(),
+        is_group_leader: Some(true),
+        ..Default::default()
+    };
+    assert!(state.apply(&env(&info)).unwrap());
+    let level = VolumeDidChangeMessage {
+        volume: Some(0.5),
+        output_device_uid: Some("tv".into()),
+        ..Default::default()
+    };
+    assert!(state.apply(&env(&level)).unwrap());
+    assert_eq!(state.volume().level, Some(0.5));
+    assert_eq!(state.volume().outputs[0].volume, Some(0.5));
+    let flags = env(&VolumeControlAvailabilityMessage {
+        volume_control_available: Some(true),
+        volume_capabilities: Some(1),
+    });
+    // The first clone of the frame buffer allocates once, so it is done
+    // before the counts.
+    flags.payload::<VolumeControlAvailabilityMessage>().unwrap();
+
+    let mut decoded = None;
+    let decode = measure(|| {
+        decoded = Some(flags.payload::<VolumeControlAvailabilityMessage>().unwrap());
+    });
+    assert_eq!(decoded.and_then(|d| d.volume_capabilities), Some(1));
+    let mut changed = false;
+    let apply = measure(|| changed = state.apply(black_box(&flags)).unwrap());
+    // The level and the own output volume are cleared without an allocation.
+    assert!(changed);
+    assert_eq!(state.volume().level, None);
+    assert_eq!(state.volume().outputs[0].volume, None);
+    assert_eq!(
+        apply.count_total, decode.count_total,
+        "capability flags allocated {apply:?}"
     );
 }

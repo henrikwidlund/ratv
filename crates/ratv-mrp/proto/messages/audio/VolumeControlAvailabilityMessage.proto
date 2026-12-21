@@ -15,17 +15,17 @@ message VolumeControlAvailabilityMessage {
   // This field is encoded by Apple as int32 (varint on the wire).
   // Multiple bits may be set simultaneously.
   //
-  // Bit layout:
+  // Bit layout (Apple MediaRemote, pyatv):
   //   0x0 (0)  = None
-  //   0x1 (1)  = Mute
-  //   0x2 (2)  = Relative        (increment/decrement style)
-  //   0x4 (4)  = Absolute        (direct volume set)
-  //   0x8 (8)  = Adjustment      (route/device-level adjustment)
+  //   0x1 (1)  = Relative        (increment/decrement style)
+  //   0x2 (2)  = Absolute        (direct volume set)
+  //   0x4 (4)  = Adjustment      (change by an amount)
+  //   0x8 (8)  = Mute
   //
   // Example values:
   //   0   -> None
-  //   2   -> Relative
-  //   5   -> Mute | Absolute
+  //   1   -> Relative (HDMI-CEC audio)
+  //   3   -> Relative | Absolute
   //   15  -> All capabilities
   //
   optional int32 volumeCapabilities = 2;

@@ -19,7 +19,7 @@ Current State Analysis at commit `6ad9cbc`:
   from `update_output_devices` (`volume.rs:221`). All of them run inside `apply`.
 - The comment in `crates/ratv-mrp/proto/messages/audio/VolumeControlAvailabilityMessage.proto:18`
   gives 1 Mute, 2 Relative, 4 Absolute, 8 Adjustment, and wrong example values. prost copies it
-  into `crates/ratv-mrp/src/generated.rs:2553` as rustdoc.
+  into the rustdoc of `crates/ratv-mrp/src/generated.rs:2558`.
 - Users of the raw value: `crates/ratv/tests/mrp.rs:176`, `crates/ratv/examples/remote.rs:646`,
   `crates/ratv/examples/volume_probe.rs:90`.
 - `MediaControlFlags` (`crates/ratv-companion/src/message.rs:384`) is the pattern for a flag set:

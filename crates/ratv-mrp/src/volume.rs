@@ -12,16 +12,19 @@ use crate::{Envelope, Error};
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Volume {
-    /// Level from 0.0 to 1.0. `None` when volume control is not available.
-    /// A device level outside 0.0 to 1.0 is limited to it. A level that is
-    /// not finite is not taken; the old level stays.
+    /// Level from 0.0 to 1.0. `None` when the device has not sent a level
+    /// yet, when volume control is not available, and when
+    /// [`capabilities`](Self::capabilities) lacks
+    /// [`ABSOLUTE`](VolumeCapabilities::ABSOLUTE), for example with HDMI-CEC
+    /// audio. A device level outside 0.0 to 1.0 is limited to it. A level
+    /// that is not finite is not taken; the old level stays.
     pub level: Option<f32>,
     /// True when muted. `None` when volume control is not available.
     pub muted: Option<bool>,
     /// False when the device cannot change the volume, for example with HDMI audio without CEC.
     pub available: Option<bool>,
-    /// Capability flags as sent by the device.
-    pub capabilities: Option<i32>,
+    /// Capability flags as sent by the device. `None` until the device sends them.
+    pub capabilities: Option<VolumeCapabilities>,
     /// AirPlay output devices in the group of the connected device, for example `HomePods`.
     pub outputs: Vec<OutputDevice>,
 }
@@ -34,11 +37,50 @@ pub struct OutputDevice {
     pub uid: String,
     /// Name shown to users.
     pub name: String,
-    /// Level from 0.0 to 1.0, when known. A device level outside 0.0 to 1.0
-    /// is limited to it. A level that is not finite is not taken.
+    /// Level from 0.0 to 1.0, when known. `None` for the entry of the device
+    /// itself when [`Volume::level`] is `None` because the capabilities lack
+    /// [`ABSOLUTE`](VolumeCapabilities::ABSOLUTE). A device level outside 0.0
+    /// to 1.0 is limited to it. A level that is not finite is not taken.
     pub volume: Option<f32>,
     /// True when muted, when known.
     pub muted: Option<bool>,
+}
+
+/// Volume control capability flags of the device. The raw value keeps bits
+/// that have no constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VolumeCapabilities(pub i32);
+
+impl VolumeCapabilities {
+    /// The volume can be stepped up and down.
+    pub const RELATIVE: Self = Self(0x1);
+    /// The device has a level that can be read and set.
+    pub const ABSOLUTE: Self = Self(0x2);
+    /// The volume can be changed by an amount.
+    pub const ADJUSTMENT: Self = Self(0x4);
+    /// The device can be muted.
+    pub const MUTE: Self = Self(0x8);
+
+    /// Returns true if all bits in `flags` are set.
+    #[must_use]
+    pub const fn contains(self, flags: Self) -> bool {
+        self.0 & flags.0 == flags.0
+    }
+
+    /// Returns true if no flag is set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// All bits of both.
+impl std::ops::BitOr for VolumeCapabilities {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
 }
 
 /// Output device UID used for volume messages: the cluster id if the device is in a group.
@@ -62,6 +104,8 @@ pub fn own_output_uid(info: &DeviceInfoMessage) -> Option<&str> {
 pub struct VolumeState {
     uid: Option<String>,
     volume: Volume,
+    /// True when `volume.outputs[0]` is the device itself.
+    own_first: bool,
 }
 
 impl VolumeState {
@@ -91,8 +135,9 @@ impl VolumeState {
             self.uid = uid.map(str::to_owned);
         }
         // The device itself plays audio only when it leads the group and is no proxy.
-        let own = (info.is_group_leader == Some(true) && info.is_proxy_group_player != Some(true))
-            .then_some((own_output_uid(info), info.name.as_str()));
+        let leads = info.is_group_leader == Some(true) && info.is_proxy_group_player != Some(true);
+        self.own_first = leads && own_output_uid(info).is_some();
+        let own = leads.then_some((own_output_uid(info), info.name.as_str()));
         let grouped = info
             .grouped_devices
             .iter()
@@ -134,7 +179,10 @@ impl VolumeState {
             if self.is_ours(msg.output_device_uid.as_deref()) {
                 self.volume.level = level.or(self.volume.level);
             }
-            if let Some(o) = self.output(msg.output_device_uid.as_deref()) {
+            let hidden = self.own_volume_hidden();
+            if let Some((i, o)) = self.output(msg.output_device_uid.as_deref())
+                && !(hidden && i == 0)
+            {
                 outputs = update(&mut o.volume, level);
             }
         } else if env.is::<VolumeMutedDidChangeMessage>() {
@@ -142,7 +190,7 @@ impl VolumeState {
             if self.is_ours(msg.output_device_uid.as_deref()) {
                 self.volume.muted = msg.is_muted.or(self.volume.muted);
             }
-            if let Some(o) = self.output(msg.output_device_uid.as_deref()) {
+            if let Some((_, o)) = self.output(msg.output_device_uid.as_deref()) {
                 outputs = update(&mut o.muted, msg.is_muted);
             }
         } else if env.is::<VolumeControlAvailabilityMessage>() {
@@ -176,11 +224,47 @@ impl VolumeState {
             self.volume.level = None;
             self.volume.muted = None;
         }
+        // tvOS 27.3 with HDMI-CEC audio sends flags without `ABSOLUTE` and a
+        // level of 0.0 that does not change with the volume keys.
+        if self.no_level() {
+            self.volume.level = None;
+        }
+        outputs |= self.clear_own_volume();
         Ok(outputs || self.levels() != old)
     }
 
+    /// True when the last capability flags lack `ABSOLUTE`: the device has no level.
+    fn no_level(&self) -> bool {
+        self.volume
+            .capabilities
+            .is_some_and(|c| !c.contains(VolumeCapabilities::ABSOLUTE))
+    }
+
+    /// True when the volume of the own output entry, `outputs[0]`, stays `None`.
+    fn own_volume_hidden(&self) -> bool {
+        self.own_first && self.no_level()
+    }
+
+    /// Clears the volume of the own output entry when it is hidden. Returns
+    /// true if the entry had a volume.
+    fn clear_own_volume(&mut self) -> bool {
+        self.own_volume_hidden()
+            && self
+                .volume
+                .outputs
+                .first_mut()
+                .is_some_and(|o| o.volume.take().is_some())
+    }
+
     /// The fields of [`Volume`] other than the output devices.
-    const fn levels(&self) -> (Option<f32>, Option<bool>, Option<bool>, Option<i32>) {
+    const fn levels(
+        &self,
+    ) -> (
+        Option<f32>,
+        Option<bool>,
+        Option<bool>,
+        Option<VolumeCapabilities>,
+    ) {
         let v = &self.volume;
         (v.level, v.muted, v.available, v.capabilities)
     }
@@ -193,44 +277,56 @@ impl VolumeState {
         } else {
             &msg.cluster_aware_output_devices
         };
+        // The first entry for a UID counts, as for the output devices below.
+        // The fields of the connected device are taken first, so the loop
+        // below sees its flags.
+        if let Some(ours) = self.uid.as_deref()
+            && let Some(d) = devices
+                .iter()
+                .find(|d: &&AvOutputDeviceDescriptor| d.unique_identifier.as_deref() == Some(ours))
+        {
+            let v = &mut self.volume;
+            v.level = level(d.volume).or(v.level);
+            v.muted = d.volume_muted.or(v.muted);
+            v.available = d.is_volume_control_available.or(v.available);
+            v.capabilities = d
+                .volume_capabilities
+                .map(VolumeCapabilities)
+                .or(v.capabilities);
+        }
+        let hidden = self.own_volume_hidden();
         let mut changed = false;
-        // The first entry for a UID counts, as for the connected device below.
-        for o in &mut self.volume.outputs {
+        for (i, o) in self.volume.outputs.iter_mut().enumerate() {
             let uid = Some(o.uid.as_str());
             if let Some(d) = devices
                 .iter()
                 .find(|d| d.unique_identifier.as_deref() == uid)
             {
-                changed |= update(&mut o.volume, level(d.volume));
+                if !(hidden && i == 0) {
+                    changed |= update(&mut o.volume, level(d.volume));
+                }
                 changed |= update(&mut o.muted, d.volume_muted);
             }
         }
-        let Some(ours) = self.uid.as_deref() else {
-            return changed;
-        };
-        let Some(d) = devices
-            .iter()
-            .find(|d: &&AvOutputDeviceDescriptor| d.unique_identifier.as_deref() == Some(ours))
-        else {
-            return changed;
-        };
-        let v = &mut self.volume;
-        v.level = level(d.volume).or(v.level);
-        v.muted = d.volume_muted.or(v.muted);
-        v.available = d.is_volume_control_available.or(v.available);
-        v.capabilities = d.volume_capabilities.or(v.capabilities);
         changed
     }
 
     fn set_capabilities(&mut self, msg: &VolumeControlAvailabilityMessage) {
         self.volume.available = msg.volume_control_available.or(self.volume.available);
-        self.volume.capabilities = msg.volume_capabilities.or(self.volume.capabilities);
+        self.volume.capabilities = msg
+            .volume_capabilities
+            .map(VolumeCapabilities)
+            .or(self.volume.capabilities);
     }
 
-    /// Output device with this UID.
-    fn output(&mut self, uid: Option<&str>) -> Option<&mut OutputDevice> {
+    /// Output device with this UID and its index.
+    fn output(&mut self, uid: Option<&str>) -> Option<(usize, &mut OutputDevice)> {
         let uid = uid?;
-        self.volume.outputs.iter_mut().find(|o| o.uid == uid)
+        self.volume
+            .outputs
+            .iter_mut()
+            .enumerate()
+            .find(|(_, o)| o.uid == uid)
     }
 
     /// Messages without a UID are for the connected device.
@@ -429,7 +525,7 @@ mod tests {
                 level: Some(0.25),
                 muted: Some(false),
                 available: Some(true),
-                capabilities: Some(3),
+                capabilities: Some(VolumeCapabilities(3)),
                 outputs: Vec::new(),
             }
         );
@@ -561,11 +657,199 @@ mod tests {
         };
         assert!(s.apply(&env(&changed)).unwrap());
         assert_eq!(s.volume().available, Some(false));
-        assert_eq!(s.volume().capabilities, Some(0));
+        assert_eq!(s.volume().capabilities, Some(VolumeCapabilities(0)));
 
         // Without volume control the level is unknown, also when the device reports one.
         let level = GetVolumeResultMessage { volume: Some(0.0) };
         assert!(!s.apply(&env(&level)).unwrap());
         assert_eq!(s.volume().level, None);
+    }
+
+    /// Device info of a device that leads its group with one grouped speaker.
+    fn leader() -> DeviceInfoMessage {
+        DeviceInfoMessage {
+            device_uid: Some("tv".into()),
+            name: "Living Room".into(),
+            is_group_leader: Some(true),
+            grouped_devices: vec![DeviceInfoMessage {
+                device_uid: Some("hp1".into()),
+                name: "Kitchen".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn flags(raw: i32) -> VolumeControlAvailabilityMessage {
+        VolumeControlAvailabilityMessage {
+            volume_control_available: Some(true),
+            volume_capabilities: Some(raw),
+        }
+    }
+
+    fn tv_volume(volume: f32) -> VolumeDidChangeMessage {
+        VolumeDidChangeMessage {
+            volume: Some(volume),
+            output_device_uid: Some("tv".into()),
+            ..Default::default()
+        }
+    }
+
+    fn descriptor(uid: &str, volume: f32, caps: Option<i32>) -> AvOutputDeviceDescriptor {
+        AvOutputDeviceDescriptor {
+            unique_identifier: Some(uid.into()),
+            volume: Some(volume),
+            volume_muted: Some(false),
+            volume_capabilities: caps,
+            ..Default::default()
+        }
+    }
+
+    fn update_msg(devices: Vec<AvOutputDeviceDescriptor>) -> UpdateOutputDeviceMessage {
+        UpdateOutputDeviceMessage {
+            output_devices: devices,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn no_level_without_absolute() {
+        let mut s = connected();
+        assert!(s.apply(&env(&flags(1))).unwrap());
+        assert!(!s.apply(&env(&tv_volume(0.0))).unwrap());
+        assert!(
+            !s.apply(&env(&GetVolumeResultMessage { volume: Some(0.0) }))
+                .unwrap()
+        );
+        assert_eq!(
+            s.volume(),
+            &Volume {
+                available: Some(true),
+                capabilities: Some(VolumeCapabilities(1)),
+                ..Volume::default()
+            }
+        );
+    }
+
+    #[test]
+    fn flags_after_level() {
+        let mut s = VolumeState::new();
+        assert!(s.apply(&env(&leader())).unwrap());
+        assert!(s.apply(&env(&tv_volume(0.0))).unwrap());
+        assert_eq!(s.volume().level, Some(0.0));
+        assert_eq!(s.volume().outputs[0].volume, Some(0.0));
+        assert!(s.apply(&env(&flags(1))).unwrap());
+        assert_eq!(s.volume().level, None);
+        assert_eq!(s.volume().outputs[0].volume, None);
+        assert!(!s.apply(&env(&flags(1))).unwrap());
+
+        // The same with the flags in the output device list.
+        let mut s = VolumeState::new();
+        assert!(s.apply(&env(&leader())).unwrap());
+        assert!(s.apply(&env(&tv_volume(0.0))).unwrap());
+        let msg = update_msg(vec![descriptor("tv", 0.0, Some(1))]);
+        assert!(s.apply(&env(&msg)).unwrap());
+        assert_eq!(s.volume().level, None);
+        assert_eq!(s.volume().outputs[0].volume, None);
+        assert!(!s.apply(&env(&msg)).unwrap());
+
+        // Flags and a volume of 0.0 in one message.
+        let mut s = VolumeState::new();
+        assert!(s.apply(&env(&leader())).unwrap());
+        assert!(s.apply(&env(&msg)).unwrap());
+        assert_eq!(s.volume().level, None);
+        assert_eq!(s.volume().outputs[0].volume, None);
+        assert_eq!(s.volume().outputs[0].muted, Some(false));
+        assert!(!s.apply(&env(&msg)).unwrap());
+
+        // Flags 3 and a volume in one message, after flags 1.
+        let mut s = VolumeState::new();
+        assert!(s.apply(&env(&leader())).unwrap());
+        assert!(s.apply(&env(&flags(1))).unwrap());
+        let msg = update_msg(vec![descriptor("tv", 0.4, Some(3))]);
+        assert!(s.apply(&env(&msg)).unwrap());
+        assert_eq!(s.volume().level, Some(0.4));
+        assert_eq!(s.volume().outputs[0].volume, Some(0.4));
+        assert!(!s.apply(&env(&msg)).unwrap());
+    }
+
+    #[test]
+    fn own_entry_without_absolute() {
+        let mut s = VolumeState::new();
+        assert!(s.apply(&env(&leader())).unwrap());
+        assert!(s.apply(&env(&flags(1))).unwrap());
+        let speaker = VolumeDidChangeMessage {
+            volume: Some(0.6),
+            output_device_uid: Some("hp1".into()),
+            ..Default::default()
+        };
+        assert!(s.apply(&env(&speaker)).unwrap());
+        assert!(!s.apply(&env(&tv_volume(0.3))).unwrap());
+        assert_eq!(s.volume().outputs[0].volume, None);
+        assert_eq!(s.volume().outputs[1].volume, Some(0.6));
+        let msg = update_msg(vec![
+            descriptor("tv", 0.3, None),
+            descriptor("hp1", 0.7, None),
+        ]);
+        assert!(s.apply(&env(&msg)).unwrap());
+        assert_eq!(s.volume().outputs[0].volume, None);
+        assert_eq!(s.volume().outputs[1].volume, Some(0.7));
+        assert!(!s.apply(&env(&msg)).unwrap());
+        // The mute state of the own entry still updates.
+        let muted = VolumeMutedDidChangeMessage {
+            is_muted: Some(true),
+            output_device_uid: Some("tv".into()),
+        };
+        assert!(s.apply(&env(&muted)).unwrap());
+        assert_eq!(s.volume().outputs[0].muted, Some(true));
+
+        // With a proxy player, the first entry is a grouped device and keeps its volume.
+        let mut proxy = leader();
+        proxy.is_proxy_group_player = Some(true);
+        let mut s = VolumeState::new();
+        assert!(s.apply(&env(&proxy)).unwrap());
+        assert!(s.apply(&env(&flags(1))).unwrap());
+        assert!(s.apply(&env(&speaker)).unwrap());
+        assert_eq!(s.volume().outputs[0].uid, "hp1");
+        assert_eq!(s.volume().outputs[0].volume, Some(0.6));
+
+        // Without an own UID, the same.
+        let mut no_uid = leader();
+        no_uid.device_uid = None;
+        no_uid.cluster_id = Some("group".into());
+        let mut s = VolumeState::new();
+        assert!(s.apply(&env(&no_uid)).unwrap());
+        assert!(s.apply(&env(&flags(1))).unwrap());
+        assert!(s.apply(&env(&speaker)).unwrap());
+        assert_eq!(s.volume().outputs[0].uid, "hp1");
+        assert_eq!(s.volume().outputs[0].volume, Some(0.6));
+    }
+
+    #[test]
+    fn level_with_absolute() {
+        let mut s = connected();
+        assert!(s.apply(&env(&flags(1))).unwrap());
+        assert!(s.apply(&env(&flags(3))).unwrap());
+        assert!(s.apply(&env(&tv_volume(0.4))).unwrap());
+        assert_eq!(s.volume().level, Some(0.4));
+        // No flags: the level is kept.
+        let mut s = connected();
+        assert!(s.apply(&env(&tv_volume(0.4))).unwrap());
+        assert_eq!(s.volume().level, Some(0.4));
+    }
+
+    #[test]
+    fn capability_flags() {
+        let both = VolumeCapabilities::RELATIVE | VolumeCapabilities::ABSOLUTE;
+        assert_eq!(both, VolumeCapabilities(3));
+        assert!(both.contains(VolumeCapabilities::ABSOLUTE));
+        assert!(both.contains(both));
+        assert!(!both.contains(VolumeCapabilities::MUTE));
+        assert!(!both.is_empty());
+        assert!(VolumeCapabilities::default().is_empty());
+        let unknown = VolumeCapabilities(0x11);
+        assert!(unknown.contains(VolumeCapabilities::RELATIVE));
+        assert!(!unknown.contains(VolumeCapabilities::ADJUSTMENT));
+        assert_eq!((unknown | VolumeCapabilities::MUTE).0, 0x19);
     }
 }

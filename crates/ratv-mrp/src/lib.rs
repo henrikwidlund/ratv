@@ -51,7 +51,9 @@ pub use player::{
 };
 #[cfg(feature = "opus")]
 pub use voice::VoiceEncoder;
-pub use volume::{OutputDevice, Volume, VolumeState, output_device_uid, own_output_uid};
+pub use volume::{
+    OutputDevice, Volume, VolumeCapabilities, VolumeState, output_device_uid, own_output_uid,
+};
 
 /// A message that is sent as a payload field of `ProtocolMessage`.
 pub trait Payload: prost::Message + Default {

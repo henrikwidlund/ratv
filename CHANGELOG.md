@@ -97,6 +97,14 @@ First release, version 0.1.0.
 - `mrp::Client::set_volume` and `set_muted` use the output device UID of
   the last device info that the device sent. When the UID changes to
   another UID, the client asks the device for the volume again.
+- **BREAKING**: `mrp::Volume::capabilities` is a `VolumeCapabilities` flag
+  set (`RELATIVE`, `ABSOLUTE`, `ADJUSTMENT`, `MUTE`), not an `i32`. The raw
+  value is `capabilities.map(|c| c.0)`.
+- `mrp::Volume::level`, and the volume of the device's own entry in
+  `outputs`, are `None` when the capability flags lack `ABSOLUTE`, for
+  example with HDMI-CEC audio. Before, they showed 0.0.
+- The bit layout of the volume capability flags in the rustdoc of
+  `ratv_mrp::proto::VolumeControlAvailabilityMessage` is fixed.
 
 **Power and now playing**
 

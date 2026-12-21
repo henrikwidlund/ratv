@@ -643,7 +643,7 @@ async fn print_volume(tv: &AppleTv, watch: bool) -> Result<(), Box<dyn std::erro
             opt(v.level),
             opt(v.muted),
             opt(v.available),
-            opt(v.capabilities),
+            opt(v.capabilities.map(|c| c.0)),
         );
         for o in &v.outputs {
             println!(

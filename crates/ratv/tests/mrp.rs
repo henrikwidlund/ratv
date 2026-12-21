@@ -173,7 +173,10 @@ async fn session() {
     client.set_volume(0.5).await.unwrap();
 
     // Sent right after DEVICE_INFO, so it is known when connect returns.
-    assert_eq!(client.volume().borrow().capabilities, Some(3));
+    assert_eq!(
+        client.volume().borrow().capabilities,
+        Some(mrp::VolumeCapabilities(3))
+    );
     // Initial volume comes from the replies to the connect requests.
     let mut volume = client.volume();
     let wait = volume.wait_for(|v| v.level.is_some() && v.muted.is_some());

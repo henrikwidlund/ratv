@@ -37,9 +37,10 @@ pub use ratv_mrp::proto::{
 };
 pub use ratv_mrp::{
     Artwork, Chapter, ChapterJump, Envelope, LanguageType, MediaSubType, MediaType, NowPlaying,
-    OutputDevice, Payload, PlaybackState, QueueItem, SubtitleState, Volume, chapter_index,
-    cocoa_time, four_cc, language_index, listed, next_chapter_jump, next_chapter_start, position,
-    previous_chapter_jump, previous_chapter_start, proto, same_rate, skip_interval, subtitle_state,
+    OutputDevice, Payload, PlaybackState, QueueItem, SubtitleState, Volume, VolumeCapabilities,
+    chapter_index, cocoa_time, four_cc, language_index, listed, next_chapter_jump,
+    next_chapter_start, position, previous_chapter_jump, previous_chapter_start, proto, same_rate,
+    skip_interval, subtitle_state,
 };
 use ratv_mrp::{NowPlayingState, VolumeState, encode, encode_type, frames, messages, try_encode};
 use tokio::io::AsyncReadExt;

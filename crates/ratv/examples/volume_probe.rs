@@ -87,9 +87,15 @@ fn print_volume(label: &str, volume: &ratv::mrp::Volume, start: Instant) {
         volume.level,
         volume.muted,
         volume.available,
-        volume.capabilities,
+        volume.capabilities.map(|c| c.0),
         volume.outputs.len()
     );
+    for o in &volume.outputs {
+        println!(
+            "          output {} ({}): volume {:?}, muted {:?}",
+            o.name, o.uid, o.volume, o.muted
+        );
+    }
 }
 
 async fn run(tv: &AppleTv, start: Instant) -> Result<(), Box<dyn std::error::Error>> {

@@ -5,13 +5,15 @@ use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use ratv_mrp::proto::{Command, DeviceInfoMessage};
 use ratv_mrp::{
-    ChapterJump, Error, Fields, NowPlayingState, PlaybackState, SubtitleState, VolumeState,
-    artwork, frames,
+    ChapterJump, Error, Fields, NowPlayingState, PlaybackState, SubtitleState, VolumeCapabilities,
+    VolumeState, artwork, frames, own_output_uid,
 };
 
 fuzz_target!(|data: &[u8]| {
     let mut state = NowPlayingState::new();
     let mut volume = VolumeState::new();
+    // The last device info that `apply` took.
+    let mut info: Option<DeviceInfoMessage> = None;
     for env in frames(Bytes::copy_from_slice(data)) {
         let Ok(env) = env else {
             return;
@@ -37,7 +39,29 @@ fuzz_target!(|data: &[u8]| {
             None => assert_eq!(env.error_code(), 0),
         }
         let _ = env.payload_bytes().map(|b| Fields(b).to_string());
-        if volume.apply(&env).is_ok() {
+        let before = volume.volume().clone();
+        if let Ok(changed) = volume.apply(&env) {
+            // The return value says whether the volume changed.
+            assert_eq!(changed, *volume.volume() != before);
+            if env.is::<DeviceInfoMessage>() {
+                info = env.payload().ok();
+            }
+            // Flags without `ABSOLUTE` mean no level, also for the own
+            // output entry when the device is `outputs[0]`.
+            let v = volume.volume();
+            if v.capabilities
+                .is_some_and(|c| !c.contains(VolumeCapabilities::ABSOLUTE))
+            {
+                assert!(v.level.is_none());
+                let own_first = info.as_ref().is_some_and(|i| {
+                    i.is_group_leader == Some(true)
+                        && i.is_proxy_group_player != Some(true)
+                        && own_output_uid(i).is_some()
+                });
+                if own_first {
+                    assert!(v.outputs[0].volume.is_none());
+                }
+            }
             // Levels that are not finite are not taken, so the same message
             // again is no change. Other levels are limited to 0.0 to 1.0, and
             // -0.0 becomes 0.0.
