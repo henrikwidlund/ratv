@@ -116,8 +116,8 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
       names the same OpenSpec version. This needs Node 22.20 or newer and
       Python 3:
         ```
-        npx @fission-ai/openspec@2.4.1 validate --changes --strict
-        npx @fission-ai/openspec@2.4.1 validate --specs --strict
+        npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive
+        npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive
         python3 tools/openspec-version.py
         ```
 7. Commit your changes to the branch.
