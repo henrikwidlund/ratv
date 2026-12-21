@@ -510,35 +510,7 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
             log.lock().unwrap().attention_fetches += 1;
         }
         let reply = match id.as_str() {
-            "_interest" => {
-                let reg = msg.field("_regEvents").and_then(Value::as_array).unwrap();
-                let has = |name: &str| reg.iter().any(|v| v.as_str() == Some(name));
-                // The first one of a session is from the connect. A later
-                // one is from a refresh.
-                if interest_seen {
-                    assert_eq!(reg.len(), 1);
-                } else {
-                    assert!(has("_siriEndpoint"));
-                    interest_seen = true;
-                }
-                assert!(msg.field("_deregEvents").is_none());
-                let flags = {
-                    let mut log = log.lock().unwrap();
-                    log.interests += 1;
-                    log.media_flags.unwrap_or(0x103)
-                };
-                assert!(has("_iMC"));
-                let mut ev = Vec::new();
-                Encoder::new(&mut ev).dict(4, |e| {
-                    e.str("_i").str("_iMC");
-                    e.str("_x").int(1);
-                    e.str("_t").int(MessageType::Event as i64);
-                    e.str("_c").dict(1, |e| {
-                        e.str("_mcF").int(flags);
-                    });
-                });
-                Some(ev)
-            }
+            "_interest" => Some(interest(&log, &msg, &mut interest_seen)),
             "_systemInfo" if log.lock().unwrap().fail_system_info => {
                 Some(error_response(xid, -6714, "Not ready"))
             }
@@ -712,21 +684,7 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
             // Test only: the device sends `MediaControlStatus` and `_iMC` with
             // flags 0, as tvOS 27 does when a player closes.
             "closePlayer" => {
-                for (event, key) in [
-                    ("MediaControlStatus", "MediaControlFlags"),
-                    ("_iMC", "_mcF"),
-                ] {
-                    let mut ev = Vec::new();
-                    Encoder::new(&mut ev).dict(4, |e| {
-                        e.str("_i").str(event);
-                        e.str("_x").int(5);
-                        e.str("_t").int(MessageType::Event as i64);
-                        e.str("_c").dict(1, |e| {
-                            e.str(key).int(0);
-                        });
-                    });
-                    send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
-                }
+                close_player(&mut s, &mut conn).await;
                 Some(response(xid, &id, empty))
             }
             "silent" | "filler" => None,
@@ -746,6 +704,57 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
     log.lock().unwrap().client_closed = true;
     // `read_frame` gives `None` also after a read error. Then the probe fails.
     count_close(&mut s, true, &log).await;
+}
+
+/// Checks an `_interest` request and returns the `_iMC` event that answers
+/// it. `seen` tells whether the session already had one.
+fn interest(log: &Watched<Log>, msg: &Message<'_>, seen: &mut bool) -> Vec<u8> {
+    let reg = msg.field("_regEvents").and_then(Value::as_array).unwrap();
+    let has = |name: &str| reg.iter().any(|v| v.as_str() == Some(name));
+    // The first one of a session is from the connect. A later
+    // one is from a refresh.
+    if *seen {
+        assert_eq!(reg.len(), 1);
+    } else {
+        assert!(has("_siriEndpoint"));
+        *seen = true;
+    }
+    assert!(msg.field("_deregEvents").is_none());
+    let flags = {
+        let mut log = log.lock().unwrap();
+        log.interests += 1;
+        log.media_flags.unwrap_or(0x103)
+    };
+    assert!(has("_iMC"));
+    let mut ev = Vec::new();
+    Encoder::new(&mut ev).dict(4, |e| {
+        e.str("_i").str("_iMC");
+        e.str("_x").int(1);
+        e.str("_t").int(MessageType::Event as i64);
+        e.str("_c").dict(1, |e| {
+            e.str("_mcF").int(flags);
+        });
+    });
+    ev
+}
+
+/// Sends `MediaControlStatus` and `_iMC` with flags 0.
+async fn close_player(s: &mut impl DeviceIo, conn: &mut Connection) {
+    for (event, key) in [
+        ("MediaControlStatus", "MediaControlFlags"),
+        ("_iMC", "_mcF"),
+    ] {
+        let mut ev = Vec::new();
+        Encoder::new(&mut ev).dict(4, |e| {
+            e.str("_i").str(event);
+            e.str("_x").int(5);
+            e.str("_t").int(MessageType::Event as i64);
+            e.str("_c").dict(1, |e| {
+                e.str(key).int(0);
+            });
+        });
+        send(s, conn, FrameType::E_OPACK, &ev).await;
+    }
 }
 
 /// Fake device side of pair-verify. Enables encryption on `conn` and returns

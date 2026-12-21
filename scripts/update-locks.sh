@@ -29,12 +29,16 @@ for lock in Cargo.lock fuzz/Cargo.lock; do
 done
 
 # Succeeds when lock file $1 has a package named $2.
-has_crate() { grep -qxF "name = \"$2\"" "$1"; }
+has_crate() {
+    local lock=$1 crate=$2
+    grep -qxF "name = \"$crate\"" "$lock"
+}
 
 # Fails unless option $1 has a value: $3 is the argument count, $4 the
 # next argument. $2 names the value in the error text.
 need_value() {
-    (($3 >= 2)) && [[ $4 != -* ]] || { echo "$1 needs $2" >&2; exit 1; }
+    local option=$1 what=$2 left=$3 next=$4
+    ((left >= 2)) && [[ $next != -* ]] || { echo "$option needs $what" >&2; exit 1; }
 }
 
 opts=()
