@@ -64,6 +64,9 @@ jobs:
       contents: read
       # For the check that CI passed.
       actions: read
+    outputs:
+      version: ${{ steps.versions.outputs.version }}
+      crates: ${{ steps.versions.outputs.crates }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -98,6 +101,7 @@ jobs:
         run: rustup update stable && rustup default stable
 
       - name: Check crate versions
+        id: versions
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -118,6 +122,10 @@ jobs:
             echo "::error::Path dependencies do not require version $version: $wrong"
             exit 1
           fi
+          crates=$(cargo metadata --no-deps --format-version 1 --locked |
+            jq -r '[.packages[] | select(.publish != []) | .name] | join(" ")')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "crates=$crates" >> "$GITHUB_OUTPUT"
 
       # The section of CHANGELOG.md with the version of the tag, without the
       # heading and the link references.
@@ -163,8 +171,8 @@ jobs:
     environment: release
     permissions:
       contents: read
+      # For the crates.io trusted publishing token.
       id-token: write
-      attestations: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -233,7 +241,6 @@ jobs:
       # --no-verify: no build runs while the token is in the environment. The
       # dry run in the check job builds the same code without the token.
       - name: Publish
-        id: publish
         if: steps.unpublished.outputs.pending == '1'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
@@ -241,54 +248,42 @@ jobs:
         # EXCLUDE is not quoted: it holds several arguments.
         run: cargo publish --workspace --locked --no-verify $EXCLUDE
 
-      # Selects the .crate files of this run that match the checksum on crates.io.
-      # `cargo publish` keeps the uploaded files in <build dir>/package/tmp-crate.
-      # After a failed publish step, crates that are not on crates.io are skipped.
-      # The step fails if a crate of this run has no matching file, or if it is
-      # not on crates.io after a successful publish step.
-      - name: Select published files
-        id: files
-        if: ${{ !cancelled() && steps.publish.outcome != 'skipped' }}
+  # Its own job: a job that can get an OIDC token runs no third-party action
+  # next to the attest action.
+  attest:
+    name: Attest crate files
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # For the Sigstore signing certificate.
+      id-token: write
+      attestations: write
+    steps:
+      # Downloads the .crate files from crates.io, so the attested files are the
+      # published files. A run that is started again attests all crates again.
+      # crates.io can show a new version a few seconds late, so a failed request,
+      # also a 404, is tried again.
+      - name: Download crate files
         env:
-          EXCLUDE: ${{ steps.unpublished.outputs.exclude }}
-          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+          VERSION: ${{ needs.check.outputs.version }}
+          CRATES: ${{ needs.check.outputs.crates }}
         run: |
-          source "$RUNNER_TEMP/helpers.sh"
-          crates=$(publishable)
-          dir=$(cargo metadata --no-deps --format-version 1 --locked |
-            jq -r '(.build_directory // .target_directory) + "/package/tmp-crate"')
-          mkdir -p "$RUNNER_TEMP/crates"
-          count=0
-          missing=""
-          while read -r name version; do
-            [[ " $EXCLUDE " == *" --exclude $name "* ]] && continue
-            file="$dir/$name-$version.crate"
-            # An API error counts as an empty checksum, so the other crates are
-            # still attested. The error line of `checksum` stays in the log.
-            sum=$(checksum "$name" "$version") || sum=""
-            # The API can show a new version a few seconds late.
-            for _ in 1 2 3 4 5; do
-              [ -z "$sum" ] || break
-              sleep 5
-              sum=$(checksum "$name" "$version") || sum=""
-            done
-            if [ -z "$sum" ] && [ "$PUBLISH_OUTCOME" != success ]; then
-              echo "$name $version is not on crates.io, skipped"
-            elif [ -f "$file" ] && [ "$sum" = "$(sha256sum "$file" | cut -d ' ' -f 1)" ]; then
-              cp "$file" "$RUNNER_TEMP/crates/"
-              count=$((count + 1))
-            else
-              missing="$missing $name"
-            fi
-          done <<< "$crates"
-          echo "count=$count" >> "$GITHUB_OUTPUT"
-          if [ -n "$missing" ]; then
-            echo "::error::Not on crates.io, or no local .crate file matches crates.io, for:$missing. Check that the crates are on crates.io and where cargo writes package files (expected $dir)."
-            exit 1
-          fi
+          mkdir "$RUNNER_TEMP/crates"
+          # CRATES is not quoted: it holds several names.
+          for name in $CRATES; do
+            file="$RUNNER_TEMP/crates/$name-$VERSION.crate"
+            curl -sSfL --proto =https --proto-redir =https --retry 5 --retry-all-errors --max-time 120 \
+              -A 'ratv-release-workflow (github.com/henrikwidlund/ratv)' -o "$file" \
+              "https://static.crates.io/crates/$name/$name-$VERSION.crate"
+            expected=$(curl -sSf --proto =https --retry 5 --retry-all-errors --max-time 30 \
+              -A 'ratv-release-workflow (github.com/henrikwidlund/ratv)' \
+              "https://crates.io/api/v1/crates/$name/$VERSION" | jq -re '.version.checksum')
+            echo "$expected  $file" | sha256sum --check
+          done
 
       - name: Attest build provenance
-        if: ${{ !cancelled() && steps.files.outputs.count != '' && steps.files.outputs.count != '0' }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/crates/*.crate

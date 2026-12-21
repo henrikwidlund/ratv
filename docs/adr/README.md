@@ -61,7 +61,7 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0028](0028-dual-license-mit-or-apache-2-0.md) | Dual license MIT or Apache-2.0, and allowed dependency licenses | Accepted |
 | [0029](0029-ship-the-bunatv-license-with-ratv-mrp.md) | Ship the bunatv license with ratv-mrp | Accepted |
 | [0030](0030-every-feature-set-is-checked-in-ci.md) | Every feature set is checked in CI | Superseded by [0034](0034-every-feature-set-is-checked-in-ci-discovery-sets-included.md) |
-| [0031](0031-releases-come-from-tags.md) | Releases come from tags; git only until the first release | Accepted |
+| [0031](0031-releases-come-from-tags.md) | Releases come from tags; git only until the first release | Accepted; consequence on the first version superseded by [0043](0043-provenance-is-attested-in-its-own-job.md) |
 | [0032](0032-tests-wait-for-events-with-one-limit.md) | Tests wait for events, with one limit | Accepted |
 | [0033](0033-a-pressed-key-is-always-released-no-release-without-a-press.md) | A pressed key is always released, and no release without a press | Accepted |
 | [0034](0034-every-feature-set-is-checked-in-ci-discovery-sets-included.md) | Every feature set is checked in CI, discovery sets included | Accepted |
@@ -73,4 +73,5 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0040](0040-public-values-are-typed.md) | Public values are typed; types that can grow are non-exhaustive | Accepted |
 | [0041](0041-relative-volume-and-fades-wait-for-a-device-test.md) | Relative volume and fades wait for a device test | Accepted |
 | [0042](0042-ratv-stays-a-generic-apple-tv-library.md) | ratv stays a generic Apple TV library | Accepted |
+| [0043](0043-provenance-is-attested-in-its-own-job.md) | Provenance is attested in its own job | Accepted |
 

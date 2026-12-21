@@ -209,9 +209,11 @@ workflow passed for it on `main`, checks the crate
 versions and `CHANGELOG.md`, and builds the crates with
 `cargo publish --dry-run`. Then it publishes the crates to crates.io without a
 build (`--no-verify`), so that no build code runs while the token is set.
-It skips crates that are already on crates.io. It attests the build
-provenance of the `.crate` files that it published. Then it creates a
-GitHub release with the text of the `CHANGELOG.md` section. On pull
+It skips crates that are already on crates.io. In its own job, it downloads
+the `.crate` file of each crate of the version from crates.io, checks its
+checksum, and attests its build provenance. After the publish, it also
+creates a GitHub release with the text of the `CHANGELOG.md` section. The
+release does not wait for the attestation. On pull
 requests that change the crates, `Cargo.toml`, `Cargo.lock`, `README.md` or
 this workflow, it only runs `cargo publish --dry-run`.
 
@@ -270,5 +272,4 @@ Setup for the first release:
    `ratv-hap`, `ratv-mrp`): owner `henrikwidlund`, repository `ratv`,
    workflow `release.yml`, environment `release`.
 5. Do release step 5. All crates are already on crates.io, so the workflow
-   publishes nothing and only creates the GitHub release. The first version
-   has no build provenance attestation.
+   publishes nothing, attests the crates and creates the GitHub release.
