@@ -11,6 +11,11 @@
 //! - `state`: print the stored MRP volume
 //! - `cvol`: Companion volume fetch (read only)
 //! - `up`, `down`: press the volume key once (changes the volume by one step)
+//! - `adjust <1-6> [nouid]`: MRP `AdjustVolumeMessage` (1, 2, 3: up small,
+//!   medium, large; 4, 5, 6: down small, medium, large). Sent with the output
+//!   device UID of the device, or without one with `nouid`
+//! - `fade <type> [bundle id]`: MRP `AudioFadeMessage` with this fade type,
+//!   for the player of the app when a bundle id is given
 //! - `mark <text>`: print a mark
 //! - `quit`
 //!
@@ -25,6 +30,9 @@ use std::net::SocketAddr;
 
 use ratv::discovery::{ScanOptions, scan};
 use ratv::{AppleTv, ClientOptions, Endpoints, Key};
+use ratv_mrp::proto::{
+    AdjustVolumeMessage, AudioFadeMessage, AudioFadeResponseMessage, NowPlayingClient, PlayerPath,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::time::Instant;
 
@@ -117,12 +125,98 @@ async fn run(tv: &AppleTv, start: Instant) -> Result<(), Box<dyn std::error::Err
                             println!("[{:7.2}] SEND error {e}", t(start));
                         }
                     }
-                    _ => match line.strip_prefix("mark ") {
-                        Some(text) => println!("[{:7.2}] === {text}", t(start)),
-                        None => println!("unknown command: {line}"),
-                    },
+                    _ => {
+                        if let Some(text) = line.strip_prefix("mark ") {
+                            println!("[{:7.2}] === {text}", t(start));
+                        } else if let Some(args) = line.strip_prefix("adjust ") {
+                            adjust(tv, args, start)?;
+                        } else if let Some(args) = line.strip_prefix("fade ") {
+                            fade(tv, args, start)?;
+                        } else {
+                            println!("unknown command: {line}");
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/// Sends `AdjustVolumeMessage` as a request. The answer is printed by a task,
+/// so volume updates are printed while it waits.
+fn adjust(tv: &AppleTv, args: &str, start: Instant) -> Result<(), Box<dyn std::error::Error>> {
+    let mrp = tv.mrp().ok_or("no MRP connection")?.clone();
+    let mut parts = args.split_whitespace();
+    let Some(Ok(adjustment)) = parts.next().map(str::parse::<i32>) else {
+        println!("usage: adjust <1-6> [nouid]");
+        return Ok(());
+    };
+    let uid = match parts.next() {
+        Some("nouid") => None,
+        None => ratv_mrp::output_device_uid(mrp.device_info()).map(str::to_owned),
+        Some(_) => {
+            println!("usage: adjust <1-6> [nouid]");
+            return Ok(());
+        }
+    };
+    println!("[{:7.2}] SEND adjust {adjustment}, uid {uid:?}", t(start));
+    let msg = AdjustVolumeMessage {
+        adjustment: Some(adjustment),
+        output_device_uid: uid,
+        details: None,
+    };
+    tokio::spawn(async move {
+        match mrp.request(&msg).await {
+            Ok(env) => println!(
+                "[{:7.2}] ANSWER adjust, payload field {:?}",
+                t(start),
+                env.payload_field()
+            ),
+            Err(e) => println!("[{:7.2}] ANSWER adjust error {e}", t(start)),
+        }
+    });
+    Ok(())
+}
+
+/// Sends `AudioFadeMessage` as a request. The answer is printed by a task.
+fn fade(tv: &AppleTv, args: &str, start: Instant) -> Result<(), Box<dyn std::error::Error>> {
+    let mrp = tv.mrp().ok_or("no MRP connection")?.clone();
+    let mut parts = args.split_whitespace();
+    let Some(Ok(fade_type)) = parts.next().map(str::parse::<i32>) else {
+        println!("usage: fade <type> [bundle id]");
+        return Ok(());
+    };
+    let bundle = parts.next().map(str::to_owned);
+    println!(
+        "[{:7.2}] SEND fade {fade_type}, bundle {bundle:?}",
+        t(start)
+    );
+    let msg = AudioFadeMessage {
+        player_path: bundle.map(|bundle| PlayerPath {
+            client: Some(NowPlayingClient {
+                bundle_identifier: Some(bundle),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        fade_type: Some(fade_type),
+    };
+    tokio::spawn(async move {
+        match mrp.request(&msg).await {
+            Ok(env) => match env.payload::<AudioFadeResponseMessage>() {
+                Ok(answer) => println!(
+                    "[{:7.2}] ANSWER fade, duration {:?}",
+                    t(start),
+                    answer.fade_duration
+                ),
+                Err(_) => println!(
+                    "[{:7.2}] ANSWER fade, payload field {:?}",
+                    t(start),
+                    env.payload_field()
+                ),
+            },
+            Err(e) => println!("[{:7.2}] ANSWER fade error {e}", t(start)),
+        }
+    });
+    Ok(())
 }
