@@ -146,8 +146,8 @@ pub enum Error {
     NoAnswer(&'static str),
     /// The request was not written to the network in time, for example
     /// because the device does not read. It was removed, so it is not sent.
-    /// The release of `press`, `hold` and `Siri::finish` is queued again, see
-    /// [`Error::is_not_sent`].
+    /// The release of `press`, `hold`, `ButtonHold`, `KeyHold` and
+    /// `Siri::finish` is queued again, see [`Error::is_not_sent`].
     #[error("{0} was not sent in time")]
     SendTimeout(&'static str),
     /// The connection closed while a call or a connect step waited. The request
