@@ -30,10 +30,12 @@ Reason: `5fca6a8` puts the session span at level `error` "so warn lines at info 
 `c419872` adds the `apple tv` span, because connect logs were "outside any span". `63ebde7` makes
 `tracing` optional.
 
-Reason (reconstructed) for tracing: `tracing` came with the first commit (`42ed0d8`, "Initial
-commit"), which gives no reason. The most likely reason: it is the common logging crate of the
-tokio ecosystem, and its spans carry the connection fields to every line without passing them by
-hand.
+Reason for tracing: `tracing` came with the first commit (`42ed0d8`, "Initial commit"). The
+maintainer gave the reason later (2026-11-27): "the ratv library uses tracing so that logs can be
+correlated within a request/action". Its spans carry the connection fields to every line without
+passing them by hand.
+
+Reason (reconstructed) for tracing: it is the common logging crate of the tokio ecosystem.
 
 Alternatives considered:
 

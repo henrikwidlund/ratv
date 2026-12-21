@@ -33,10 +33,13 @@ Performance and few allocations come first:
 - Benches use `criterion` (`crates/*/benches`). Release builds use LTO and one codegen unit
   (`Cargo.toml`, `[profile.release]`).
 
-Reason for the priority: this is a decision of the maintainer. The library must run well on small
-ARM hosts, and each update from the device runs the hot paths. Copies and allocations there cost
-time and memory on each update, and without a test a later change can add allocations that no one
-sees.
+Reason for the priority: this is a decision of the maintainer. `cc624f1` (2026-11-25) added the
+allocation tests of the protocol crates. On 2026-11-28 the maintainer chose to add more allocation
+tests, as both drivers have them; `52dc444` added them for the now playing updates.
+
+Reason (reconstructed) for the priority, also: the library must run well on small ARM hosts, and
+copies and allocations on the hot paths cost time and memory on each update. Each update from the
+device runs the hot paths, and without a test a later change can add allocations that no one sees.
 
 Reason for the effect assert in every test: a count alone also passes when a change skips a code
 path. The value that differs shows that the call did its work and did not keep an old result.

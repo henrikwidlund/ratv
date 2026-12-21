@@ -58,8 +58,14 @@ for the public wait: a check and a call right after the connect could otherwise 
 lists. The code comment in `AppleTv::playback` (`crates/ratv/src/apple_tv.rs`) gives the reason
 for item 5: right after the connect, the command list may not be known yet.
 
-Reason (reconstructed) for item 1: a command that the app does not list can fail, do nothing, or
-do something else, so another way to do the same is safer.
+Reason for item 1: device tests showed that a command that the app does not list can fail, do
+nothing, or do something else. HBO Max and Netflix do not list fast forward and rewind; MRP answers
+with an error and Companion does nothing, while a skip works. The maintainer (2026-12-02): "i'm
+quite sure it depends on the app". So another way to do the same is safer.
+
+Reason for the rate check in item 2: the maintainer chose on 2026-11-24 to refuse unlisted rates
+("Safer for callers") over a doc note, after `set_playback_rate(1.5)` made the Apple TV app scan at
+8x. In Podcasts, a rate that the app does not list skips to the next episode.
 
 ## Consequences
 

@@ -34,9 +34,11 @@ on tvOS 27.2.1 (README "Tested"). MRP voice input did not work on the tvOS 27 ve
 the pacing and the release delay "did not help on tvOS 27" (`5a5e6bb`). `22bfecc` gives the cause on
 tvOS 27.2 and 27.2.1.
 
-Reason (reconstructed) for the link between PR #5 and `5a5e6bb`: the pacing was removed after the
-move to Companion, so the same device tests likely showed that MRP voice input failed and that
-Companion worked. No commit says this.
+Reason for the link between PR #5 and `5a5e6bb`: a maintainer note of 2026-11-08 says that a user
+with an AppleTV14,1 on tvOS 27 got "trouble hearing you" over MRP voice input, while the Siri of the
+iPhone remote worked; the iPhone uses Companion. So PR #5 (`5e1cc2a`) moved Siri to Companion first.
+Audio level, timing (the pacing and a 250 ms release delay) and the HomeKit remote were ruled out
+for MRP, so the pacing and the release delay were removed in `5a5e6bb`.
 
 Reason (reconstructed) for Companion first after tvOS 27.3: MRP Siri still does not work on
 tvOS 27.2 and 27.2.1, and Companion is the protocol the iPhone remote uses.

@@ -55,10 +55,10 @@ context: |
   with unit tests and with tests against the fake devices in `crates/ratv/tests`; CI never needs
   a real Apple TV.
 
-  A change that affects how the library talks to the device is also tested with a real Apple TV.
-  The developer chooses how to run that test; what matters is that it runs and that the
-  developer checks the results. The pull request names the Apple TV model and tvOS version it was
-  tested with.
+  A change that affects how the library talks to the device is also tested with a real Apple TV. The
+  developer chooses how to run that test; what matters is that it runs and that the developer checks
+  the results. The pull request names the Apple TV model and tvOS version it was tested with. A fix
+  for a quirk known only from a public report follows ADR 0039 instead.
 
   Never log PINs or credential keys, also with `sensitive-logs`. Text input and account data are
   logged only with `sensitive-logs`, for tests and debugging. Audio is never logged. Never put IP
@@ -66,9 +66,9 @@ context: |
   committed.
 
   Where things live: durable architecture decisions in docs/adr/ (immutable — supersede, never
-  edit); how the library works in docs/ARCHITECTURE.md; behavior in openspec/. `CHANGELOG.md`
-  gets an entry for every user-visible change, in the same commit; commit messages as in
-  CONTRIBUTING.md.
+  edit; a `Supersedes:` field that names only some parts of an ADR leaves the rest in force); how
+  the library works in docs/ARCHITECTURE.md; behavior in openspec/. `CHANGELOG.md` gets an entry
+  for every user-visible change, in the same commit; commit messages as in CONTRIBUTING.md.
 
 # Rules per artifact. The CLI adds them to the instructions of the matching artifact.
 rules:

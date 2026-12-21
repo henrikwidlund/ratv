@@ -32,8 +32,11 @@ Reason: commit `0c6c2d1` ("README keeps user-facing content ... ARCHITECTURE.md 
 outbox limit, the connection life cycle, ...") and commit `0177582` ("The README is a real file
 in crates/ratv, so that the packaged crate has it").
 
-Reason (reconstructed) for diagrams in `docs/ARCHITECTURE.md`: crates.io shows mermaid diagrams
-as raw code. Commit `34d0e5a` added the diagrams there but gives no reason.
+Reason for diagrams in `docs/ARCHITECTURE.md`: crates.io does not show mermaid diagrams. The
+maintainer (2026-11-27): "i understand that crates.io doesn't support mermaid or any other
+diagrams, so including this readme there would show the raw tables. would moving it to
+docs/ARCHITECTURE.md be a better idea and link to it in the readme?" A second reason, said for
+rusty-denon the same evening: "i'm thinking architecture.md is easier to maintain".
 
 Reason for simple American English: this is a decision of the maintainer. Commit `a0ebfac`
 ("American English") changed names in tests to American spelling.

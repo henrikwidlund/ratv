@@ -42,10 +42,11 @@ are written down here for the first time.
 
 Reason: this is a decision of the maintainer.
 
-Reason (reconstructed) for some items: playing given content needs a name for the content,
-and without media browsing a caller has no such name. The device shows Top Shelf items only for
-the app in focus, so they are of little use to a remote. A remote has no clear use for the Up Next
-list of the Apple TV app.
+Reason for some items (maintainer choices of 2026-11-09): playing given content is of no use without
+media browsing. The device shows Top Shelf items only for the app in focus. The Up Next list of the
+Apple TV app has no use case for a remote.
+
+Reason (reconstructed): without media browsing, a caller has no name for the content.
 
 ## Consequences
 

@@ -54,6 +54,9 @@ Reason (reconstructed): why the project fuzzes at all is not written down. The m
 based on [ADR 0005](0005-data-from-the-device-is-untrusted-and-bounded.md): fuzzing is the check
 that the "never panic, always bounded" rule holds for inputs that tests do not list.
 
+Reason for no corpus from device captures: the maintainer chose on 2026-11-25 not to use captures
+from a real device as fuzz seeds; the hand-built bytes in the unit tests are enough.
+
 ## Consequences
 
 - A parser change comes with a fuzz target that calls it; a new target also gets a `[[bin]]` entry

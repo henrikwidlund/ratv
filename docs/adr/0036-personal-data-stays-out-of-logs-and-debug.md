@@ -32,8 +32,13 @@ data or Siri audio into their own logs. `Debug` output often ends up in logs and
 - A test (`crates/ratv/tests/logs.rs`) checks the logs for the PIN and the keys in every common
   form, with and without the feature. CI runs it both ways.
 
-Reason: logs are often shared or stored away from the device, so they must not hold the user's
-secrets or personal data. A caller's own logs of `Debug` output are shared the same way.
+Reason for secrets: logs are used to debug what users report. For the Apple TV driver, the
+maintainer chose on 2026-11-25 to hide the PIN and keys and keep the other data, because "we need
+the other things for debugging if someone says it doesn't work".
+
+Reason (reconstructed) for personal data: logs are often shared or stored away from the device, so
+they must not hold the user's personal data. A caller's own logs of `Debug` output are shared the
+same way.
 
 Alternatives considered:
 

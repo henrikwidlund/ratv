@@ -41,10 +41,11 @@ protocol reference", and then "Our own tests on Apple TV devices". `CONTRIBUTING
 real devices" says: "If your change affects how the library talks to the device, test it with a
 real Apple TV."
 
-Reason (reconstructed): why bunatv comes before pyatv is not written down. The most likely reason,
-based on the bunatv README: bunatv adds MRP messages found in Apple frameworks to the pyatv
-definitions, so it likely has the most complete list of messages and fields, while pyatv covers
-more features and more device quirks.
+Reason for bunatv first: a maintainer note of 2026-10-30 says that bunatv is newer and its MRP
+messages come from work on Apple frameworks, while pyatv is older but tested by many users and has
+fixes that bunatv lacks (for example the tvOS 26 `TVRCSessionStart` fix, pyatv PR #2855). The bunatv
+README also says that pyatv covers more features. So bunatv likely has the most complete list of
+messages and fields, while pyatv covers more device quirks.
 
 ## Consequences
 

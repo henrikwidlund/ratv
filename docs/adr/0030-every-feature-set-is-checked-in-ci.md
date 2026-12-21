@@ -37,8 +37,10 @@ features" (comment in `ci.yml`). The comment on the per-feature `cargo doc` run 
 to items of other features fail there. The time limits stop a job that hangs at the limit, not at
 the GitHub default of 6 hours (`1624d94`, `29cd820`, comments in the workflows).
 
-Reason (reconstructed) for the check without dev-dependencies: the features that
-dev-dependencies turn on can hide a feature that a library crate needs but does not turn on.
+Reason for the check without dev-dependencies: the features that dev-dependencies turn on can hide a
+feature that a library crate needs but does not turn on. The maintainer chose the check on
+2026-11-28, because a dev-dependency on tokio with all features hides missing tokio features in the
+clippy loop; it was ported from rusty-denon.
 
 Reason (reconstructed) for the 90 % limit: no source writes it down. The most likely reason is
 to keep the tests against the fake devices complete as the code grows.

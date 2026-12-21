@@ -43,8 +43,10 @@ Alternatives considered:
 
 - **A lock around the socket, each caller writes and reads.** Rejected (reconstructed): answers
   and events arrive in any order, so one reader must dispatch them anyway.
-- **An unbounded channel to the task.** Rejected (reconstructed): a device that stops reading
-  would make memory grow without a limit.
+- **An unbounded channel to the task.** Rejected: a caller loop could grow the queue without an
+  end (choice of the maintainer, 2026-11-23: "Public calls keep the limit, so a caller loop cannot
+  grow the queue without end."). Reason (reconstructed) for the same choice: a device that stops
+  reading would make memory grow without a limit.
 
 ## Consequences
 

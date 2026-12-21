@@ -41,9 +41,11 @@ reason is that a library that parses data from the network is safer without `uns
 its dependencies already give the low-level parts. `forbid` and not `deny`, so that no module can
 turn it off.
 
-Reason (reconstructed) for `forbid(non_ascii_idents)`: no source writes it down; `5c33e1e` does
-not say why. The most likely reason is to keep names readable and to stop names that look like
-other names.
+Reason for `forbid(non_ascii_idents)`: the lint set of the drivers has it, and the maintainer
+adopted it on 2026-12-02 so that the lint sets match (`5c33e1e`).
+
+Reason (reconstructed) for `forbid(non_ascii_idents)`, also: it keeps names readable and stops
+names that look like other names.
 
 ## Consequences
 

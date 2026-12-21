@@ -40,12 +40,13 @@ write timeout.
 
 Alternatives considered:
 
-- **Limits at each call site.** Rejected (reconstructed): `f69fb31` replaced the limits by hand
-  around the clean close with a limit in the wrapper. The most likely reason: a new call site can
-  forget the limit.
-- **Rely on TCP keepalive only.** Rejected (reconstructed): keepalive may not run while sent data
-  waits for an acknowledgement (comment at `tcp::connect` in `crates/ratv/src/tcp.rs`), and it
-  does not help when the device is alive but does not read.
+- **Limits at each call site.** Rejected: a new call site can forget the limit. `f69fb31` replaced
+  the limits by hand around the clean close with a limit in the wrapper, because "each caller
+  wrapped it in a timeout by hand"; the maintainer agreed on 2026-12-02 that rules kept only by
+  hand get missed.
+- **Rely on TCP keepalive only.** Rejected: keepalive may not run while sent data waits for an
+  acknowledgement (comment at `tcp::connect` in `crates/ratv/src/tcp.rs`). Rejected
+  (reconstructed), also: it does not help when the device is alive but does not read.
 
 ## Consequences
 

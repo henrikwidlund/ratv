@@ -42,10 +42,10 @@ Reason: the empty value is recorded in `fdf9c69`. The known flag came in `af64a2
 records when it is true. `fdf9c69` empties the value "so a host needs no rule for a value with no
 state but old item data".
 
-Reason for keeping display rules out of the library: this is a decision of the maintainer.
-
-Reason (reconstructed) for keeping display rules out of the library: display rules differ per host
-and per display, and a rule in the library would bind every host to it.
+Reason for keeping display rules out of the library: ratv stays a generic library, with no API
+shaped for one host. The maintainer (2026-11-28): "the ratv lib should not have specific apis to
+fit the need of this driver". The same choice was made for one more display rule on 2026-12-03
+("Host policy. ratv stays generic.").
 
 ## Consequences
 

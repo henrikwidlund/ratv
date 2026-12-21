@@ -103,7 +103,8 @@ the library commits to, a boundary of the public API, a "we are deliberately _no
 In short: a **change** describes _work to build_; an **ADR** records _a decision and the
 reason for it_. ADRs are **immutable** once accepted — a new decision is a _new_ ADR whose
 `Supersedes:` field names the old one; the schema's `adr` step follows those links to find the
-ADRs that are in force.
+ADRs that are in force. When the field names only some parts of the old ADR, the rest of it stays
+in force ([docs/adr/README.md](adr/README.md)).
 
 ## Tooling
 

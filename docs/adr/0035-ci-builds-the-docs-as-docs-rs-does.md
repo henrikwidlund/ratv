@@ -27,6 +27,15 @@ A nightly change to `doc_cfg` can break the docs.rs build, and this is found onl
 Reason: a break is found on the pull request that causes it, not on docs.rs after a release. A
 separate job adds no wall time to the run.
 
+Alternatives considered (maintainer choices of 2026-12-20):
+
+- **Pin a nightly date now.** Rejected: it needs bumps by hand. A date is pinned only if a nightly
+  break lasts.
+- **`continue-on-error`.** Rejected: the job would never block, so it would also hide real doc
+  breaks.
+- **Run weekly and before a release only.** Rejected: fewer runner minutes, but a break is found
+  later. The job runs on every pull request to catch a doc break before the merge.
+
 ## Consequences
 
 - A new nightly can fail the job on a pull request that did not change the docs. A release needs

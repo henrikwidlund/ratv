@@ -37,11 +37,12 @@ repository.
 Reason: `b238b14` and the workflow comments: no build code may run while the token is set, so
 the build check runs in a job without the token, and the publish does not build.
 
-Reason (reconstructed) for the CI check (`0177582` adds it but gives no reason): the dry run builds
-the crates but runs no tests, so a passed CI run makes sure that the tests passed for the commit
-that is published.
+Reason for the CI check (`0177582`, a maintainer choice of 2026-12-04): the dry run builds the
+crates but runs no tests, and `main` has no branch protection. Without the check, a commit with
+failed CI could be published.
 
-Reason for the git-only state until the first release: this is a decision of the maintainer.
+Reason for the git-only state: no crates.io release is planned. On 2026-12-04 the maintainer chose
+to stay git-only: "No crates.io release planned. Drivers keep git rev pin."
 
 Reason (reconstructed) for trusted publishing: no source writes it down. The most likely reason
 is that a short-lived token from the workflow needs no stored registry secret.

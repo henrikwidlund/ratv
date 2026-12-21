@@ -134,7 +134,15 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
 If your change affects how the library talks to the device, test it with a
 real Apple TV. You choose how to run the test. What matters is that it runs
 and that you check the results. In your PR, say which Apple TV model and
-tvOS version you tested with.
+tvOS version you tested with. A fix for a quirk known only from a public
+report (for example an issue of another project) follows
+[ADR 0039](docs/adr/0039-tvos-quirks-are-handled-only-with-device-evidence-reports-included.md)
+instead.
+
+A device test script sends each action itself when a command can do it, and
+logs each command with its time. A person acts only where no command can do
+it, and only on a cue from the script, because a person cannot time an
+action to the second.
 
 ## Updating dependencies
 

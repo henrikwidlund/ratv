@@ -34,7 +34,10 @@ the calls above (README "Connections", `32215a5` for `connect_missing`).
 
 Alternatives considered:
 
-- **Reconnect inside the library.** Not chosen (reconstructed): it would need a state machine,
+- **Reconnect inside the library.** Not chosen: an Apple TV reconnect needs pair-verify again, and
+  the caller already handles it with `is_closed` and `is_not_sent` (maintainer choice of 2026-11-25:
+  "Apple TV reconnect needs pair-verify again, caller handles it"). It would also need a state
+  machine (the maintainer agreed on 2026-11-27). Not chosen (reconstructed), also: it would need
   backoff rules and a way to replay subscriptions, and it would hide failures that a host wants to
   show. Hosts differ in what they want: a driver may want to show "disconnected" at once, wait for
   the network, or pause reconnects while the device sleeps. It can be proposed as a new change.

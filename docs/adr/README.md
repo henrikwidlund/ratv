@@ -21,6 +21,9 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 - **Immutable once accepted.** Do not change what an accepted ADR decides. Record a **new** ADR
   whose `Status` is "accepted, supersedes ADR-NNNN" and whose `Supersedes:` field names the old
   one, and do not change the old file. ADRs are history.
+- **Partial supersede.** A new ADR can replace only some parts of an old one. Its `Supersedes:`
+  field then names them, for example "ADR NNNN, only item 2". The rest of the old ADR stays in
+  force. The new ADR's `Status` then is, for example, "accepted, supersedes part of ADR-NNNN".
 - **Keep it short.** An ADR is a short text. If it needs much more than a page, it is probably a
   change, not an ADR.
 
@@ -31,7 +34,7 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0001](0001-adopt-openspec.md) | Adopt OpenSpec (`spec-driven-with-adr`) as the spec-driven workflow | Accepted |
 | [0002](0002-protocol-crates-are-sans-io.md) | The protocol crates are sans-IO; only `ratv` runs them with Tokio | Accepted |
 | [0003](0003-one-crate-per-protocol-layer.md) | One crate per protocol layer, turned on by features | Accepted |
-| [0004](0004-bunatv-first-pyatv-second-the-device-decides.md) | Protocol research reads bunatv first, then pyatv; a real device decides | Accepted |
+| [0004](0004-bunatv-first-pyatv-second-the-device-decides.md) | Protocol research reads bunatv first, then pyatv; a real device decides | Accepted; device-test consequence and, for a report-only quirk (ADR 0039), "a real device decides" superseded by [0039](0039-tvos-quirks-are-handled-only-with-device-evidence-reports-included.md) |
 | [0005](0005-data-from-the-device-is-untrusted-and-bounded.md) | Data from the device is untrusted; every parser bounds its work and never panics | Accepted |
 | [0006](0006-parsers-are-fuzzed.md) | Every parser has a fuzz target | Accepted |
 | [0007](0007-one-background-task-per-connection.md) | One background task per connection | Accepted |
@@ -50,7 +53,7 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0020](0020-playback-follows-the-apps-command-list.md) | Playback follows the app's command list | Accepted |
 | [0021](0021-a-pressed-key-is-always-released.md) | A pressed key is always released | Superseded by [0033](0033-a-pressed-key-is-always-released-no-release-without-a-press.md) |
 | [0022](0022-now-playing-is-mrp-with-companion-merged.md) | Now playing is MRP, with Companion merged in | Accepted |
-| [0023](0023-tvos-quirks-are-handled-only-with-device-evidence.md) | tvOS quirks are handled only with device evidence | Accepted |
+| [0023](0023-tvos-quirks-are-handled-only-with-device-evidence.md) | tvOS quirks are handled only with device evidence | Superseded by [0039](0039-tvos-quirks-are-handled-only-with-device-evidence-reports-included.md) |
 | [0024](0024-the-library-reports-facts-hosts-own-display-policy.md) | The library reports facts; hosts own their display policy | Accepted |
 | [0025](0025-performance-first-allocations-are-measured.md) | Performance first; allocations are measured | Superseded by [0037](0037-performance-first-every-allocation-test-checks-the-effect.md) |
 | [0026](0026-pure-rust-edition-2024-msrv-1-100.md) | Pure Rust, edition 2024, minimum Rust version 1.100 | Accepted |
@@ -66,4 +69,8 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0036](0036-personal-data-stays-out-of-logs-and-debug.md) | Personal data and secrets stay out of logs and Debug output | Accepted |
 | [0037](0037-performance-first-every-allocation-test-checks-the-effect.md) | Performance first; every allocation test checks the effect | Accepted |
 | [0038](0038-a-skip-while-paused-is-a-seek.md) | A skip while paused is sent as a seek | Accepted |
+| [0039](0039-tvos-quirks-are-handled-only-with-device-evidence-reports-included.md) | tvOS quirks are handled only with device evidence, public reports included | Accepted |
+| [0040](0040-public-values-are-typed.md) | Public values are typed; types that can grow are non-exhaustive | Accepted |
+| [0041](0041-relative-volume-and-fades-wait-for-a-device-test.md) | Relative volume and fades wait for a device test | Accepted |
+| [0042](0042-ratv-stays-a-generic-apple-tv-library.md) | ratv stays a generic Apple TV library | Accepted |
 

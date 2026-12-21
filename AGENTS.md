@@ -27,18 +27,24 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Add or update a fuzz target in `fuzz/fuzz_targets` when a change touches a parser.
 - Follow the wait limit rules for tests in CONTRIBUTING.md (`WAIT_LIMIT`, `// Own limit:`,
   `// No limit:`).
+- Treat examples, probes and scripts as test tools, not production code: they get no edge-case
+  hardening and no review rounds of their own. Tests, fake devices and fuzz targets are reviewed
+  like library code.
 - Run the checks CI runs (CONTRIBUTING.md) before opening a pull request.
 - Add a CHANGELOG.md entry for each change that users notice, in the same commit.
-- If a change affects how the library talks to the device, test it with a real Apple TV. You
-  choose how to run the test; what matters is that it runs and that you check the results. The
-  pull request names the Apple TV model and tvOS version (CONTRIBUTING.md).
+- If a change affects how the library talks to the device, test it with a real Apple TV. You choose
+  how to run the test; what matters is that it runs and that you check the results. The pull request
+  names the Apple TV model and tvOS version (CONTRIBUTING.md). A fix for a quirk known only from a
+  public report follows
+  [ADR 0039](docs/adr/0039-tvos-quirks-are-handled-only-with-device-evidence-reports-included.md) instead.
 - Write code, comments and docs in short, simple American English. Comments describe the code as
   it is; they never refer to chats or to earlier versions of the code.
 
 ### Ask First
 
 - Introduce new crates and dependencies.
-- Large refactors, cross-cutting changes, or breaking changes to the public API.
+- Large refactors, cross-cutting changes, or breaking changes to the public API. Breaking changes
+  are allowed until the first stable release, but they need approval.
 
 ### Never
 

@@ -37,12 +37,15 @@ comes. `0f4b65b` and `crates/ratv/tests/support/close.rs` give the reason for th
 the fakes: a dropped socket with unread data sends a reset. `5975b30` writes the rules into
 CONTRIBUTING.
 
-Reason (reconstructed) for the limit on every wait: no source writes it down. The most likely
-reason is that a wait with no limit can hang a CI job until the job time limit.
+Reason for the limit on every wait: a test must fail, not hang, when a time limit of the client
+breaks. The maintainer chose this on 2026-12-03, after tests hung three times; the CI job time
+limit is only the last guard ("Wrap the 6 sites in timeout(WAIT_LIMIT). ... CI job limit is the
+last guard.").
 
-Reason (reconstructed) for loopback only: no source writes it down. The most likely reason is
-that a bind to all interfaces opens a firewall prompt on macOS, and that tests need no other
-address.
+Reason (reconstructed) for loopback only: the fakes bound loopback from the start, and no source
+gives the reason for that. A bind to all interfaces opens a firewall prompt on macOS; on
+2026-11-23 the maintainer asked to be told before anything opens a port for incoming traffic.
+Tests need no other address.
 
 ## Consequences
 

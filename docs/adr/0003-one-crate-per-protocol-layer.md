@@ -42,6 +42,9 @@ using the internals of another.
 
 Reason for keeping unused public items public: this is a decision of the maintainer.
 
+Reason for a short README in each crate: the maintainer chose it on 2026-11-24, over pointing
+each crate to the root README, which crates.io would then show on the page of every crate.
+
 ## Consequences
 
 - A build with one protocol compiles only the crates of that protocol, plus `ratv-hap` and
