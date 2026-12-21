@@ -3,17 +3,15 @@
 //! Each event holds a keyed archive of `TVRCNowPlayingInfo`. Most events
 //! hold only the fields that changed.
 
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use bytes::Bytes;
 use ratv_codec::bplist::{self, Value as P};
 use ratv_codec::opack::{Encoder, Value};
+use ratv_codec::time::cocoa_time;
 
 use crate::Error;
 use crate::message::{Message, Outgoing};
-
-/// Start of MRP time (2001-01-01) after the Unix epoch.
-const COCOA_EPOCH: Duration = Duration::from_hours(271_752);
 
 /// Makes the device send [`event::NOW_PLAYING_INFO`](crate::message::event::NOW_PLAYING_INFO)
 /// now. The response is empty. A paused item may not be sent.
@@ -222,11 +220,7 @@ impl NowPlaying {
     #[must_use]
     pub fn position_at(&self, time: SystemTime) -> Option<f64> {
         // MRP time: seconds since 2001-01-01, negative before.
-        let now = match time.duration_since(SystemTime::UNIX_EPOCH + COCOA_EPOCH) {
-            Ok(d) => d.as_secs_f64(),
-            Err(e) => -e.duration().as_secs_f64(),
-        };
-        self.position(now)
+        self.position(cocoa_time(time))
     }
 
     /// [`duration`](Self::duration) if it is above 0. Live content can
@@ -286,6 +280,8 @@ fn set<T: PartialEq>(field: &mut T, value: T) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::message::encode;
 
@@ -452,7 +448,7 @@ mod tests {
             elapsed_timestamp: Some(-10.0),
             ..skew.clone()
         };
-        let before = SystemTime::UNIX_EPOCH + COCOA_EPOCH - Duration::from_secs(5);
+        let before = SystemTime::UNIX_EPOCH + Duration::from_secs(978_307_200 - 5);
         assert_eq!(early.position_at(before), Some(15.0));
         let live = NowPlaying {
             duration: Some(0.0),

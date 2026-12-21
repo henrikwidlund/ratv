@@ -340,7 +340,7 @@ it in your own project, copy `[profile.embedded]` to your `Cargo.toml`.
 | Crate            | Content                                        |
 |------------------|------------------------------------------------|
 | `ratv`           | Public API, tokio                              |
-| `ratv-codec`     | TLV8, OPACK, binary plist                      |
+| `ratv-codec`     | TLV8, OPACK, binary plist, Apple time          |
 | `ratv-hap`       | HAP pairing and encryption                     |
 | `ratv-companion` | Companion frames and messages                  |
 | `ratv-airplay`   | AirPlay 2 RTSP, encrypted channel, data stream |

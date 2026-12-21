@@ -87,6 +87,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PinPrompt<S> {
     /// Fails with [`Error::InvalidArgument`] and sends nothing if `pin` is
     /// empty or has a character that is not a digit from 0 to 9. The prompt
     /// is used up then, so pairing must start again.
+    /// Check the PIN with [`is_valid_pin`](crate::is_valid_pin) first.
     pub async fn finish(self, pin: &str) -> Result<Credentials, Error> {
         let span = self.span.clone();
         self.finish_inner(pin).instrument(span).await

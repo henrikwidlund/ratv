@@ -2700,6 +2700,31 @@ async fn paused_skips_seek() {
     );
 }
 
+/// While paused, a chapter call that seeks starts the chain at the chapter
+/// start, as `seek` does. The app does not list `PreviousChapter`, and the
+/// position 100 s is in the chapter that starts at 60 s. A chapter call that
+/// sends the command ends the chain.
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn paused_chapter_seek_starts_chain() {
+    let (device, tv) = paused_device(&options()).await;
+    tv.previous_chapter().await.unwrap();
+    tv.skip(10.0).await.unwrap();
+    // The app lists `NextChapter`: the next skip starts from the report.
+    tv.next_chapter().await.unwrap();
+    tv.skip(10.0).await.unwrap();
+    tv.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let seek = Command::SeekToPlaybackPosition as i32;
+    assert_eq!(
+        log.commands,
+        [seek, seek, Command::NextChapter as i32, seek]
+    );
+    assert_eq!(log.seeks, [60.0, 70.0, 110.0]);
+}
+
 /// With the option off, or for an app in `skip_only_apps`, a skip while
 /// paused sends the skip.
 #[cfg(feature = "companion")]

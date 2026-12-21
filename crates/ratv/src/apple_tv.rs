@@ -157,6 +157,7 @@ impl PinPrompt {
     /// Fails with [`Error::InvalidArgument`] and sends nothing if `pin` is
     /// empty or has a character that is not a digit from 0 to 9. The prompt
     /// is used up then, so pairing must start again.
+    /// Check the PIN with [`is_valid_pin`](crate::is_valid_pin) first.
     pub async fn finish(self, pin: &str) -> Result<Credentials, Error> {
         match self.0 {
             Prompt::Companion(p) => p.finish(pin).await,
@@ -1260,13 +1261,13 @@ impl AppleTv {
     /// [`ClientOptions::seek_skips_while_paused`] turns this off.
     ///
     /// The device reports a seek up to about 1 s later. So a skip within 3 s
-    /// of the last seek of a skip or [`seek`](Self::seek) builds on the
-    /// target of that seek, if the item is the same and the reported
-    /// position is at most 0.5 s outside the range of the start position
-    /// and these targets. A seek of a skip or `seek` that fails or is
-    /// canceled, a skip or seek while not paused, and the key, touch and
-    /// playback calls that can move the position end this. The clones of a
-    /// handle share it.
+    /// of the last seek of a skip, [`seek`](Self::seek) or a chapter call
+    /// builds on the target of that seek, if the item is the same and the
+    /// reported position is at most 0.5 s outside the range of the start
+    /// position and these targets. Such a seek that fails or is canceled, a
+    /// skip or seek while not paused, a chapter call that sends the chapter
+    /// command, and the key, touch and playback calls that can move the
+    /// position end this. The clones of a handle share it.
     ///
     /// The app can start playback after a skip or seek while paused, also
     /// after a plain skip.
@@ -1528,6 +1529,9 @@ impl AppleTv {
     /// is closed. A check on [`now_playing`](Self::now_playing) can differ:
     /// its position can change a bit sooner, and it is empty when nothing
     /// plays after Home.
+    ///
+    /// A chapter call that seeks acts as [`seek`](Self::seek): while paused,
+    /// a [`skip`](Self::skip) right after it builds on the chapter start.
     pub async fn next_chapter(&self) -> Result<(), Error> {
         self.chapter(Command::NextChapter, NowPlaying::next_chapter_jump)
             .await
@@ -1544,13 +1548,13 @@ impl AppleTv {
             .await
     }
 
-    /// Sends `command` or seeks, as `jump` gives for the MRP now playing.
+    /// Does what `jump` gives for the MRP now playing: sends `command`, or
+    /// seeks with [`seek`](Self::seek).
     async fn chapter(
         &self,
         command: Command,
         jump: impl FnOnce(&NowPlaying, f64) -> Option<ChapterJump>,
     ) -> Result<(), Error> {
-        self.paused.end();
         self.wait_for_commands().await;
         let m = self.need_mrp()?;
         // The last value of a closed connection would give `NoChapter`.
@@ -1560,8 +1564,12 @@ impl AppleTv {
         let now = mrp::cocoa_time(SystemTime::now());
         let jump = jump(&m.now_playing().borrow(), now).ok_or(Error::NoChapter)?;
         match jump {
-            ChapterJump::Seek(s) => m.seek(s).await,
-            ChapterJump::Command => m.command(command).await,
+            // As `seek`, so a skip right after it builds on `s`.
+            ChapterJump::Seek(s) => self.seek(s).await,
+            ChapterJump::Command => {
+                self.paused.end();
+                m.command(command).await
+            }
         }
     }
 

@@ -1,7 +1,8 @@
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use prost::Message as _;
 use ratv_codec::bplist;
+use ratv_codec::time::cocoa_time;
 
 use crate::proto::{
     self, Command, CommandInfo, ContentItem, ContentItemMetadata, LanguageOption, NowPlayingClient,
@@ -14,9 +15,6 @@ use crate::{Envelope, Error};
 
 /// Player used when a message has no player.
 pub const DEFAULT_PLAYER: &str = "MediaRemote-DefaultPlayer";
-
-/// Time from 1970-01-01 to 2001-01-01.
-const COCOA_EPOCH: Duration = Duration::from_hours(271_752);
 
 /// Playback state.
 pub type PlaybackState = proto::playback_state::Enum;
@@ -111,15 +109,6 @@ pub struct QueueItem {
     pub duration: Option<f64>,
 }
 
-/// Converts a time to MRP time (seconds since 2001-01-01).
-#[must_use]
-pub fn cocoa_time(t: SystemTime) -> f64 {
-    match t.duration_since(SystemTime::UNIX_EPOCH + COCOA_EPOCH) {
-        Ok(d) => d.as_secs_f64(),
-        Err(e) => -e.duration().as_secs_f64(),
-    }
-}
-
 /// Snapshot of what the active player is playing.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
@@ -152,6 +141,7 @@ pub struct NowPlaying {
     /// Release year of the album, as sent by the app.
     pub album_year: Option<String>,
     /// Release date, MRP time (see [`cocoa_time`]).
+    /// [`system_time`](ratv_codec::time::system_time) converts it to a time.
     pub release_date: Option<f64>,
     /// Track number on the disc.
     pub track_number: Option<i32>,
@@ -1630,6 +1620,8 @@ fn mode(
 
 #[cfg(test)]
 mod tests {
+    use ratv_codec::time::system_time;
+
     use super::*;
     use crate::Payload;
     use crate::envelope::test_envelope;
@@ -2174,15 +2166,15 @@ mod tests {
             duration: Some(20.0),
             ..NowPlaying::default()
         };
-        let at = |secs| SystemTime::UNIX_EPOCH + COCOA_EPOCH + Duration::from_secs(secs);
-        assert_eq!(np.position_at(at(105)), Some(15.0));
-        assert_eq!(np.position_at(at(200)), Some(20.0));
+        let at = |secs: f64| system_time(secs).unwrap();
+        assert_eq!(np.position_at(at(105.0)), Some(15.0));
+        assert_eq!(np.position_at(at(200.0)), Some(20.0));
         // A time before 2001 is a negative MRP time.
         let early = NowPlaying {
             elapsed_timestamp: Some(-10.0),
             ..np
         };
-        let before = SystemTime::UNIX_EPOCH + COCOA_EPOCH - Duration::from_secs(5);
+        let before = at(-5.0);
         assert_eq!(early.position_at(before), Some(15.0));
     }
 
@@ -3478,11 +3470,5 @@ mod tests {
             !s.apply(&env(&proto::SetConnectionStateMessage::default()))
                 .unwrap()
         );
-    }
-
-    #[test]
-    fn cocoa_epoch() {
-        assert!(cocoa_time(SystemTime::UNIX_EPOCH + COCOA_EPOCH).abs() < f64::EPSILON);
-        assert!((cocoa_time(SystemTime::UNIX_EPOCH) + 978_307_200.0).abs() < 1e-6);
     }
 }

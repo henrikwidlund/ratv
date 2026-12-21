@@ -48,6 +48,8 @@ First release, version 0.1.0.
   and sends nothing if the PIN is empty or has a character that is not a
   digit from 0 to 9. A typo then does not send a wrong proof to the
   device, which can make the device refuse new tries for a time.
+- `ratv::is_valid_pin` checks a PIN by the same rule, before `finish` uses
+  up the prompt.
 - A scan with no service types in `ScanOptions::services` returns an
   empty list at once, as a scan with no targets does.
 
@@ -88,6 +90,8 @@ First release, version 0.1.0.
   `skip_only_apps` keep the skip. `ClientOptions::seek_skips_while_paused`
   (on by default) turns this off. The app can start playback after a skip
   or seek while paused.
+- While paused, a skip right after a `next_chapter` or `previous_chapter`
+  that seeks builds on the chapter start, as after `seek`.
 - Audio and subtitle languages: turn on and off, turn off subtitles.
 - Play queue (`NowPlaying::up_next`): read the items after the current one
   and play one with `play_queue_item`.
@@ -181,6 +185,8 @@ First release, version 0.1.0.
   and `|` joins flags.
 - `position_at` on `mrp::NowPlaying` and `companion::NowPlaying`: the
   position at a `SystemTime`, with no conversion to MRP time by the caller.
+- `mrp::system_time` converts MRP time to a `SystemTime`, the reverse of
+  `mrp::cocoa_time`.
 - An archived field that is not sent (`$null`) reads as not set, not as
   the text `$null`.
 
@@ -284,6 +290,9 @@ First release, version 0.1.0.
 
 **Protocol crates**
 
+- `ratv_codec::time`: `cocoa_time` and `system_time` convert between a
+  `SystemTime` and Apple time (seconds since 2001-01-01). `ratv_mrp` gives
+  both under the same names.
 - `ratv_mrp::Error` implements `Clone`, `PartialEq` and `Eq`.
 - `ratv_mrp::try_encode` is `encode` with a size limit: over the limit it
   writes nothing and returns the length.

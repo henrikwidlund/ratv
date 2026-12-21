@@ -40,7 +40,7 @@ pub use ratv_mrp::{
     OutputDevice, Payload, PlaybackState, QueueItem, SubtitleState, Volume, VolumeCapabilities,
     chapter_index, cocoa_time, four_cc, language_index, listed, next_chapter_jump,
     next_chapter_start, position, previous_chapter_jump, previous_chapter_start, proto, same_rate,
-    skip_interval, subtitle_state,
+    skip_interval, subtitle_state, system_time,
 };
 use ratv_mrp::{NowPlayingState, VolumeState, encode, encode_type, frames, messages, try_encode};
 use tokio::io::AsyncReadExt;
@@ -485,6 +485,7 @@ impl PinPrompt {
     /// Fails with [`Error::InvalidArgument`] and sends nothing if `pin` is
     /// empty or has a character that is not a digit from 0 to 9. The prompt
     /// is used up then, so pairing must start again.
+    /// Check the PIN with [`is_valid_pin`](crate::is_valid_pin) first.
     pub async fn finish(self, pin: &str) -> Result<Credentials, Error> {
         let span = self.span.clone();
         self.finish_inner(pin).instrument(span).await

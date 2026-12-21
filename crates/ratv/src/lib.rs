@@ -117,13 +117,30 @@ fn subscribe<T: Clone>(
         .map_or_else(|| tokio::sync::broadcast::channel(1).1, |tx| tx.subscribe())
 }
 
-/// Checks that a pairing PIN is not empty and has only the digits 0 to 9.
+/// True if `pin` can be a pairing PIN: not empty and only the digits 0 to 9.
+///
+/// `PinPrompt::finish` fails for any other PIN and uses up the prompt, so
+/// pairing must start again. Check the input of the user with this first.
+///
+/// ```
+/// assert!(ratv::is_valid_pin("1234"));
+/// assert!(!ratv::is_valid_pin("12a4"));
+/// assert!(!ratv::is_valid_pin(""));
+/// ```
+#[cfg(any(feature = "companion", feature = "mrp"))]
+#[must_use]
+pub fn is_valid_pin(pin: &str) -> bool {
+    !pin.is_empty() && pin.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Checks a pairing PIN, see [`is_valid_pin`].
 #[cfg(any(feature = "companion", feature = "mrp"))]
 fn check_pin(pin: &str) -> Result<(), Error> {
-    if pin.is_empty() || !pin.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::InvalidArgument(Argument::Pin));
+    if is_valid_pin(pin) {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(Argument::Pin))
     }
-    Ok(())
 }
 
 /// Checks that a number is finite.
@@ -150,5 +167,21 @@ mod tests {
         assert_eq!(volume_level(2.0).unwrap(), 1.0);
         assert_eq!(volume_level(f32::NEG_INFINITY).unwrap(), 0.0);
         assert!(volume_level(-0.0).unwrap().is_sign_positive());
+    }
+
+    #[test]
+    fn pin_rule() {
+        for pin in ["0", "1234", "00000000"] {
+            assert!(is_valid_pin(pin), "{pin:?}");
+            assert!(check_pin(pin).is_ok(), "{pin:?}");
+        }
+        // Arabic-Indic digits are not ASCII digits.
+        for pin in ["", "12a4", "12 34", "1234\n", "-123", "١٢٣٤"] {
+            assert!(!is_valid_pin(pin), "{pin:?}");
+            assert!(
+                matches!(check_pin(pin), Err(Error::InvalidArgument(Argument::Pin))),
+                "{pin:?}"
+            );
+        }
     }
 }

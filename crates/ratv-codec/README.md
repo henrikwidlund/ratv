@@ -5,6 +5,7 @@ Wire formats used by Apple TV protocols:
 - OPACK: Apple's compact binary format, used by the Companion protocol.
 - TLV8: HomeKit type-length-value format, used during pairing.
 - Binary property lists, used by AirPlay.
+- Apple time: seconds since 2001-01-01, used for dates and MRP times.
 
 Decoders borrow from the input where possible. The crate does no I/O.
 
