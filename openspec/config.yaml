@@ -46,10 +46,10 @@ context: |
   --workspace --no-deps --all-features`; `cargo fmt --manifest-path fuzz/Cargo.toml --check`;
   `cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets`; `cargo llvm-cov --locked
   --workspace --all-features --summary-only --ignore-filename-regex '(generated\.rs|tools/)'
-  --fail-under-lines 90`; `npx --yes @fission-ai/openspec@2.4.1 validate --changes --strict
-  --no-interactive`; `npx --yes @fission-ai/openspec@2.4.1 validate --specs --strict
-  --no-interactive` and `python3 tools/openspec-version.py`. Pull requests that change
-  dependencies or crates also run `cargo deny check`, `cargo deny --manifest-path
+  --fail-under-lines 90`; `npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate
+  --changes --strict --no-interactive`; `npx --yes --ignore-scripts @fission-ai/openspec@2.4.1
+  validate --specs --strict --no-interactive` and `python3 tools/openspec-version.py`. Pull requests
+  that change dependencies or crates also run `cargo deny check`, `cargo deny --manifest-path
   fuzz/Cargo.toml check`, `cargo audit`, `cargo audit --file fuzz/Cargo.lock` and `cargo publish
   --workspace --dry-run --locked`. CONTRIBUTING.md has the commands to copy. Behavior is verified
   with unit tests and with tests against the fake devices in `crates/ratv/tests`; CI never needs
