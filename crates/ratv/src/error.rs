@@ -583,7 +583,9 @@ impl Error {
     /// either. The Companion release of `press`, `hold`, `ButtonHold`,
     /// `KeyHold` and `Siri::finish` that fails with [`Error::SendTimeout`] is
     /// still sent later, without a time limit, unless the connection closes
-    /// first. So the device does not keep the button or Siri held.
+    /// first. So the device does not keep the button or Siri held. The Siri
+    /// release is not sent later when the device stopped recording and audio
+    /// was sent: the device already ended the session.
     ///
     /// `double_tap` is not covered: when it fails, some of its 4 messages can
     /// still be sent.
