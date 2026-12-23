@@ -15,6 +15,7 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Keep one feature's work and validation on one branch or worktree. Flag real risks; once the
   user decides, act on it.
 - Report results as they are, including failed or skipped checks.
+- Commit, push or open a pull request only when asked.
 
 ### Always
 

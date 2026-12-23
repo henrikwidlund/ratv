@@ -1,5 +1,6 @@
 /target
 .DS_Store
+.idea/
 # Pairing keys written by the examples.
 *.credentials
 # Coding agents: Claude Code worktrees and local settings, and the OpenSpec skills that
