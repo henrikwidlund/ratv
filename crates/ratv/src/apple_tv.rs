@@ -1532,6 +1532,9 @@ impl AppleTv {
     ///
     /// A chapter call that seeks acts as [`seek`](Self::seek): while paused,
     /// a [`skip`](Self::skip) right after it builds on the chapter start.
+    ///
+    /// While paused, a call right after a skip or seek can use the position
+    /// from before it.
     pub async fn next_chapter(&self) -> Result<(), Error> {
         self.chapter(Command::NextChapter, NowPlaying::next_chapter_jump)
             .await
@@ -1543,6 +1546,9 @@ impl AppleTv {
     /// Fails with [`Error::NoChapter`] if that is `None`, see
     /// [`NowPlaying::can_previous_chapter`], and with [`Error::Closed`] when
     /// MRP is closed.
+    ///
+    /// While paused, a call right after a skip or seek can use the position
+    /// from before it.
     pub async fn previous_chapter(&self) -> Result<(), Error> {
         self.chapter(Command::PreviousChapter, NowPlaying::previous_chapter_jump)
             .await

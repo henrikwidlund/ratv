@@ -13,6 +13,8 @@ pub use pairing::{PinPrompt, pair, pair_stream};
 /// OPACK, for own messages: [`Outgoing::content`] writes with
 /// [`opack::Encoder`], and [`Message::field`] returns an [`opack::Value`].
 pub use ratv_codec::opack;
+/// Apple time, for `elapsed_timestamp` and `position` of [`NowPlaying`].
+pub use ratv_codec::time::{cocoa_time, system_time};
 pub use ratv_companion::message::{
     Account, App, AttentionState, ButtonState, Event, HidCommand, MediaControl, MediaControlFlags,
     Message, MessageType, Outgoing, TouchPhase,

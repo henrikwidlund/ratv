@@ -146,7 +146,7 @@ pub enum Error {
     NoAnswer(&'static str),
     /// The request was not written to the network in time, for example
     /// because the device does not read. It was removed, so it is not sent.
-    /// The release of `press`, `hold`, `ButtonHold`, `KeyHold` and
+    /// The Companion release of `press`, `hold`, `ButtonHold`, `KeyHold` and
     /// `Siri::finish` is queued again, see [`Error::is_not_sent`].
     #[error("{0} was not sent in time")]
     SendTimeout(&'static str),
@@ -584,10 +584,10 @@ impl Error {
     ///
     /// If the press of `press`, `hold`, `button_down`, `key_down`, Siri, or
     /// Companion `tap` and `swipe` was not sent, the release is not sent
-    /// either. The release of `press`, `hold`, `ButtonHold`, `KeyHold` and
-    /// `Siri::finish` that fails with [`Error::SendTimeout`] is still sent
-    /// later, without a time limit, unless the connection closes first.
-    /// So the device does not keep the button or Siri held.
+    /// either. The Companion release of `press`, `hold`, `ButtonHold`,
+    /// `KeyHold` and `Siri::finish` that fails with [`Error::SendTimeout`] is
+    /// still sent later, without a time limit, unless the connection closes
+    /// first. So the device does not keep the button or Siri held.
     ///
     /// `double_tap` is not covered: when it fails, some of its 4 messages can
     /// still be sent.

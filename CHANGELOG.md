@@ -186,7 +186,7 @@ First release, version 0.1.0.
 - `position_at` on `mrp::NowPlaying` and `companion::NowPlaying`: the
   position at a `SystemTime`, with no conversion to MRP time by the caller.
 - `mrp::system_time` converts MRP time to a `SystemTime`, the reverse of
-  `mrp::cocoa_time`.
+  `mrp::cocoa_time`. `companion` gives both under the same names.
 - An archived field that is not sent (`$null`) reads as not set, not as
   the text `$null`.
 

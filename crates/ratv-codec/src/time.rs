@@ -1,6 +1,7 @@
 //! Apple time: seconds since 2001-01-01 UTC, negative before.
 //!
 //! OPACK and plist dates and the times of MRP messages use it.
+//! The MRP and Companion docs call it MRP time.
 
 use std::time::{Duration, SystemTime};
 

@@ -164,6 +164,7 @@ async fn pair(endpoints: &Endpoints) -> Result<(), Box<dyn std::error::Error>> {
     let mut file = options.open("tv.credentials")?;
     let result = async {
         let prompt = ratv::pair(endpoints, &PairOptions::default()).await?;
+        // `ratv::is_valid_pin` checks a PIN first: `finish` uses up the prompt.
         let credentials = prompt.finish("1234").await?;
         file.write_all(credentials.to_secret_string().expose_secret().as_bytes())?;
         Ok(())
