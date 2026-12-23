@@ -21,7 +21,7 @@ Contributions must also follow the other rules in this document.
 Please do:
 
 - **DO** follow the style of the file you change, even if it differs from the general guidelines.
-- **DO** run `cargo fmt` and `cargo clippy` before you push.
+- **DO** run `tools/fmt-comments.sh` (needs nightly rustfmt, see the README) and `cargo clippy` before you push.
 - **DO** use `tcp::connect`, `tcp::write_all` and `tcp::close_gracefully` (`crates/ratv/src/tcp.rs`) for TCP connections. `clippy.toml` blocks the direct connect, write, flush and shutdown calls.
 - **DO** keep discussions focused. For a new topic, open a new issue.
 - **DO** add a `CHANGELOG.md` entry for each change that users notice, in the same commit.
@@ -81,6 +81,7 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
     ```
     export RUSTFLAGS="-D warnings"
     cargo fmt --all --check
+    tools/fmt-comments.sh --check
     cargo clippy --locked --workspace --all-targets --all-features
     cargo test --locked --workspace --all-features --no-fail-fast
     cargo test --locked -p ratv

@@ -29,7 +29,8 @@ context: |
   licenses compatible with MIT OR Apache-2.0 and accepted by deny.toml are allowed.
 
   Verification, the same commands CI runs (with `RUSTFLAGS="-D warnings"`):
-  `cargo fmt --all --check`; `cargo clippy --locked --workspace --all-targets --all-features`;
+  `cargo fmt --all --check`; `tools/fmt-comments.sh --check`;
+  `cargo clippy --locked --workspace --all-targets --all-features`;
   `cargo run --locked -p proto-gen` and then `git diff --exit-code
   crates/ratv-mrp/src/generated.rs crates/ratv-mrp/src/payloads.rs`; for each feature set `$f` in
   "", companion, mrp, discovery, companion,mrp, companion,discovery, mrp,discovery, mrp,opus and
