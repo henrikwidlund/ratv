@@ -12,9 +12,9 @@ new OpenSpec release changes nothing until it is adopted on purpose:
   --latest           also fail when the npm registry has a newer release than the pinned one
   --set <version>    change the version in every command (when adopting a release)
 
-Archived OpenSpec changes are frozen history and are not checked, and neither are files that git
-ignores. In GitHub Actions a failure is also written as an error annotation and to the job
-summary.
+Archived OpenSpec changes are frozen history and are not checked, and neither are this script
+and files that git ignores. In GitHub Actions a failure is also written as an error annotation
+and to the job summary.
 """
 import argparse
 import json

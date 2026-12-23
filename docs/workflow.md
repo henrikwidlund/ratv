@@ -62,9 +62,9 @@ behavior change reviewable next to the code.
   request passes the checks CI runs: `cargo fmt --all --check`, clippy, the tests and the docs over
   the feature sets, the build with the minimum supported Rust version, the embedded build, the
   docs as docs.rs builds them, the fuzz crate checks, the generated MRP code check, the coverage
-  limit, and `npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict
-  --no-interactive`, the same with `--specs`, and `python3 tools/openspec-version.py`
-  ([CONTRIBUTING.md](../CONTRIBUTING.md)).
+  limit, and `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate
+  --changes --strict --no-interactive`, the same with `--specs`, and
+  `python3 tools/openspec-version.py` ([CONTRIBUTING.md](../CONTRIBUTING.md)).
 - A change that affects how the library talks to the device is also tested with a real Apple TV.
   The developer chooses how to run the test; what matters is that it runs and that the developer
   checks the results. The pull request names the Apple TV model and tvOS version.

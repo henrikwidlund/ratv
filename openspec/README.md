@@ -26,8 +26,8 @@ Project and docs: <https://openspec.dev> · <https://github.com/Fission-AI/OpenS
 ```shell
 npx @fission-ai/openspec@2.4.1 new change <slug>      # start a change (or /openspec-propose)
 npx @fission-ai/openspec@2.4.1 status --change <slug> # which artifacts are done
-npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive   # open changes, every check
-npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive     # living specs
+OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive   # open changes, every check
+OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive     # living specs
 npx @fission-ai/openspec@2.4.1 archive <change>       # on completion (or /openspec-archive-change)
 npx @fission-ai/openspec@2.4.1 init --tools <tool> --scope project   # skills for your AI tool
 ```
@@ -73,6 +73,7 @@ built-in `spec-driven` schema, and then change the version:
    overwrite it.
 3. Check the community schema for changes to the `adr` step as well.
 4. Keep the local edit: ADRs live in `docs/adr/`, where the community schema writes `<repo>/adr/`.
+   Keep the `LICENSE` file of the copy as well: it holds the license notices of both sources.
 5. Change the version in every command: `python3 tools/openspec-version.py --set <new version>`.
    Regenerate your local skills with the new version as well.
 6. Check the result with the new version: `schema validate spec-driven-with-adr` passes;
