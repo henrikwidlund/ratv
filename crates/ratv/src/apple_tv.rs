@@ -504,19 +504,17 @@ impl AppleTv {
     /// The open protocols stay connected. `self` and its clones do not get
     /// the new protocols, so replace them with the returned handle:
     ///
-    /// - Do not [`close`](Self::close) `self`. It shares the open protocols
-    ///   with the new handle, so they would close too.
-    /// - Wait on [`closed`](Self::closed) of the new handle, so that a close
-    ///   of an added protocol is seen.
-    /// - Check [`now_playing_known`](Self::now_playing_known) again on the
-    ///   new handle. With a new MRP connection it is false until MRP sent its
-    ///   first value; use
+    /// - Do not [`close`](Self::close) `self`. It shares the open protocols with the new handle, so
+    ///   they would close too.
+    /// - Wait on [`closed`](Self::closed) of the new handle, so that a close of an added protocol
+    ///   is seen.
+    /// - Check [`now_playing_known`](Self::now_playing_known) again on the new handle. With a new
+    ///   MRP connection it is false until MRP sent its first value; use
     ///   [`wait_now_playing_known`](Self::wait_now_playing_known).
-    /// - Get [`now_playing`](Self::now_playing) and [`volume`](Self::volume)
-    ///   again from the new handle. Receivers from `self` do not get data from
-    ///   the added protocols. They stay open while their sender lives: an MRP
-    ///   receiver until MRP closes, a merged one until all clones of `self`
-    ///   are dropped or all its protocols have closed.
+    /// - Get [`now_playing`](Self::now_playing) and [`volume`](Self::volume) again from the new
+    ///   handle. Receivers from `self` do not get data from the added protocols. They stay open
+    ///   while their sender lives: an MRP receiver until MRP closes, a merged one until all clones
+    ///   of `self` are dropped or all its protocols have closed.
     ///
     /// A closed protocol that does not connect again is not in the new handle.
     /// The new handle keeps [`ClientOptions::state_wait`],

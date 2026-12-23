@@ -1,13 +1,12 @@
 //! AirPlay data stream: encrypted messages built from the rest of the fuzz
 //! input. The first byte holds flags:
 //!
-//! - bit 0: the payload starts with the plist prefix that the sender writes,
-//!   so the known layout is reached more often;
+//! - bit 0: the payload starts with the plist prefix that the sender writes, so the known layout is
+//!   reached more often;
 //! - bit 1: an empty `rply` message comes first, which must be skipped;
 //! - bit 2: the `sync` message is sent twice in one read;
-//! - bit 3: the payload is the whole plain text, with no header added, so
-//!   any header, size and kind is read. Bits 0 to 2 are then not used, and
-//!   the plist checks are not done.
+//! - bit 3: the payload is the whole plain text, with no header added, so any header, size and kind
+//!   is read. Bits 0 to 2 are then not used, and the plist checks are not done.
 //!
 //! Bits 4 to 7 are not used.
 //!

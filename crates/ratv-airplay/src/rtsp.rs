@@ -2,7 +2,8 @@
 //!
 //! Remote control setup order:
 //!
-//! 1. [`Session::pair_verify`] (two steps), then encrypt with [`keys::control`](crate::keys::control).
+//! 1. [`Session::pair_verify`] (two steps), then encrypt with
+//!    [`keys::control`](crate::keys::control).
 //! 2. [`Session::setup_events`], connect to the event port.
 //! 3. [`Session::record`].
 //! 4. [`Session::setup_data_stream`], connect to the data port.

@@ -92,7 +92,8 @@ impl Credentials {
             &self.client_id,
         ];
         let len = parts.iter().map(|p| 2 * p.len()).sum::<usize>() + parts.len() - 1;
-        // Exact length, so the buffer is never moved and no copy of the key is left in freed memory.
+        // Exact length, so the buffer is never moved and no copy of the key is left in freed
+        // memory.
         let mut buf = Zeroizing::new(vec![b':'; len]);
         let mut pos = 0;
         for part in parts {

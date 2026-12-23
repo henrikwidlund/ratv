@@ -5,12 +5,12 @@
 //! for the client, so the client reads it. With bit 2 clear, the low two
 //! bits select the mode:
 //!
-//! - 0 and 1: pair-setup M2, then the SRP step with a fixed PIN, then M4.
-//!   The next two bytes are the length of M2 (little-endian), and the bytes
-//!   after M2 are M4. Mode 1 is transient pair-setup.
+//! - 0 and 1: pair-setup M2, then the SRP step with a fixed PIN, then M4. The next two bytes are
+//!   the length of M2 (little-endian), and the bytes after M2 are M4. Mode 1 is transient
+//!   pair-setup.
 //! - 2: the rest is pair-verify M2.
-//! - 3: the rest is the content of the encrypted part of pair-verify M2.
-//!   The target encrypts it for the client, so the client reads it.
+//! - 3: the rest is the content of the encrypted part of pair-verify M2. The target encrypts it for
+//!   the client, so the client reads it.
 //!
 //! A valid pair-setup M2 runs the SRP step, so these runs are slow. Each
 //! run with bit 2 set runs the SRP step on both sides.

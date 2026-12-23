@@ -307,7 +307,7 @@ impl Error {
     /// True if the connection is closed; connect again. True for
     /// [`Error::Closed`] and [`Error::Disconnected`], also as the cause of a
     /// failed pairing step.
-    ///
+    #[doc = ""]
     #[cfg_attr(
         all(feature = "companion", feature = "mrp"),
         doc = "With [`AppleTv`](crate::AppleTv), use",
@@ -377,17 +377,13 @@ impl Error {
     /// [`is_refused`](Self::is_refused) is true. Also true for:
     ///
     /// - [`Error::QueueFull`] and [`Error::SiriActive`].
-    /// - A network error that closed the connection or that comes from a
-    ///   network change: [`std::io::ErrorKind::ConnectionReset`],
-    ///   [`std::io::ErrorKind::ConnectionAborted`],
-    ///   [`std::io::ErrorKind::BrokenPipe`],
-    ///   [`std::io::ErrorKind::UnexpectedEof`],
-    ///   [`std::io::ErrorKind::NotConnected`] and
-    ///   [`std::io::ErrorKind::AddrNotAvailable`].
-    /// - A pairing error where the device is busy, pairing is not available
-    ///   now, or the device asks to try again after some seconds
-    ///   ([`ratv_hap::DeviceError::Busy`], [`ratv_hap::DeviceError::Unavailable`],
-    ///   [`ratv_hap::DeviceError::Backoff`]).
+    /// - A network error that closed the connection or that comes from a network change:
+    ///   [`std::io::ErrorKind::ConnectionReset`], [`std::io::ErrorKind::ConnectionAborted`],
+    ///   [`std::io::ErrorKind::BrokenPipe`], [`std::io::ErrorKind::UnexpectedEof`],
+    ///   [`std::io::ErrorKind::NotConnected`] and [`std::io::ErrorKind::AddrNotAvailable`].
+    /// - A pairing error where the device is busy, pairing is not available now, or the device asks
+    ///   to try again after some seconds ([`ratv_hap::DeviceError::Busy`],
+    ///   [`ratv_hap::DeviceError::Unavailable`], [`ratv_hap::DeviceError::Backoff`]).
     /// - A pairing step whose cause is transient.
     #[cfg_attr(
         all(feature = "companion", feature = "mrp"),

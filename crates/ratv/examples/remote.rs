@@ -6,27 +6,27 @@
 //!
 //! Without a name the first Apple TV found is used. A link-local IPv6 address
 //! needs the interface index, for example `fe80::1%4`. Commands: `up`, `down`,
-//! `left`, `right`, `select`, `menu`, `home`, `top_menu`, `guide`, `control_center`, `play`, `pause`, `toggle`,
-//! `next`, `previous`, `stop`, `on`, `off`, `power` (print the power state), `seek=<s>`, `skip=<s>`,
-//! `volume=<0..1>`, `launch=<bundle id>`, `artwork=<file>`, `watch`,
+//! `left`, `right`, `select`, `menu`, `home`, `top_menu`, `guide`, `control_center`, `play`,
+//! `pause`, `toggle`, `next`, `previous`, `stop`, `on`, `off`, `power` (print the power state),
+//! `seek=<s>`, `skip=<s>`, `volume=<0..1>`, `launch=<bundle id>`, `artwork=<file>`, `watch`,
 //! `text` (print the focused text field), `text=<text>`, `append=<text>`, `clear_text`,
 //! `swipe_up`, `swipe_down`, `swipe_left`, `swipe_right`, `progress`,
 //! `volume` (print volume and mute), `watch_volume`, `mute`, `unmute`, `page_up`,
 //! `screensaver`, `channel_up`, `channel_down`, `siri`, `tap=<x>,<y>` (0.0 to 1.0),
-//! `speed=<rate>`, `rate=<rating>`, `like`, `unlike`, `dislike`, `undislike`, `accounts`, `account=<id>`,
-//! `app_switcher`, `context_menu`, `double_tap=<key>` (key name from this list, for example `home`),
-//! `hold=<key>,<s>` (hold a key for some seconds),
+//! `speed=<rate>`, `rate=<rating>`, `like`, `unlike`, `dislike`, `undislike`, `accounts`,
+//! `account=<id>`, `app_switcher`, `context_menu`, `double_tap=<key>` (key name from this list, for
+//! example `home`), `hold=<key>,<s>` (hold a key for some seconds),
 //! `key=<key>,<s>` (key down, wait some seconds, key up, with separate events),
 //! `swipe=<x1>,<y1>,<x2>,<y2>,<ms>` (0.0 to 1.0, duration in ms),
 //! `ff=<s>` and `rw=<s>` (fast forward or rewind for some seconds),
-//! `ff_companion=<s>`, `rw_companion=<s>`, `ff_mrp=<s>`, `rw_mrp=<s>` (the same with one protocol only), `shuffle`, `repeat`
-//! (next mode), `shuffle=<off|songs|albums>`, `repeat=<off|one|all>`,
-//! `info` (print all now playing fields), `device_info` (print the MRP device info), `outputs=<uid>,...` (set the output devices), `languages` (list with
-//! tags), `audio=<tag>`, `subtitles=<tag>` (for example `sv`), `subtitles_off`, `queue`,
-//! `play_item=<n>` (number from `queue`), `chapters`, `next_chapter`, `previous_chapter`,
-//! `siri=<file.caf>` (ask Siri with 16 kHz mono Opus audio),
-//! `siri_pcm=<file.wav>` (ask Siri with 16-bit 16 kHz mono PCM, feature `opus`),
-//! `siri_mrp_pcm=<file.wav>` (the same over MRP).
+//! `ff_companion=<s>`, `rw_companion=<s>`, `ff_mrp=<s>`, `rw_mrp=<s>` (the same with one protocol
+//! only), `shuffle`, `repeat` (next mode), `shuffle=<off|songs|albums>`, `repeat=<off|one|all>`,
+//! `info` (print all now playing fields), `device_info` (print the MRP device info),
+//! `outputs=<uid>,...` (set the output devices), `languages` (list with tags), `audio=<tag>`,
+//! `subtitles=<tag>` (for example `sv`), `subtitles_off`, `queue`, `play_item=<n>` (number from
+//! `queue`), `chapters`, `next_chapter`, `previous_chapter`, `siri=<file.caf>` (ask Siri with 16
+//! kHz mono Opus audio), `siri_pcm=<file.wav>` (ask Siri with 16-bit 16 kHz mono PCM, feature
+//! `opus`), `siri_mrp_pcm=<file.wav>` (the same over MRP).
 //! `watch` prints changes until the connection ends or Ctrl+C.
 //! `progress` prints the position every second and marks updates from the device.
 //! Set `RUST_LOG=ratv=debug` to see which protocols connect.

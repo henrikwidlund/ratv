@@ -1,5 +1,5 @@
 //! Control Apple TV devices on the local network.
-//!
+#![doc = ""]
 #![cfg_attr(
     all(feature = "companion", feature = "mrp"),
     doc = "- [`AppleTv`]: one handle that uses Companion and MRP together."

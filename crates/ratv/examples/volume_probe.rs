@@ -11,11 +11,11 @@
 //! - `state`: print the stored MRP volume
 //! - `cvol`: Companion volume fetch (read only)
 //! - `up`, `down`: press the volume key once (changes the volume by one step)
-//! - `adjust <1-6> [nouid]`: MRP `AdjustVolumeMessage` (1, 2, 3: up small,
-//!   medium, large; 4, 5, 6: down small, medium, large). Sent with the output
-//!   device UID of the device, or without one with `nouid`
-//! - `fade <type> [bundle id]`: MRP `AudioFadeMessage` with this fade type,
-//!   for the player of the app when a bundle id is given
+//! - `adjust <1-6> [nouid]`: MRP `AdjustVolumeMessage` (1, 2, 3: up small, medium, large; 4, 5, 6:
+//!   down small, medium, large). Sent with the output device UID of the device, or without one with
+//!   `nouid`
+//! - `fade <type> [bundle id]`: MRP `AudioFadeMessage` with this fade type, for the player of the
+//!   app when a bundle id is given
 //! - `mark <text>`: print a mark
 //! - `quit`
 //!

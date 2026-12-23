@@ -2,8 +2,8 @@
 //!
 //! - [`dns`]: DNS message encoding and parsing.
 //! - [`Collector`]: groups records from many responses into [`Device`]s.
-//! - [`query`]: builds the query to send to `224.0.0.251:5353`, to
-//!   `[ff02::fb]:5353` with a scope id ([`MDNS_IPV6`]), or to a host directly.
+//! - [`query`]: builds the query to send to `224.0.0.251:5353`, to `[ff02::fb]:5353` with a scope
+//!   id ([`MDNS_IPV6`]), or to a host directly.
 //!
 //! Send the query from an ephemeral port. Responders then answer by unicast
 //! (RFC 6762 section 6.7), so port 5353 does not need to be free.
