@@ -10,12 +10,12 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 
 ### Working with the user
 
-- Do only what was asked; questions get answers, not edits. Be brief (no essays or time
-  estimates). Disagree when wrong; no flattery.
-- Keep one feature's work and validation on one branch or worktree. Flag real risks; once the
-  user decides, act on it.
-- Report results as they are, including failed or skipped checks.
+- Do only what was asked; questions get answers, not edits. Be brief. Say so when you think the
+  user is wrong.
 - Commit, push or open a pull request only when asked.
+- Run the checks of a piece of work in the checkout that holds it.
+- Flag real risks. When the user has decided, follow the decision.
+- Report results as they are, including failed or skipped checks.
 
 ### Always
 
@@ -89,41 +89,20 @@ artifact.
 
 ### Think Before Coding
 
-**Do not assume. Say what is unclear. Name the tradeoffs.**
-
-Before implementing:
-
-- State your assumptions explicitly. If uncertain, ask.
-- If multiple interpretations exist, present them; do not pick silently.
+- State your assumptions. If uncertain, ask.
+- If there are several readings of a request, present them; do not pick one silently.
 - If a simpler approach exists, say so and propose it.
-- If something is unclear, stop, name what is confusing, and ask.
 
 ### Simplicity First
 
-**Minimum code that solves the problem. Nothing speculative.**
-
 - No features beyond what was requested.
 - No abstractions for single-use code.
-- No "flexibility" or "configurability" that was not requested.
-- If you wrote 200 lines and it could be 50, rewrite it.
+- No options or configuration that were not requested.
 
-Ask yourself: "Would a senior engineer say this is over-complicated?" If yes, simplify.
+### Surgical Changes
 
-### Minimal Changes
-
-**Touch only what you must. Clean up only what your own changes left behind.**
-
-When editing existing code:
-
-- Do not "improve" adjacent code, comments, or formatting.
-- Do not refactor things that are not broken.
-- Match the existing style, even if you would do it differently.
+- Touch only what the request needs. Do not change nearby code, comments, or formatting.
+- Do not refactor code that works.
 - Never remove a comment unless what it says is resolved.
-- If you see unrelated dead code, mention it in the PR; do not delete it unless asked.
-
-When your changes leave unused code:
-
-- Remove imports, variables, or functions that **your** changes made unused.
-- Do not remove pre-existing dead code unless requested.
-
-The test: every changed line should trace directly to the user's request.
+- Remove imports, variables, or functions that **your** changes made unused. Mention other unused
+  code in the pull request; do not delete it unless asked.
