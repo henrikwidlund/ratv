@@ -9,9 +9,9 @@ use crate::{Error, companion, mrp};
 /// Siri is released when this is dropped, but call [`finish`](Self::finish)
 /// to send the rest of the audio and to know whether the release failed.
 /// Over Companion, the Siri key is held down while this exists, and the
-/// release is the Siri key up and then `_siriStop`. After the session ended
-/// (see [`ended`](Self::ended)), only the key up is sent. A start error over
-/// Companion shows in [`send`](Self::send), `push_pcm` or
+/// release is the Siri key up and then `_siriStop`. After a Menu press ended
+/// the session (see [`ended`](Self::ended)), only the key up is sent. A start
+/// error over Companion shows in [`send`](Self::send), `push_pcm` or
 /// [`finish`](Self::finish), see
 /// [`companion::Client::start_siri`](crate::companion::Client::start_siri).
 /// It holds a client clone, so dropping the other clones does not stop the connection.
@@ -62,8 +62,8 @@ impl Siri {
     /// Sends one Opus packet of 20 ms, 16 kHz, mono.
     /// Send one packet every 20 ms. A packet over 65535 bytes gives
     /// [`Error::InvalidArgument`]. On a closed connection, fails with
-    /// [`Error::Closed`], unless the Companion session ended before (see
-    /// [`ended`](Self::ended)). Over MRP, fails with
+    /// [`Error::Closed`], unless a Menu press ended the Companion session
+    /// before (see [`ended`](Self::ended)). Over MRP, fails with
     /// [`Error::SiriNotRecording`] after 30 s of audio kept while the device
     /// does not record.
     /// Over Companion, when the start failed (an error answer to
@@ -116,11 +116,10 @@ impl Siri {
         }
     }
 
-    /// True after the session ended: the device stopped recording, or, over
-    /// Companion, a Menu key press over the same Companion connection ended
-    /// it. Call [`finish`](Self::finish) then. Always false for MRP. Over
-    /// Companion, a stop of recording that the device reports before the
-    /// first audio is sent does not count, see
+    /// True after a Menu key press over the same Companion connection ended
+    /// the session. Call [`finish`](Self::finish) then. Always false for
+    /// MRP. It stays false when the device stops listening: audio given
+    /// after that is still sent, see
     /// [`companion::Siri::ended`](crate::companion::Siri::ended).
     #[must_use]
     pub fn ended(&self) -> bool {
@@ -141,8 +140,8 @@ impl Siri {
     /// if a send already failed with it and no audio was kept or sent after
     /// that. Over
     /// Companion, the release is the Siri key up and then `_siriStop`, and
-    /// this waits for the answer to each. After the session ended (see
-    /// [`ended`](Self::ended)), only the key up is sent and
+    /// this waits for the answer to each. After a Menu press ended the
+    /// session (see [`ended`](Self::ended)), only the key up is sent and
     /// this does not fail with [`Error::Closed`] for it. When the start
     /// failed, the rest of the audio is not sent, Siri is released, and this
     /// fails with the start error, unless the release fails. See
@@ -150,12 +149,16 @@ impl Siri {
     /// Fails with [`Error::QueueFull`] if the outbox is full: the rest of the
     /// audio is not sent, and Siri is released.
     ///
-    /// Over Companion on tvOS 27.2.1, when the device stopped recording before
+    /// Over Companion on tvOS 27.2.1, when the device stopped listening before
     /// this call, the dimmed Siri layer could stay on the screen after the
     /// answer, and no remote could navigate in the app for some minutes.
     /// Control Center still worked. Apple's Siri Remote does the same. To
-    /// avoid it, call this before the device stops recording. Pressing Siri
-    /// and then Back twice removed the Siri layer.
+    /// avoid it, call this before the device stops listening. The
+    /// [`Event::SiriEndpoint`](crate::companion::Event::SiriEndpoint) of
+    /// [`companion::Client::events`](crate::companion::Client::events) tells
+    /// when it stopped, see
+    /// [`companion::Siri::ended`](crate::companion::Siri::ended). Pressing
+    /// Siri and then Back twice removed the Siri layer.
     ///
     /// Over Companion, keep the connection open until the device has answered,
     /// for example for 20 s: the answer can take some seconds. On tvOS 27.2.1,

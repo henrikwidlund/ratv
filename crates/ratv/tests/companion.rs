@@ -2477,22 +2477,20 @@ async fn media_control_event_updates_state() {
     log.assert_closes(1).await;
 }
 
-/// Sends packets until the device ends the Siri session with
-/// `_siriEndpoint`. Fails after 250 packets.
-async fn send_until_ended(siri: &mut companion::Siri) {
-    for _ in 0..250 {
-        if siri.ended() {
-            return;
-        }
-        siri.send(&[2]).await.unwrap();
-    }
-    assert!(siri.ended());
+/// Waits until the device got the answers to `count` `_siriEndpoint`
+/// requests, so the client has read them.
+async fn endpoints_answered(log: &Fake, count: usize) {
+    log.wait(|l| l.siri.iter().filter(|s| *s == "endpoint reply").count() >= count)
+        .await;
 }
 
+/// An endpoint does not end the session, as for the iPhone remote: `ended`
+/// stays false, the audio after it is sent, and `finish` sends the key up
+/// and then `_siriStop`.
 #[tokio::test]
 async fn siri_endpoint() {
     let (client, log) = connect().await;
-    // The device sends the endpoint before the time of the second event.
+    // No wait for the time of the next event.
     pause_clock();
     let mut events = client.events();
     let mut siri = client
@@ -2502,16 +2500,19 @@ async fn siri_endpoint() {
     for size in [99, 1, 1, 1, 1] {
         siri.send(&vec![0; size]).await.unwrap();
     }
+    endpoints_answered(&log, 1).await;
     assert!(!siri.ended());
-    send_until_ended(&mut siri).await;
-    siri.send(&[3]).await.unwrap();
-    // The `Siri` saw the endpoint, so no `_siriStop` is owed: a Menu press
-    // sends none.
-    client.press(HidCommand::Menu).await.unwrap();
+    // A full event after the endpoint, and a packet that `finish` sends.
+    for _ in 0..6 {
+        siri.send(&[2]).await.unwrap();
+    }
+    assert!(!siri.ended());
+    assert_eq!(
+        format!("{siri:?}"),
+        "Siri { packets: 10, kept: 1, held: true, ended: false, ptt_flags: false, .. }"
+    );
     siri.finish().await.unwrap();
     settle(&client).await;
-    // No `_siriStop` after `_siriEndpoint`: the device already ended the
-    // session. The key up is still sent.
     assert_eq!(
         log.lock().unwrap().siri,
         [
@@ -2520,13 +2521,15 @@ async fn siri_endpoint() {
             "start",
             "99+1+1+1+1",
             "endpoint reply",
-            "menu",
-            "up"
+            "1+1+1+1+1",
+            "1",
+            "up",
+            "stop"
         ]
     );
-    // Other subscribers get the event too.
+    // Other subscribers get the event.
     assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e == Event::SiriEndpoint));
-    // A new session does not see the old endpoint, and is released.
+    // A new session after one with an endpoint works.
     let mut siri = client
         .start_siri(&companion::SiriOptions::default())
         .await
@@ -2536,16 +2539,16 @@ async fn siri_endpoint() {
     siri.finish().await.unwrap();
     settle(&client).await;
     assert_eq!(
-        log.lock().unwrap().siri[7..],
+        log.lock().unwrap().siri[9..],
         ["click", "down", "start", "1", "up", "stop"]
     );
     drop(client);
     log.assert_closes(1).await;
 }
 
-/// An endpoint before any audio is most likely the late endpoint of an
-/// earlier session, so it does not end the session: the audio and the release
-/// are sent. An endpoint after audio ends it.
+/// An endpoint before any audio, for example the late one of an earlier
+/// session, changes nothing: the audio and the release are sent. The same
+/// holds for an endpoint while packets are kept.
 #[tokio::test]
 async fn siri_endpoint_before_audio() {
     struct SendSiriEndpoint;
@@ -2595,14 +2598,11 @@ async fn siri_endpoint_before_audio() {
     for _ in 0..3 {
         siri.send(&[2]).await.unwrap();
     }
-    assert!(!siri.ended());
     client.request(&SendSiriEndpoint).await.unwrap();
-    // The endpoint is counted before the reply to the request is read.
-    assert!(siri.ended());
-    siri.send(&[3]).await.unwrap(); // Not sent.
+    assert!(!siri.ended());
+    siri.send(&[3]).await.unwrap();
     siri.finish().await.unwrap();
     settle(&client).await;
-    // No `_siriStop` after the second endpoint, only the key up.
     assert_eq!(
         log.lock().unwrap().siri[7..],
         [
@@ -2612,7 +2612,9 @@ async fn siri_endpoint_before_audio() {
             "endpoint reply",
             "1+1+1+1+1",
             "endpoint reply",
-            "up"
+            "1",
+            "up",
+            "stop"
         ]
     );
 
@@ -2625,20 +2627,40 @@ async fn siri_endpoint_before_audio() {
     drop(siri);
     settle(&client).await;
     assert_eq!(
-        log.lock().unwrap().siri[14..],
+        log.lock().unwrap().siri[16..],
         ["click", "down", "start", "endpoint reply", "up", "stop"]
     );
+
+    // Audio from `push_pcm` after an endpoint is sent.
+    #[cfg(feature = "opus")]
+    {
+        let mut siri = client
+            .start_siri(&companion::SiriOptions::default())
+            .await
+            .unwrap();
+        siri.push_pcm(&[0; 1600]).await.unwrap();
+        client.request(&SendSiriEndpoint).await.unwrap();
+        assert!(!siri.ended());
+        siri.push_pcm(&[0; 1600]).await.unwrap();
+        siri.finish().await.unwrap();
+        settle(&client).await;
+        let log = log.lock().unwrap();
+        let tail = &log.siri[22..];
+        assert_eq!(tail[..3], ["click", "down", "start"]);
+        // One event of 5 packets before the endpoint and one after it.
+        assert_eq!(tail[3].split('+').count(), 5);
+        assert_eq!(tail[4], "endpoint reply");
+        assert_eq!(tail[5].split('+').count(), 5);
+        assert_eq!(tail[6..], ["up", "stop"]);
+    }
     drop(client);
     log.assert_closes(1).await;
 }
 
-/// Dropping Siri after the device stopped recording sends the key up and no
-/// `_siriStop`.
+/// Dropping Siri after an endpoint sends the key up and then `_siriStop`.
 #[tokio::test]
 async fn siri_dropped_after_endpoint() {
     let (client, log) = connect().await;
-    // The device sends the endpoint before the time of the second event.
-    pause_clock();
     let mut siri = client
         .start_siri(&companion::SiriOptions::default())
         .await
@@ -2646,7 +2668,7 @@ async fn siri_dropped_after_endpoint() {
     for size in [99, 1, 1, 1, 1] {
         siri.send(&vec![0; size]).await.unwrap();
     }
-    send_until_ended(&mut siri).await;
+    endpoints_answered(&log, 1).await;
     drop(siri);
     settle(&client).await;
     assert_eq!(
@@ -2657,10 +2679,39 @@ async fn siri_dropped_after_endpoint() {
             "start",
             "99+1+1+1+1",
             "endpoint reply",
-            "up"
+            "up",
+            "stop"
         ]
     );
     drop(client);
+    log.assert_closes(1).await;
+}
+
+/// An endpoint does not end the session, so on a connection that closed
+/// after it, sending and `finish` fail with `Closed`.
+#[tokio::test]
+async fn siri_endpoint_then_closed() {
+    let (client, log) = connect().await;
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    for size in [99, 1, 1, 1, 1] {
+        siri.send(&vec![0; size]).await.unwrap();
+    }
+    endpoints_answered(&log, 1).await;
+    assert!(!siri.ended());
+    client.close().await.unwrap();
+    let err = siri.send(&[3]).await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    #[cfg(feature = "opus")]
+    {
+        let err = siri.push_pcm(&[0; 320]).await.unwrap_err();
+        assert!(matches!(err, Error::Closed), "{err}");
+    }
+    // The release cannot be sent.
+    let err = siri.finish().await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
     log.assert_closes(1).await;
 }
 
@@ -2690,7 +2741,7 @@ async fn volume_limited() {
     log.assert_closes(1).await;
 }
 
-/// After the device stopped recording, sending and `finish` are not errors,
+/// After a Menu press ended the session, sending and `finish` are not errors,
 /// also on a closed connection.
 #[tokio::test]
 async fn siri_ended_then_closed() {
@@ -2699,10 +2750,11 @@ async fn siri_ended_then_closed() {
         .start_siri(&companion::SiriOptions::default())
         .await
         .unwrap();
-    for size in [99, 1, 1, 1, 1] {
-        siri.send(&vec![0; size]).await.unwrap();
+    for _ in 0..5 {
+        siri.send(&[1]).await.unwrap();
     }
-    send_until_ended(&mut siri).await;
+    client.press(HidCommand::Menu).await.unwrap();
+    assert!(siri.ended());
     // The packet size is checked first.
     let err = siri.send(&vec![0; 65_536]).await.unwrap_err();
     assert!(
@@ -2721,8 +2773,12 @@ async fn siri_ended_then_closed() {
     // The session is over on the device, so the key up that cannot be sent
     // on the closed connection is not an error.
     siri.finish().await.unwrap();
-    assert!(!log.lock().unwrap().siri.iter().any(|s| s == "stop"));
     log.assert_closes(1).await;
+    // Only the Menu press sent `_siriStop`.
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "1+1+1+1+1", "stop", "menu"]
+    );
 }
 
 /// A connection that closed after a Menu press ended the session, before the
@@ -3682,8 +3738,9 @@ async fn menu_during_finish_sends_one_stop() {
     log.assert_closes(1).await;
 }
 
-/// A Menu press after the endpoint, before the `Siri` saw the endpoint in a
-/// call, still sends `_siriStop`. `finish` then sends none.
+/// A Menu press after an endpoint ends the session as one before it does:
+/// `_siriStop` is sent once, before the Menu key, and `finish` sends only the
+/// key up.
 #[tokio::test]
 async fn menu_after_endpoint_sends_one_stop() {
     let (client, log) = connect().await;
@@ -3694,10 +3751,11 @@ async fn menu_after_endpoint_sends_one_stop() {
     for size in [99, 1, 1, 1, 1] {
         siri.send(&vec![0; size]).await.unwrap();
     }
-    log.wait(|l| l.siri.iter().any(|s| s == "endpoint reply"))
-        .await;
+    endpoints_answered(&log, 1).await;
+    assert!(!siri.ended());
     client.press(HidCommand::Menu).await.unwrap();
     assert!(siri.ended());
+    siri.send(&[1]).await.unwrap(); // Not sent.
     siri.finish().await.unwrap();
     settle(&client).await;
     assert_eq!(

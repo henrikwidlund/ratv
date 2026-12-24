@@ -29,7 +29,8 @@ const USE_GAIN: u64 = u64::MAX;
 pub struct SiriOptions {
     /// Also send `_pttEligible` as boolean true with start and stop, as tvOS
     /// does when it is the sender. Off by default: the iPhone remote does not
-    /// send it, and the device answers Siri without it.
+    /// send it, and the device answers Siri without it. On tvOS 27.3 with
+    /// Siri AI off, Siri opens with this option but gives no answer.
     pub ptt_flags: bool,
 }
 
@@ -48,8 +49,10 @@ struct PartFrame {
 /// the iPhone remote holds it.
 /// Audio is sent in events of 100 ms, no faster than real time. Each event
 /// carries the level of its audio, see [`set_gain`](Self::set_gain).
-/// After the session ended, see [`ended`](Self::ended), more audio is not
-/// sent.
+/// After a Menu press ended the session, see [`ended`](Self::ended), more
+/// audio is not sent. An [`Event::SiriEndpoint`](super::Event::SiriEndpoint)
+/// of the device does not end it: the audio after it is sent, as the iPhone
+/// remote sends it.
 /// Siri is released when this is dropped, but call [`finish`](Self::finish)
 /// to send the rest of the audio and to know whether the start or the release
 /// failed. The release is the Siri key up and then `_siriStop`. After the
@@ -95,15 +98,10 @@ pub struct Siri {
     stop_again: bool,
     /// When [`Client::start_siri`] was called.
     begin: Instant,
-    /// [`Client::siri_endpoints`] before the start, or at the last
-    /// [`Event::SiriEndpoint`](super::Event::SiriEndpoint) before the first
-    /// audio, to see a new endpoint.
-    endpoints: u32,
     /// [`Client::siri_stops`] before the start, to see a Menu key that ended
     /// the session.
     stops: u32,
-    /// True after [`Event::SiriEndpoint`](super::Event::SiriEndpoint) once
-    /// audio was sent, and after a Menu key ended the session.
+    /// True after a Menu key ended the session.
     ended: bool,
 }
 
@@ -123,8 +121,8 @@ impl Client {
     /// Fails with [`Error::SiriDisabled`] if Siri is off in the device settings,
     /// and with [`Error::SiriActive`] while another [`Siri`] exists. On a
     /// closed connection, this call fails with [`Error::Closed`]. Sending
-    /// fails with it too, unless the session ended before. These three
-    /// checks send nothing.
+    /// fails with it too, unless a Menu press ended the session before.
+    /// These three checks send nothing.
     ///
     /// Fails with [`Error::SiriAsleep`] if the last power state is
     /// [`AttentionState::Asleep`] (see
@@ -174,7 +172,6 @@ impl Client {
             start_error: None,
             stop_again: false,
             begin,
-            endpoints: self.siri_endpoints(),
             stops: self.siri_stops(),
             ended: false,
         };
@@ -211,8 +208,10 @@ impl Siri {
     /// Sends one Opus packet of 20 ms, 16 kHz, mono.
     /// Send one packet every 20 ms. A packet over 65535 bytes gives
     /// [`Error::InvalidArgument`]. On a closed connection, fails with
-    /// [`Error::Closed`], unless the session ended before (see
-    /// [`ended`](Self::ended)).
+    /// [`Error::Closed`], unless a Menu press ended the session before (see
+    /// [`ended`](Self::ended)). Audio given after an
+    /// [`Event::SiriEndpoint`](super::Event::SiriEndpoint) is sent as before
+    /// it.
     /// When the start failed (an error answer to `_siriStart`,
     /// [`Error::NoAnswer`] or [`Error::SendTimeout`] after its time limit, or
     /// a connection that closed), this call and each later one fails with
@@ -244,8 +243,9 @@ impl Siri {
 
     /// Sends signed 16-bit, 16 kHz, mono PCM in chunks of any size.
     /// Do not mix with [`send`](Self::send). On a closed connection, fails
-    /// with [`Error::Closed`], unless the session ended before. When the
-    /// start failed, fails with that error as [`send`](Self::send) does.
+    /// with [`Error::Closed`], unless a Menu press ended the session before.
+    /// When the start failed, fails with that error as [`send`](Self::send)
+    /// does.
     /// On [`Error::QueueFull`] the audio is kept and sent with the next call;
     /// do not push it again. It is also kept if the returned future is
     /// dropped.
@@ -332,17 +332,22 @@ impl Siri {
     /// a release message; the start error; `Ok` after the session ended;
     /// [`Error::SiriNoAudio`]; `Ok`.
     ///
-    /// After the session ended (see [`ended`](Self::ended)), only the Siri
-    /// key up is sent, no `_siriStop`, and this does not fail with
-    /// [`Error::Closed`] for it: the session is over on the device.
+    /// After a Menu press ended the session (see [`ended`](Self::ended)),
+    /// only the Siri key up is sent, no `_siriStop`, and this does not fail
+    /// with [`Error::Closed`] for it: the session is over on the device.
     ///
-    /// On tvOS 27.2.1, when the device stopped recording before the release,
+    /// After an [`Event::SiriEndpoint`](super::Event::SiriEndpoint), the
+    /// release is the same as before it: the key up and then `_siriStop`.
+    ///
+    /// On tvOS 27.2.1, when the device stopped listening before the release,
     /// Siri answered, but then the dimmed Siri layer stayed on the screen for
     /// some minutes and no remote could navigate in the app. Control Center
     /// still worked. This also happened without a release, and with Apple's
     /// Siri Remote held past the end of listening. To avoid it, call this
-    /// before the device stops recording. Pressing Siri and then Back twice
-    /// removed the Siri layer.
+    /// before the device stops listening. The
+    /// [`Event::SiriEndpoint`](super::Event::SiriEndpoint) of
+    /// [`Client::events`] tells when it stopped, see [`ended`](Self::ended).
+    /// Pressing Siri and then Back twice removed the Siri layer.
     ///
     /// Keep the connection open until the device has answered, for example
     /// for 20 s: the answer can take some seconds. On tvOS 27.2.1, when the
@@ -404,15 +409,13 @@ impl Siri {
     }
 
     /// Sends `_siriStop` and waits for the answer, if this side has to send
-    /// it: not after the session ended, and not when `_siriStart` was not
-    /// sent. When a Menu key takes the stop at the same time, the session
-    /// counts as ended.
+    /// it: not after a Menu key ended the session, and not when `_siriStart`
+    /// was not sent. When a Menu key takes the stop at the same time, the
+    /// session counts as ended.
     async fn stop(&mut self) -> Result<(), Error> {
-        // Takes the owed stop when an endpoint ended the session.
-        self.check_ended();
         let Some(ptt_flags) = self.client.take_siri_stop() else {
-            // Taken before: by this side for an endpoint or for a start that
-            // was not sent, or by a Menu key, which sent `_siriStop`.
+            // Taken before: by this side for a start that was not sent, or
+            // by a Menu key, which sent `_siriStop`.
             if !self.start_not_sent() {
                 self.ended = true;
             }
@@ -470,45 +473,31 @@ impl Siri {
         self.sent_sizes = 0;
     }
 
-    /// True after the session ended: the device stopped recording, or a
-    /// [`HidCommand::Menu`](super::HidCommand::Menu) press over this
-    /// connection ended it (see [`Client::button`]). Call
-    /// [`finish`](Self::finish) then; audio given after this is not sent.
-    /// An [`Event::SiriEndpoint`](super::Event::SiriEndpoint) before the
-    /// first audio is sent is most likely the late one of an earlier session,
-    /// so it does not count. A Menu press counts also before the first audio.
+    /// True after a [`HidCommand::Menu`](super::HidCommand::Menu) press over
+    /// this connection ended the session (see [`Client::button`]), also
+    /// before the first audio. Call [`finish`](Self::finish) then; audio
+    /// given after this is not sent.
     ///
-    /// With push-to-talk, tvOS 26 stops recording only after [`finish`](Self::finish).
+    /// An [`Event::SiriEndpoint`](super::Event::SiriEndpoint) does not end
+    /// the session, as it does not for the iPhone remote. To see that the
+    /// device stopped listening, read the events of [`Client::events`]. Call
+    /// [`Client::events`] before [`Client::start_siri`]: a receiver gets
+    /// only later events.
+    /// An endpoint that comes before the first audio is sent is most likely
+    /// the late one of an earlier session: tvOS 27.3 also sends one right
+    /// after a normal release.
+    /// With push-to-talk, tvOS 26 stops listening only after
+    /// [`finish`](Self::finish).
     #[must_use]
     pub fn ended(&self) -> bool {
-        self.ended
-            || self.client.siri_stops() != self.stops
-            || (self.packets > 0 && self.client.siri_endpoints() != self.endpoints)
+        self.ended || self.client.siri_stops() != self.stops
     }
 
-    /// Like [`ended`](Self::ended). Stores the end and logs it once. Before
-    /// the first audio, takes a new endpoint as the start value. After an
-    /// endpoint that ends the session, no `_siriStop` is owed.
+    /// Like [`ended`](Self::ended). Stores the end and logs it once.
     fn check_ended(&mut self) -> bool {
-        if self.ended {
-            return true;
-        }
-        if self.client.siri_stops() != self.stops {
+        if !self.ended && self.client.siri_stops() != self.stops {
             self.ended = true;
             tracing::debug!(parent: self.client.span(), elapsed = ?self.begin.elapsed(), packets = self.packets, "Siri ended by a Menu key");
-            return true;
-        }
-        let endpoints = self.client.siri_endpoints();
-        if endpoints != self.endpoints {
-            if self.packets == 0 {
-                self.endpoints = endpoints;
-                tracing::debug!(parent: self.client.span(), elapsed = ?self.begin.elapsed(), "Siri endpoint before audio, ignored");
-            } else {
-                self.ended = true;
-                // The device ended the session, so no `_siriStop` is sent.
-                self.client.take_siri_stop();
-                tracing::debug!(parent: self.client.span(), elapsed = ?self.begin.elapsed(), packets = self.packets, "Siri endpoint");
-            }
         }
         self.ended
     }
@@ -652,8 +641,7 @@ impl Drop for Siri {
         }
         let ended = self.check_ended();
         // Always taken, so no `_siriStop` is owed after this `Siri`. `None` after a start that
-        // was not sent, after an endpoint ended the session, and after `finish` or a Menu key
-        // sent it.
+        // was not sent, and after `finish` or a Menu key sent it.
         let owed = self.client.take_siri_stop().is_some();
         // A stop that is still owed is always sent. One that was not sent in
         // time is queued again only if the session has not ended.

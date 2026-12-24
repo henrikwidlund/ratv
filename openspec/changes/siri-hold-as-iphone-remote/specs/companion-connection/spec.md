@@ -17,3 +17,22 @@ answered or reached its time limit.
 #### Scenario: A device that does not know FetchSiriStatus
 - **WHEN** the device answers `FetchSiriStatus` with an error
 - **THEN** `connect` returns a connected client
+
+### Requirement: Answers match their request by transaction id
+Each Companion message SHALL be an OPACK dictionary with `_x` (transaction id), `_t` (1 event,
+2 request, 3 response) and `_c` (content). An event and a request SHALL also have `_i`
+(identifier); a response that the library sends SHALL have none. Each request SHALL get the next
+value of a counter that starts at a random value below 65,536. A response SHALL answer the
+waiting request with the same `_x`. A response that no request waits for SHALL be dropped.
+
+#### Scenario: Two requests answered in reverse order
+- **WHEN** two requests wait and the device answers the second one first
+- **THEN** each call returns the answer with its own `_x`
+
+#### Scenario: An answer nobody waits for
+- **WHEN** the device sends a response whose `_x` matches no waiting request
+- **THEN** the response is dropped and the connection stays open
+
+#### Scenario: A response from the library
+- **WHEN** the library answers a request of the device
+- **THEN** the response has the `_x` of the request and no `_i`

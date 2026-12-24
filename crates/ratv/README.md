@@ -315,17 +315,25 @@ Over Companion, ratv sends what the iPhone remote sends:
 - A Menu press (`Key::Menu`, also from `play_pause` on the screensaver)
   while Siri is held stops the Siri session first. `Siri::ended` is then
   true, later audio is not sent, and `finish` only releases the key.
+- When the TV stops listening, it sends a request that the iPhone remote
+  does not handle. ratv answers it with the error of a request without a
+  handler, as tvOS gives it, and the session goes on: `Siri::ended` stays
+  false, later audio is sent, and `finish` releases the key and stops the
+  session. The Companion event `Event::SiriEndpoint` (from
+  `companion::Client::events`) tells when the TV stopped listening. tvOS 27.3
+  also sends it right after a normal release, so one that comes before the
+  first audio of a hold is most likely from the hold before.
 
 Over Companion, keep the connection open until Siri has answered, for example
 for 20 s after `finish`. On tvOS 27.2.1, when the connection closed a few
 seconds after `finish`, Siri did not answer. Over MRP this was not tested.
 
 Over Companion on tvOS 27.2.1, when the TV stopped listening before
-`finish` (see `Siri::ended`), the dimmed Siri layer could stay on the screen
-after the answer, and no remote could navigate in the app for some minutes.
-Control Center still worked. Apple's Siri Remote does the same when it is held
-too long. To avoid it, call `finish` before the TV stops listening. Pressing
-Siri and then Back (`Key::Menu`) twice removed the Siri layer.
+`finish` (see `Event::SiriEndpoint`), the dimmed Siri layer could stay on the
+screen after the answer, and no remote could navigate in the app for some
+minutes. Control Center still worked. Apple's Siri Remote does the same when
+it is held too long. To avoid it, call `finish` before the TV stops listening.
+Pressing Siri and then Back (`Key::Menu`) twice removed the Siri layer.
 
 ## Features
 

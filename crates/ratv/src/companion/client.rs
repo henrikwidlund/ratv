@@ -154,14 +154,11 @@ struct Shared {
     siri_enabled: AtomicU8,
     /// Last [`Event::MediaControl`] flags with [`MEDIA_KNOWN`] set, or 0 if unknown.
     media_controls: AtomicU64,
-    /// Number of [`Event::SiriEndpoint`] requests from the device. A full
-    /// event channel can lose an event; a counter cannot.
-    siri_endpoints: AtomicU32,
     /// [`STOP_OWED`] or [`STOP_OWED_PTT`] while a [`Siri`](super::Siri) has
     /// queued `_siriStart` and no side has taken the `_siriStop` for it, else
     /// [`STOP_NOT_OWED`]. Only the side that swaps it to [`STOP_NOT_OWED`]
     /// may send `_siriStop`, so it is sent at most once for a session. That
-    /// side sends none after an endpoint or for a start that was not sent.
+    /// side sends none for a start that was not sent.
     siri_stop_owed: AtomicU8,
     /// Number of Siri sessions that a Menu key ended, see [`Client::button`].
     siri_stops: AtomicU32,
@@ -796,11 +793,6 @@ impl Client {
     /// Flag that is true while a [`Siri`](super::Siri) exists.
     pub(super) fn siri_active(&self) -> &AtomicBool {
         &self.inner.siri_active
-    }
-
-    /// Number of [`Event::SiriEndpoint`] requests from the device so far.
-    pub(super) fn siri_endpoints(&self) -> u32 {
-        self.inner.shared.siri_endpoints.load(Ordering::Acquire)
     }
 
     /// Number of Siri sessions that a Menu key ended so far.
@@ -2022,15 +2014,16 @@ fn dispatch(
         }
         Some(MessageType::Request) => {
             if let Some(event @ Event::SiriEndpoint) = Event::parse(&msg) {
-                // The iPhone replies with an empty response. Skips the outbox
-                // limit, as a release does.
+                // The iPhone remote has no handler for this request. The
+                // answer is the error of a missing handler. It skips the
+                // outbox limit, as a release does.
                 if let Some(xid) = msg.xid()
                     && let Err(err) = shared.outbox().push(&SiriEndpointReply, xid, true)
                 {
                     tracing::debug!(%err, "_siriEndpoint reply failed");
                 }
                 shared.wake.notify_one();
-                shared.siri_endpoints.fetch_add(1, Ordering::Release);
+                tracing::debug!(xid = ?msg.xid(), "Siri endpoint");
                 let _ = events.send(event);
             } else {
                 // Not answered. Debug, not trace: the device may wait for an answer.

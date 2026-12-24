@@ -31,7 +31,9 @@ What ratv sends for a Siri hold over Companion:
   optional request (`client.rs:552`).
 - `Client::last_power_state` (`client.rs:1147`) gives the last attention state; code 1 is
   `AttentionState::Asleep` (`message.rs:571`).
-- The task answers `_siriEndpoint` with an empty response and counts it (`client.rs:1736`).
+- The task answers `_siriEndpoint` with an empty response and counts it (`client.rs:1736`). A new
+  count after the first audio sets `Siri::ended` (`siri.rs:254`): later audio is dropped, and no
+  `_siriStop` is sent.
 - `AppleTv::start_siri` (`crates/ratv/src/apple_tv.rs:1602`) uses Companion first. `ratv::Siri`
   (`crates/ratv/src/siri.rs:17`) has `send`, `push_pcm`, `ended` and `finish`.
 - The fake Companion device logs each `_hidC` as (command, state)
@@ -54,7 +56,7 @@ What the iPhone remote sends, from a code read of iOS 27.3.1 (iPhone17,3, build 
 | 6 | `_pttEligible`, `_isVT` only when true, as boolean; both false on iOS | `ptt_flags` sends integers | Apple form (D4) |
 | 7 | `_siA` level from the microphone meter, 10^(dB/20), as 32-bit float | 1.0 as 64-bit float | D5 |
 | 8 | `_siA`: Opus, 16 kHz, mono, 320 frames per packet, 5 packets per event (buffer 0.1 s) | the same | no change |
-| 9 | No `_siriEndpoint` handler on iOS | answers, stops the audio | Open Question 1 |
+| 9 | No `_siriEndpoint` handler on iOS | answers, stops the audio | error answer, audio goes on (D9) |
 | 10 | Recording limit timer of 60 s; on iOS it only logs | no limit | no change |
 | 11 | Sends `FetchSiriStatus` | reads `_siriInfo` and `SiriStatus` | sent at connect (D8) |
 | 12 | No `_siriStart` when the attention state is 1; the key messages are still sent | no check | D6 |
@@ -67,7 +69,8 @@ Not read in the iOS code: the hop between processes from the remote UI to the co
 "asleep" comes from the Companion codes that ratv already uses.
 
 From the tvOS 27.3.1 code (rapportd, code read): `_hBtS` 0 is injected as key down and then key
-up. Not tested on a device.
+up. In the device test (see "Device test" under Migration Plan), the click alone showed nothing
+on the screen.
 
 ## Goals / Non-Goals
 
@@ -78,8 +81,9 @@ up. Not tested on a device.
 
 **Non-Goals:**
 - MRP Siri. The iPhone does not use MRP for Siri; `mrp::Siri` does not change.
-- A fix for the Siri AI report. It is not known what fixes it.
-- The answer to `_siriEndpoint` and the audio after it (Open Question 1).
+- A fix for the Siri AI report. The user reported on 2026-12-24 that the side button of the iPhone
+  remote also opens Siri in a text field when Siri AI is on, so the iPhone messages do not dictate
+  there either.
 - The push-to-talk session of tvOS (`_siriStartWhileRecording`, the sender ID option): off on iOS.
 - A recording limit: the limit timer of the iPhone sends nothing on iOS.
 
@@ -133,16 +137,17 @@ the key request is answered. Both skip the outbox size limit.
 - `Drop` queues the key up first and then `_siriStop`. `Siri::drop` drops the `ButtonHold` itself
   first, which queues the key up, and then queues `_siriStop`, because the fields of a value are
   dropped after the body of `drop`.
-- After the session ended (endpoint after audio, or Menu, D7): the key up is still sent, no
-  `_siriStop`. An `Error::Closed` of that key up is not returned by `finish`.
+- After a Menu key ended the session (D7): the key up is still sent, no `_siriStop`. An
+  `Error::Closed` of that key up is not returned by `finish`. An endpoint does not end the
+  session (D9): after it, the release is the key up and then `_siriStop`.
 - `finish` checks the start answer first (D3). With a start error it does not send the rest of
   the audio.
 - The result of `finish`, first match: (1) an error of the encoder or of an audio send: `finish`
   returns at once and `Drop` releases, as today (`siri.rs:214`, `siri.rs:217`); (2) the first
   error of a release message, except `Error::Closed` of the key up after the session ended;
-  (3) the start error (D3); (4) `Ok` when the session ended, also when `finish` sees it only at
-  the swap of D7 (it got 0 and did not send `_siriStop`); (5) `Error::SiriNoAudio` when no audio
-  was sent; (6) `Ok`.
+  (3) the start error (D3); (4) `Ok` when a Menu key ended the session, also when `finish` sees
+  it only at the swap of D7 (it got 0 and did not send `_siriStop`); (5) `Error::SiriNoAudio`
+  when no audio was sent; (6) `Ok`.
 - Which side sends `_siriStop` is decided by one flag, see D7.
 
 ### D3. The start does not wait for the answer
@@ -240,27 +245,26 @@ The iPhone ends its Siri session when Menu or Back is pressed. ratv has one comm
 
 - The shared state of the client gets one atomic value "stop owed": 0 (no), 1 (yes) or 2 (yes,
   with `ptt_flags`). `start_siri` sets it right after `_siriStart` was queued. When a `Siri` is
-  dropped, the value is 0 again. It also gets a counter
-  `siri_stops`, like `siri_endpoints` (`client.rs:159`).
+  dropped, the value is 0 again. It also gets a counter `siri_stops`, which a `Siri` reads to see
+  a Menu key that ended its session.
 - Only the side that takes the value with one atomic swap to 0, and gets 1 or 2, sends
   `_siriStop`. `Siri` takes it in `finish` and in `Drop`, right before it would send `_siriStop`.
-  It also takes it, and sends nothing, when it sees that the session ended by an endpoint, and
-  when it sees that the start was not sent. So `_siriStop` is sent at
-  most once for a session, also when Menu and `finish` run in two tasks.
+  It also takes it, and sends nothing, when it sees that the start was not sent. So `_siriStop`
+  is sent at most once for a session, also when Menu and `finish` run in two tasks.
 - `Client::button` (`client.rs:891`), which every key press of the client uses (`press`, `hold`,
   `button_down`, `double_tap`, and the key calls of `AppleTv` that use Companion), takes the value
   when the command is `Menu` and the state is `ButtonState::Down`. A Menu key up does nothing: the
   iPhone session is gone after the key down, and it is not known what the iPhone does for a Menu
   that was down before the hold. When the value was 1 or 2, it adds one to `siri_stops` and queues
   `_siriStop` with `queue_event(.., true)` before the key message.
-- `Siri` reads `siri_stops` where it reads `siri_endpoints`, in `ended` (`siri.rs:254`) and in
-  `check_ended` (`siri.rs:260`). A new value sets `ended` also before the first audio; the "audio
-  was sent" condition of the endpoint does not apply to it. Then the rules of an ended session
-  apply: later audio is dropped with `Ok`, the release sends only the key up, `finish` returns `Ok`.
+- `Siri` reads `siri_stops` in `ended` (`siri.rs:254`) and in `check_ended` (`siri.rs:260`). A
+  new value sets `ended`, also before the first audio. It is the only cause of `ended` (D9). Then
+  the rules of an ended session apply: later audio is dropped with `Ok`, the release sends only
+  the key up, `finish` returns `Ok`.
 - Only keys of the same Companion client count. A Menu over MRP does not end a Companion Siri.
-- `Siri` sees an endpoint or a start that was not sent only in its next call. A Menu key down
-  before that call still sends `_siriStop`. This is accepted: the device gets one `_siriStop`
-  for a session that it already ended or never saw.
+- `Siri` sees a start that was not sent only in its next call. A Menu key down before that call
+  still sends `_siriStop`. This is accepted: the device gets one `_siriStop` for a session that
+  it never saw.
 - `AppleTv::play_pause` can press Menu to leave the screensaver
   (`crates/ratv/src/apple_tv.rs:1153`). That press ends a Siri session too.
 
@@ -285,7 +289,45 @@ has its own time limit like the other optional requests.
 
 The form of the answer is not known from the code read. The device test (tasks.md) reads it
 from the message log that exists, in a build with `sensitive-logs` at `trace`. When the device
-shows another form, the reader and this file are updated in the same pull request.
+shows another form, the reader and this file are updated in the same pull request. Result of
+the device test: the answer has `deviceCapabilitiesV2` directly in its content, the first form
+that the reader tries.
+
+### D9. `_siriEndpoint` gets the answer of a missing handler
+
+The Apple TV sends the request `_siriEndpoint` when it stops listening. The iPhone remote has no
+handler for it (row 9). The maintainer decided on 2026-12-24 to do what the iPhone does, in all
+three parts:
+
+1. The answer. ratv answers with the error that Rapport gives for a request without a handler:
+   a response with the `_x` of the request, `_rT` 0, `_ec` 58822 (-6714 as an unsigned 16-bit
+   value), `_ed` "RPErrorDomain", an empty `_c`, and no `_em`. `SiriEndpointReply` keeps its name
+   and gets these three header fields. It has no `_i`: `message::encode` writes `_i` for
+   requests and events only, because the responses of the device have none (maintainer,
+   2026-12-24). It still skips the outbox size limit.
+2. The audio goes on. An endpoint does not end the session in the library. `Siri::ended` is true
+   only after a Menu key (D7). Audio given after an endpoint is sent as before it. The counter
+   `siri_endpoints` and the `endpoints` field of `Siri` are removed.
+3. `_siriStop` is always sent. `finish` and the drop send the key up and then `_siriStop` also
+   after an endpoint. The two cases without `_siriStop` stay: the start was not sent, or a Menu
+   key sent it.
+
+`Event::SiriEndpoint` still goes to the receivers of `Client::events`, so a caller can see that
+the device stopped listening.
+
+Evidence for the form of the answer: an Apple TV 4K (AppleTV18,1, tvOS 27.3, build 24K312)
+gave this answer to a request with an unknown name on 2026-12-24. The answer of the device had
+no `_i`. Assumed: the iPhone gives the same form, because it uses the same framework. Not read:
+the iOS code that writes these fields, and whether the iPhone registers interest for
+`_siriEndpoint`. ratv keeps its registration.
+
+Alternatives, not chosen by the maintainer (2026-12-24):
+
+- Keep the empty answer and the end of the session. It differs from the iPhone in all three
+  parts.
+- Only the error answer. The audio would still stop and `_siriStop` would not be sent.
+- The error answer and `_siriStop`, with the audio still stopped. The iPhone sends audio until
+  the release.
 
 ## Public API
 
@@ -328,6 +370,11 @@ siri.send(&packet).await?;             // a start error shows here
 siri.finish().await?;                  // key up, `_siriStop`
 ```
 
+Behavior changes without a new signature: `companion::Siri::ended` and `ratv::Siri::ended` are
+true only after a Menu key ended the session, not after an endpoint. `SiriEndpointReply` of
+`ratv-companion` encodes the error answer of D9, and `message::encode` writes no `_i` for a
+response.
+
 **BREAKING** for `ratv-companion`: `SiriAudio` gets a new public field, so code that builds it
 must set `gain`. `ratv` does not re-export `SiriAudio`. Not breaking for `ratv`: `ratv::Error` is
 `non_exhaustive` (`crates/ratv/src/error.rs:68`).
@@ -351,7 +398,7 @@ must set `gain`. `ratv` does not re-export `SiriAudio`. Not breaking for `ratv`:
 Failure Mode Analysis (Siri audio streaming, the connection, the public API, hot path):
 
 - [The `_hBtS` 0 click does something on the screen, for example with Siri AI] → Device test on
-  tvOS 27.3.1 before the merge; a pre-release of the driver for the reporting user. If it fails,
+  tvOS 27.3 before the merge; a pre-release of the driver for the reporting user. If it fails,
   the click is removed and this file is updated (ADR 0019).
 - [The process hop that was not read drops the button event that becomes the `_hBtS` 0 click, so the
   iPhone does not send it] → The same device test; the click is the only part that depends on it.
@@ -383,25 +430,62 @@ Failure Mode Analysis (Siri audio streaming, the connection, the public API, hot
   allocation tests stay.
 - [Attention state 1 is not "asleep" in the iPhone code] → The wire code is the same value that
   ratv maps to `Asleep`; the device test checks a Siri hold on a sleeping device.
-- [A device that is asleep wakes from the Siri key] → Not known. The device test notes what
-  happens; the iPhone sends the same.
+- [A device that is asleep wakes from the Siri key] → It does not: in the device test it stayed
+  asleep, and `start_siri` failed with `Error::SiriAsleep`.
+- [On tvOS 27.2.1, the dimmed Siri layer stayed on the screen when Siri was held past the end of
+  listening, also with Apple's Siri Remote. With D9 a caller that keeps sending after the
+  endpoint holds Siri longer] → The device test of D9 checked a hold that went on 5.6 s after
+  the endpoint on tvOS 27.3: no dimmed layer stayed. The rustdoc of `finish` keeps the advice to
+  release before the device stops listening, and names `Event::SiriEndpoint`.
+- [The error answer to `_siriEndpoint` makes tvOS log an error or act in another way than for the
+  empty answer] → It is what the iPhone remote gives. The same device test checks that Siri
+  still answers.
 
 ## Migration Plan
 
 Verification target: unit tests in `ratv-codec`, `ratv-companion` and `ratv`; tests against the
 fake Companion device in `crates/ratv/tests`; the allocation tests of the Siri send; a test with
-a real Apple TV (tvOS 27.3.1). Built with the feature sets of the project context; the Siri code
+a real Apple TV (tvOS 27.3). Built with the feature sets of the project context; the Siri code
 needs `companion`, `push_pcm` needs `opus`. Fuzz: no parser of device data changes, but the new
 public reader `siri_status_enabled` is called from the `companion` fuzz target.
 
 Rollback: revert the commit. No stored data changes.
 
+### Device test
+
+Run on 2026-12-24 with an Apple TV 4K (AppleTV18,1), tvOS 27.3 (build 24K312), Siri AI off,
+before D9 was built:
+
+- The `_hBtS` 0 click alone showed nothing on the screen.
+- A hold on the Home Screen with a spoken question got an answer, with `send` and with
+  `push_pcm`. The answer card stayed on the screen, as it does with Apple's Siri Remote.
+- With a text field in focus, the hold dictated into the field.
+- With `ptt_flags` on, Siri opened but gave no answer. The maintainer kept the option on
+  2026-12-24: it is off by default, it was not tested on a device with Siri AI, and its rustdoc
+  names this result.
+- Menu while held closed Siri, and `finish` returned `Ok`.
+- With the device asleep, `start_siri` failed with `Error::SiriAsleep`, and the device stayed
+  asleep.
+- The `FetchSiriStatus` answer has `deviceCapabilitiesV2` directly in its content, so
+  `siri_status_enabled` fits (D8).
+- In the holds on the Home Screen without `ptt_flags`, the device sent `_siriEndpoint` within
+  about 10 ms after `_siriStop`, and with a text field in focus about 20 ms after it. So the
+  endpoint came after the release in these runs.
+
+Run of D9 on the same day and device (tasks.md 5.9):
+
+- A hold on the Home Screen with `push_pcm` got an answer. The device sent `_siriEndpoint` about
+  7 ms after `_siriStop`, got the error answer, and still answered the question.
+- A hold with the question and then 6 s of silence: the device sent `_siriEndpoint` 2.7 s after
+  the start, during the audio. The library sent audio for 5.6 s more, then the key up and
+  `_siriStop`; all were answered without an error. Siri answered the question. The answer card
+  closed with Menu, the screen was not dimmed after it, and the remote could move on the Home
+  Screen.
+- With a text field in focus, the hold dictated into the field. The device sent `_siriEndpoint`
+  about 10 ms after the answer to `_siriStop`.
+
+Not tested: Siri AI on.
+
 ## Open Questions
 
-1. `_siriEndpoint` (row 9). The iPhone has no handler for it on iOS, so it most likely answers
-   with an error ("No receive request handler", code -6714), keeps sending audio until the
-   release, and always sends `_siriStop`. ratv answers with an empty response, stops the audio
-   and sends no `_siriStop` after it. To copy the iPhone, three things would change: the answer,
-   the audio after the endpoint, and the `_siriStop`. The current rules come from device tests
-   (tvOS 27.2.1, see the rustdoc of `Siri::finish`). The maintainer has to choose; until then
-   this change leaves the endpoint as it is. The exact fields of the error answer are not read.
+None.

@@ -10,8 +10,11 @@ only the Siri session, waits for the answer, and sends a fixed level. The mainta
 ([ADR 0044](../../../docs/adr/0044-companion-siri-follows-the-iphone-remote.md)).
 
 The work started with a user report: with the "Siri AI" setting on (US region, tvOS 27.3 and
-27.3.1), a Siri hold with a text field in focus opens Siri and does not dictate. It is not known
-if this change fixes that report. Only a device with Siri AI can show it.
+27.3.1), a Siri hold with a text field in focus opens Siri and does not dictate. This change is
+not expected to fix that report: the user reported on 2026-12-24 that the side button of the
+iPhone remote also opens Siri there, and that only the Siri Remote and the microphone key of the
+iPhone keyboard dictate. From the code read, that key most likely dictates on the phone and
+sends text. This change was not tested on a device with Siri AI.
 
 ## What Changes
 
@@ -31,22 +34,28 @@ Companion only. MRP Siri does not change.
 - A Menu key over the same Companion connection ends the Siri session: `_siriStop` is sent before
   the key.
 - The connect sends `FetchSiriStatus` and reads the Siri setting from its answer.
+- `_siriEndpoint`, the request that the device sends when it stops listening, gets the error
+  answer of a request without a handler, because the iPhone remote has no handler for it. An
+  endpoint does not end the Siri session in the library: `Siri::ended` stays false, audio given
+  after it is sent, and the release still sends `_siriStop`. `Event::SiriEndpoint` is still sent
+  to the receivers of `events()`.
 - New `ratv_companion::message::HidClick` (`_hBtS` 0), `FetchSiriStatus` and a reader for its
   answer; new `ratv_codec` OPACK writer for a 32-bit float.
-
-Not in this change, see Open Questions in design.md: the answer to `_siriEndpoint`. The iPhone has
-no handler for it. ratv answers it and stops the audio.
 
 - **BREAKING** (`ratv-companion` only): `SiriAudio` gets the public field `gain`.
 
 Not a breaking change of the public API of `ratv`. The behavior of `start_siri` changes: a start
-error comes later.
+error comes later. The behavior of `Siri::ended` changes: it is true only after a Menu key, not
+when the device stops listening.
 
-Protocol messages: Companion `_hidC`, `_siriStart`, `_siriStop`, `_siA`, `FetchSiriStatus`, the
-`SystemStatus` and `TVSystemStatus` events and `FetchAttentionState` (the attention state). Source:
+Protocol messages: Companion `_hidC`, `_siriStart`, `_siriStop`, `_siA`, `_siriEndpoint`,
+`FetchSiriStatus`, the `SystemStatus` and `TVSystemStatus` events and `FetchAttentionState` (the
+attention state). Source:
 a code read of iOS 27.3.1 (iPhone17,3, build 24C101: TVRemoteUI, TVRemoteCore, Rapport) and tvOS
-27.3.1 (AppleTV18,1, build 24K330: rapportd, PineBoard). It must be checked on a real Apple TV with
-tvOS 27.3.1; tasks.md has the test.
+27.3.1 (AppleTV18,1, build 24K330: rapportd, PineBoard). The form of the error answer to
+`_siriEndpoint` comes from the answer of an Apple TV with tvOS 27.3 to an unknown request. The
+change was tested on a real Apple TV with tvOS 27.3, the endpoint rules included (design.md,
+"Device test").
 
 No new dependencies.
 
@@ -57,8 +66,10 @@ No new dependencies.
 ### Modified Capabilities
 
 - `siri-voice-input`: the Companion start and release hold the Siri key; the start does not wait;
-  number types; the level of each audio event; no Siri while asleep; Menu ends the session.
-- `companion-connection`: the connect also sends `FetchSiriStatus`.
+  number types; the level of each audio event; no Siri while asleep; Menu ends the session; the
+  endpoint gets an error answer and does not end the session.
+- `companion-connection`: the connect also sends `FetchSiriStatus`; a response of the library has
+  no `_i`.
 - `device-services`: `siri_enabled` reads the answer to `FetchSiriStatus` first.
 - `error-model`: new `Error::SiriAsleep`.
 - `wire-codecs`: the OPACK encoder writes 32-bit floats.

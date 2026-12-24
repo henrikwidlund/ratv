@@ -189,7 +189,7 @@ fn int_key<'v>(v: &'v Value<'_>, key: i64) -> Option<&'v Value<'v>> {
         .map(|(_, v)| v)
 }
 
-/// The `_siriEndpoint` request that the device sends to end a Siri session.
+/// The `_siriEndpoint` request that the device sends when it stops listening.
 fn siri_endpoint_request() -> Vec<u8> {
     let mut ev = Vec::new();
     Encoder::new(&mut ev).dict(4, |e| {
@@ -596,7 +596,9 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
         assert_eq!(frame.ty, FrameType::E_OPACK);
         let msg = Message::decode(&frame.payload).unwrap();
         let xid = msg.xid().unwrap();
-        let id = msg.id().unwrap().to_owned();
+        // A response has no `_i`. The only response of the client is the answer to
+        // `_siriEndpoint`.
+        let id = msg.id().unwrap_or("").to_owned();
         let int = |k: &str| msg.field(k).and_then(Value::as_i64);
         let status = log.lock().unwrap().status_event.take();
         if let Some(state) = status {
@@ -795,9 +797,22 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                 log.siri_levels.push(level);
                 end.then(siri_endpoint_request)
             }
-            "_siriEndpoint" => {
+            "" => {
+                // The answer to `_siriEndpoint`: the error answer of a request that has no
+                // handler.
                 assert_eq!(msg.kind(), Some(MessageType::Response));
+                assert_eq!(msg.value().get("_i"), None);
                 assert_eq!(xid, 2);
+                let header = |key: &str| msg.value().get(key);
+                assert_eq!(header("_rT"), Some(&Value::Int(0)));
+                assert_eq!(header("_ec"), Some(&Value::Int(58_822)));
+                assert_eq!(
+                    header("_ed").and_then(Value::as_str),
+                    Some("RPErrorDomain")
+                );
+                assert_eq!(header("_em"), None);
+                let content = msg.content().and_then(Value::as_dict);
+                assert_eq!(content.map(<[_]>::len), Some(0));
                 log.lock().unwrap().siri.push("endpoint reply".into());
                 None
             }

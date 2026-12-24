@@ -2,7 +2,8 @@
 //!
 //! Every message is an OPACK dictionary:
 //! `_i` identifier, `_x` transaction id, `_t` [`MessageType`], `_c` content.
-//! Responses use the `_x` of their request. Errors use `_ec`, `_ed` and `_em`.
+//! Responses use the `_x` of their request and have no `_i`. Errors use `_ec`, `_ed` and, in
+//! some answers, `_em`.
 
 use ratv_codec::bplist;
 use ratv_codec::opack::{self, Encoder, Value};
@@ -26,7 +27,7 @@ pub enum MessageType {
 
 /// A message that can be sent to the device.
 pub trait Outgoing {
-    /// Message identifier (`_i`).
+    /// Message identifier (`_i`). Not written for a [`MessageType::Response`].
     const ID: &str;
     /// Message type.
     const TYPE: MessageType = MessageType::Request;
@@ -42,7 +43,7 @@ pub trait Outgoing {
         0
     }
 
-    /// Writes more fields next to `_i`, `_x`, `_t` and `_c`.
+    /// Writes more fields next to `_x`, `_t`, `_c` and, if written, `_i`.
     /// Must write [`header_len`](Self::header_len) key/value pairs.
     ///
     /// # Panics
@@ -51,9 +52,13 @@ pub trait Outgoing {
 }
 
 /// Encodes `msg` with transaction id `xid` and appends it to `out`.
+/// A response gets no `_i`, as the responses of the device have none.
 pub fn encode<M: Outgoing>(msg: &M, xid: u32, out: &mut Vec<u8>) {
-    Encoder::new(out).dict(4 + msg.header_len(), |e| {
-        e.str("_i").str(M::ID);
+    let id = !matches!(M::TYPE, MessageType::Response);
+    Encoder::new(out).dict(3 + usize::from(id) + msg.header_len(), |e| {
+        if id {
+            e.str("_i").str(M::ID);
+        }
         e.str("_x").int(xid.into());
         e.str("_t").int(M::TYPE as i64);
         e.str("_c");
@@ -698,7 +703,8 @@ pub mod event {
     pub const NOW_PLAYING_INFO: &str = "NowPlayingInfo";
     /// Siri info, as in the `_systemInfo` response. Sent without registering interest.
     pub const SIRI_STATUS: &str = "SiriStatus";
-    /// Siri stopped recording. Sent as a request; reply with [`SiriEndpointReply`](super::SiriEndpointReply).
+    /// Siri stopped listening. Sent as a request; answer with
+    /// [`SiriEndpointReply`](super::SiriEndpointReply).
     pub const SIRI_ENDPOINT: &str = "_siriEndpoint";
 }
 
@@ -950,7 +956,12 @@ impl Outgoing for SiriAudio<'_> {
     }
 }
 
-/// Empty reply to [`Event::SiriEndpoint`]. Use the xid of the request.
+/// Answer to [`Event::SiriEndpoint`]: the error of a request that has no
+/// handler. Use the xid of the request.
+///
+/// The iPhone remote has no handler for the request. The answer has `_ec`
+/// 58822 (-6714 as an unsigned 16-bit value), `_ed` `RPErrorDomain`, `_rT` 0
+/// and an empty content, as tvOS answers an unknown request.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SiriEndpointReply;
 
@@ -960,6 +971,16 @@ impl Outgoing for SiriEndpointReply {
 
     fn content(&self, e: &mut Encoder<'_>) {
         empty(e);
+    }
+
+    fn header_len(&self) -> usize {
+        3
+    }
+
+    fn header(&self, e: &mut Encoder<'_>) {
+        e.str("_rT").int(0);
+        e.str("_ec").int(58_822);
+        e.str("_ed").str("RPErrorDomain");
     }
 }
 
@@ -988,8 +1009,9 @@ pub enum Event {
         /// True if Siri is on in the device settings.
         enabled: bool,
     },
-    /// Siri stopped recording. The iPhone then stops sending audio.
-    /// Sent as a request; reply with [`SiriEndpointReply`].
+    /// Siri stopped listening. Sent as a request; answer with
+    /// [`SiriEndpointReply`]. The iPhone remote has no handler for it and
+    /// keeps sending audio until the release.
     SiriEndpoint,
 }
 
@@ -1572,7 +1594,24 @@ mod tests {
         encode(&SiriEndpointReply, 9, &mut raw);
         let reply = Message::decode(&raw).unwrap();
         assert_eq!(reply.kind(), Some(MessageType::Response));
-        assert_eq!(reply.xid(), Some(9));
+        assert_eq!((reply.xid(), reply.id()), (Some(9), None));
+        // The error of a request without a handler.
+        assert_eq!(reply.value().get("_rT"), Some(&Value::Int(0)));
+        assert_eq!(reply.value().get("_ec"), Some(&Value::Int(58_822)));
+        assert_eq!(
+            reply.value().get("_ed"),
+            Some(&Value::Str("RPErrorDomain".into()))
+        );
+        assert_eq!(reply.value().get("_em"), None);
+        assert_eq!(reply.content().and_then(Value::as_dict), Some(&[][..]));
+        assert_eq!(
+            reply.error(),
+            Some(Error::Device {
+                code: 58_822,
+                domain: "RPErrorDomain".into(),
+                message: String::new(),
+            })
+        );
         let mut raw = Vec::new();
         Encoder::new(&mut raw).dict(4, |e| {
             e.str("_i").str("_siriEndpoint");

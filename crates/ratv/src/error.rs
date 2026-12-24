@@ -152,8 +152,8 @@ pub enum Error {
     /// The request was not written to the network in time, for example
     /// because the device does not read. It was removed, so it is not sent.
     /// The Companion release of `press`, `hold`, `ButtonHold`, `KeyHold` and
-    /// `Siri::finish` is queued again, see [`Error::is_not_sent`]. After the
-    /// Siri session ended, that is only the Siri key up, not `_siriStop`.
+    /// `Siri::finish` is queued again, see [`Error::is_not_sent`]. After a Menu
+    /// key ended the Siri session, that is only the Siri key up, not `_siriStop`.
     /// Over Companion, `Siri::send`, `push_pcm` and `finish` also return it
     /// when `_siriStart` was not sent in time; then no `_siriStop` is sent.
     #[error("{0} was not sent in time")]
@@ -594,8 +594,7 @@ impl Error {
     /// still sent later, without a time limit, unless the connection closes
     /// first. So the device does not keep the button or Siri held. The
     /// Companion Siri release is the Siri key up and then `_siriStop`. After
-    /// the Siri session ended (the device stopped recording and audio was
-    /// sent, or a Menu key ended it), only the key up is sent later, not
+    /// a Menu key ended the Siri session, only the key up is sent later, not
     /// `_siriStop`: the session is over on the device.
     ///
     /// Companion `start_siri` sends the Siri key and then `_siriStart`. When

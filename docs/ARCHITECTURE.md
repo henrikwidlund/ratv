@@ -75,7 +75,8 @@ in the README.
     the `_siriStop` that a Companion Menu press sends while Siri is held
   - the Companion session stop request of `close` and of the drop of the
     last clone
-  - the Companion reply to `_siriEndpoint`
+  - the Companion answer to `_siriEndpoint`, which is the error of a
+    request without a handler, as tvOS gives it
 - A request that is still in the outbox at its time limit is removed and
   fails with `Error::SendTimeout`. A request that left the outbox and gets no
   answer within `timeout` fails with `Error::NoAnswer`. The connection stays

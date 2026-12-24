@@ -97,6 +97,24 @@ return `Ok`, and `finish` SHALL send the key release.
 - **WHEN** Menu ended the session and the caller calls `finish`
 - **THEN** the device gets `_hidC` 10 with `_hBtS` 2 and no `_siriStop`, and `finish` returns `Ok`
 
+### Requirement: An endpoint does not end the Companion session
+Over Companion, an endpoint from the device SHALL NOT end the session of a `Siri`, before or
+after the first audio: `ended` SHALL NOT become true from an endpoint, audio given after the
+endpoint SHALL be sent, and `finish` and the drop SHALL send the Siri key up and then
+`_siriStop`. Over MRP, `ended` SHALL always be false.
+
+#### Scenario: Audio after the endpoint
+- **WHEN** the device sends an endpoint after audio was sent, and the caller sends 5 more packets and calls `finish`
+- **THEN** `ended` is false, the device gets the 5 packets, `_hidC` 10 with `_hBtS` 2 and `_siriStop`, and `finish` returns `Ok`
+
+#### Scenario: Endpoint before the first audio
+- **WHEN** the device sends an endpoint before any audio of a `Siri` is sent
+- **THEN** `ended` is false and the audio is sent
+
+#### Scenario: Connection closed after an endpoint
+- **WHEN** the device sent an endpoint, the connection is closed, and the caller calls `finish`
+- **THEN** `finish` fails with `Error::Closed`
+
 ## MODIFIED Requirements
 
 ### Requirement: Companion start message
@@ -127,7 +145,7 @@ SHALL NOT be sent, and Siri SHALL be released.
 ### Requirement: A finish that fails still releases Siri
 When `finish` fails before it sends the release, for example with `Error::SiriNotRecording` over
 MRP or with a send error of the audio, Siri SHALL be released as when a `Siri` is dropped. Over
-Companion, after the device ended the session (see `ended`), no `_siriStop` SHALL be sent; the
+Companion, after a Menu key ended the session (see `ended`), no `_siriStop` SHALL be sent; the
 Siri key up SHALL still be sent.
 
 #### Scenario: MRP device does not record
@@ -138,8 +156,8 @@ Siri key up SHALL still be sent.
 When a message of the Companion release of `finish` fails with `Error::SendTimeout`, the library
 SHALL queue that message again and send it later without a time limit, so the device does not
 keep Siri held. The release messages after it SHALL still be sent. A message SHALL NOT be queued
-again when the connection closes first. `_siriStop` SHALL NOT be sent when the session ended
-before (see `ended`).
+again when the connection closes first. `_siriStop` SHALL NOT be sent when a Menu key ended the
+session before (see `ended`).
 
 #### Scenario: Device does not read
 - **WHEN** the device stops reading and the release of `finish` fails with `Error::SendTimeout`
@@ -149,34 +167,50 @@ before (see `ended`).
 When a `Siri` is dropped without `finish`, or after a `finish` that failed before the release was
 sent, the library SHALL queue the release, skipping the outbox size limit. It SHALL NOT queue a
 message of the release that was already sent, the Siri key up when the key press was not sent, or
-`_siriStop` when the start was not sent or the session ended before (see `ended`). The next
-`start_siri` on that connection SHALL then work.
+`_siriStop` when the start was not sent or a Menu key ended the session before (see `ended`). The
+next `start_siri` on that connection SHALL then work.
 
 #### Scenario: Dropped while held
 - **WHEN** a caller drops a `Siri` after the start
 - **THEN** the device gets the release
 
-#### Scenario: Dropped after the device ended the session
+#### Scenario: Dropped after an endpoint
 - **WHEN** the device sent an endpoint after audio was sent and the caller drops the `Siri`
+- **THEN** the device gets `_hidC` 10 with `_hBtS` 2 and then `_siriStop`
+
+#### Scenario: Dropped after a Menu key
+- **WHEN** a Menu key ended the session and the caller drops the `Siri`
 - **THEN** the device gets `_hidC` 10 with `_hBtS` 2 and no `_siriStop`
 
-### Requirement: The endpoint after audio ends the session
-Over Companion, `Siri::ended` SHALL become true when the device sends an endpoint after the first
-audio was sent. Audio given after that SHALL NOT be sent and the call SHALL return `Ok`. `finish`
-SHALL then send the Siri key up and no `_siriStop`, and SHALL NOT fail with `Error::Closed`. Over
-MRP, `ended` SHALL always be false. With push-to-talk, tvOS 26 stops recording only after `finish`.
+### Requirement: The device endpoint is answered
+When the device sends the Companion `_siriEndpoint` request, the library SHALL answer it with the
+error response of a request without a handler, as the iPhone remote has none: the same `_x`
+(transaction id), `_rT` 0, `_ec` 58822, `_ed` "RPErrorDomain", an empty content, no `_em` and no
+`_i`. The answer SHALL skip the outbox size limit. The library SHALL send `Event::SiriEndpoint`
+to the receivers of `events()`.
 
-#### Scenario: Device stops listening
-- **WHEN** the device sends an endpoint after audio was sent, and the caller calls `finish`
-- **THEN** `finish` returns `Ok`, the device gets `_hidC` 10 with `_hBtS` 2, and no `_siriStop` is sent
+#### Scenario: Endpoint request
+- **WHEN** the device sends `_siriEndpoint`
+- **THEN** it gets a response with the `_x` of its request, `_ec` 58822 and `_ed` "RPErrorDomain", and the receivers of `events()` get `Event::SiriEndpoint`
+
+### Requirement: The docs give the guidance for a Siri answer over Companion
+The documentation of `Siri::finish` SHALL tell callers to keep the Companion connection open
+until Siri has answered, for example for 20 s after `finish`, and to call `finish` before the
+device stops listening, because on tvOS 27.2.1 the Siri layer could stay on screen and block
+navigation for some minutes. It SHALL name `Event::SiriEndpoint` as the sign that the device
+stopped listening.
+
+#### Scenario: Developer ends a Siri request
+- **WHEN** a developer reads the docs of `Siri::finish`
+- **THEN** the docs say to keep the connection open for about 20 s and to call `finish` before the device stops listening, and they name `Event::SiriEndpoint`
 
 ### Requirement: finish without audio fails with SiriNoAudio
 When no audio was sent, `finish` SHALL still release Siri and then fail with
 `Error::SiriNoAudio`, except over MRP after a send gave up (see "MRP finish keeps the
 not-recording error of a send"). If the release fails, it SHALL fail with the error of the release.
-Over Companion, a start error SHALL come before `Error::SiriNoAudio`, and when the session ended
-before (see `ended`), `finish` SHALL return `Ok` if the release works and there is no start
-error.
+Over Companion, a start error SHALL come before `Error::SiriNoAudio`, and when a Menu key ended
+the session before (see `ended`), `finish` SHALL return `Ok` if the release works and there is no
+start error.
 
 #### Scenario: No audio given
 - **WHEN** a caller calls `finish` without sending audio
@@ -189,14 +223,24 @@ error.
 ### Requirement: A closed connection gives Closed
 `start_siri` on a closed connection SHALL fail with `Error::Closed`, not with an error from the
 last value of the connection. `Siri::send` and `push_pcm` on a closed connection SHALL fail with
-`Error::Closed`, also when the answer to the start has not come, unless the Companion session
-ended before (see `ended`). `Siri::finish` on a closed connection SHALL fail with `Error::Closed`,
-unless the Companion session ended before.
+`Error::Closed`, also when the answer to the start has not come, unless a Menu key ended the
+Companion session before (see `ended`). `Siri::finish` on a closed connection SHALL fail with
+`Error::Closed`, unless a Menu key ended the Companion session before.
 
 #### Scenario: Siri kept over a close
 - **WHEN** a `Siri` exists, the connection is closed, and `send` is called
 - **THEN** `send` fails with `Error::Closed`
 
 #### Scenario: Finish after a close
-- **WHEN** a `Siri` exists, the session did not end, the connection is closed, and `finish` is called
+- **WHEN** a `Siri` exists, no Menu key ended the session, the connection is closed, and `finish` is called
 - **THEN** `finish` fails with `Error::Closed`
+
+## REMOVED Requirements
+
+### Requirement: The endpoint after audio ends the session
+**Reason**: The iPhone remote has no handler for `_siriEndpoint` and sends audio until the release. The library does the same (design.md D9).
+**Migration**: `Siri::ended` is true only after a Menu key. A caller that used it to see that the device stopped listening reads `Event::SiriEndpoint` from `events()`. See "An endpoint does not end the Companion session".
+
+### Requirement: An endpoint before the first audio belongs to an earlier session
+**Reason**: No endpoint ends a session, so a late endpoint of an earlier session needs no rule.
+**Migration**: None. See "An endpoint does not end the Companion session".

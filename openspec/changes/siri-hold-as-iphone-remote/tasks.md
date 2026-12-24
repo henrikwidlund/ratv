@@ -1,7 +1,9 @@
 # Tasks
 
-Phase 2 depends on phase 1 (2.4 needs 1.1). Phase 3 depends on phase 2. Phase 4 is last. The
-phases touch different crates, but they cannot run in parallel.
+Phase 2 depends on phase 1 (2.4 needs 1.1). Phase 3 depends on phase 2. Phase 4 follows phase 3.
+Phase 5 is last: it was decided after the device test of 4.4, and it replaces the endpoint rules
+of 3.9 and 3.10 (design.md D9). The phases touch different crates, but they cannot run in
+parallel.
 
 Each code task of phase 3 is followed by its tests. The tests use the fake Companion device in
 `crates/ratv/tests/support/companion_device.rs`, which is reviewed like library code.
@@ -45,6 +47,18 @@ Each code task of phase 3 is followed by its tests. The tests use the fake Compa
 - [x] 4.1 `README.md` and `crates/ratv/README.md` "Siri": the key hold, the late start error, `set_gain`, `SiriAsleep`, the Menu rule; `docs/ARCHITECTURE.md` where it names the Siri messages
 - [x] 4.2 `CHANGELOG.md` entries under Unreleased: the `SiriAudio` field marked **BREAKING** for `ratv-companion`; the late start error; the Siri key messages around the session; the float types of `_siriStart` and the level; the wire form of `ptt_flags`; `FetchSiriStatus` at connect; the Menu rule; `set_gain`; `SiriAsleep`; `Encoder::float32`
 - [x] 4.3 Run the verification lines of the project context
-- [ ] 4.4 Test with a real Apple TV (tvOS 27.3.1), ask the maintainer before each run: (a) Home Screen: a Siri hold with a spoken question gets an answer, with `send` and with `push_pcm`; no stuck Siri layer; the `_hBtS` 0 click shows nothing by itself; (b) a text field in focus: the hold dictates as before (Siri AI off); (c) `ptt_flags` on and off; (d) Menu while held; (e) the device asleep: note if it wakes; (f) in a build with `sensitive-logs` at `trace`, read the `FetchSiriStatus` answer in the message log and check that the reader fits it; name the model and tvOS version in the pull request
+- [x] 4.4 Test with a real Apple TV (tvOS 27.3), ask the maintainer before each run: (a) Home Screen: a Siri hold with a spoken question gets an answer, with `send` and with `push_pcm`; no stuck Siri layer; the `_hBtS` 0 click shows nothing by itself; (b) a text field in focus: the hold dictates as before (Siri AI off); (c) `ptt_flags` on and off; (d) Menu while held; (e) the device asleep: note if it wakes; (f) in a build with `sensitive-logs` at `trace`, read the `FetchSiriStatus` answer in the message log and check that the reader fits it; name the model and tvOS version in the pull request
 - [ ] 4.5 The pull request names the user report (Siri AI, tvOS 27.3 and 27.3.1) and says that this change was not tested with Siri AI on
 - [x] 4.6 `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate siri-hold-as-iphone-remote --strict --no-interactive` passes
+
+## 5. `_siriEndpoint` as the iPhone remote
+
+- [x] 5.1 `crates/ratv-companion/src/message.rs`: `SiriEndpointReply` writes the header fields `_rT` 0, `_ec` 58822 and `_ed` "RPErrorDomain", and `encode` writes no `_i` for a response (design.md D9); update its rustdoc and the rustdoc of `Event::SiriEndpoint`; unit test: the encoded reply decodes to a response with these fields, an empty content and no `_em`, and `Message::error` gives `Error::Device` with code 58822
+- [x] 5.2 `client.rs`: remove the counter `siri_endpoints` and its reader; the task still answers the request, skipping the outbox size limit, and still sends `Event::SiriEndpoint`
+- [x] 5.3 `siri.rs`: remove the `endpoints` field; `ended` and `check_ended` read only `siri_stops`; `finish` and `Drop` send the key up and then `_siriStop` after an endpoint
+- [x] 5.4 Fake device: the arm for a message without `_i` (the `_siriEndpoint` answer) checks the error form of the answer (`_rT` 0, `_ec` 58822, `_ed` "RPErrorDomain", no `_em`, no `_i`, empty content)
+- [x] 5.5 Tests in `crates/ratv/tests/companion.rs`: endpoint after audio (`ended` stays false, the audio after it is sent, `finish` sends the key up and `_siriStop` and returns `Ok`, other subscribers get `Event::SiriEndpoint`, the next session works); endpoint before audio and while packets are kept (no effect); dropped after an endpoint (key up, then `_siriStop`); Menu after an endpoint (one `_siriStop`, before the Menu key, `finish` sends only the key up); a connection closed after a Menu key ended the session (`send` and `finish` return `Ok`); a connection closed after an endpoint (`send`, `push_pcm` and `finish` fail with `Error::Closed`)
+- [x] 5.6 Rustdoc: `companion::Siri` and its `send`, `push_pcm`, `finish` and `ended`, `Client::start_siri`, `ratv::Siri` and its `send`, `finish` and `ended`, `Error::SendTimeout`, `Error::is_not_sent`; `README.md` "Siri"; `docs/ARCHITECTURE.md` (the answer to `_siriEndpoint`)
+- [x] 5.7 `CHANGELOG.md` entry under Unreleased: the error answer, the session that goes on after an endpoint, `Event::SiriEndpoint`
+- [x] 5.8 Run the checks of the touched crates (fmt, the comment wrap check, clippy, the tests) and `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate siri-hold-as-iphone-remote --strict --no-interactive`
+- [x] 5.9 Test with a real Apple TV (tvOS 27.3), ask the maintainer before each run: a normal hold still gets an answer; a hold that goes on some seconds after the question (the endpoint comes during the audio) gets an answer, the device gets the audio after the endpoint and `_siriStop`, and no dimmed Siri layer stays; a text field in focus still dictates

@@ -213,12 +213,20 @@ First release, version 0.1.0.
     `push_pcm`. For packets from `send` it is 1.0, or the value of
     `set_gain` on `Siri` and `companion::Siri`.
   - `companion::SiriOptions::ptt_flags` sends `_pttEligible` as boolean
-    true and no `_isVT`, as tvOS does.
+    true and no `_isVT`, as tvOS does. On tvOS 27.3 with Siri AI off,
+    Siri opens with this option but gives no answer.
   - When Companion reported that the device is asleep, `start_siri` clicks,
     presses and releases the Siri key, sends no `_siriStart`, and fails
     with `Error::SiriAsleep`. `AppleTv::start_siri` does not use MRP then.
   - A Menu key press while Siri is held sends `_siriStop` first. `ended`
     is then true, and `finish` sends only the key up.
+  - `_siriEndpoint` gets the error answer of a request without a handler
+    (`_ec` 58822 in `RPErrorDomain`, no `_i`), because the iPhone remote
+    has no handler for it. An endpoint does not end the session: `ended`
+    is true only after a Menu press, audio given after the endpoint is
+    sent, and `finish` and the drop still send `_siriStop`.
+    `Event::SiriEndpoint` of `companion::Client::events` tells when the
+    device stopped listening.
   - The connect sends `FetchSiriStatus`. Its answer sets `siri_enabled`
     when it can be read, else the system information does.
 - Over MRP, after `send` or `push_pcm` failed with
@@ -313,6 +321,8 @@ First release, version 0.1.0.
 
 - **BREAKING** (`ratv-companion`): `message::SiriAudio` has the public
   field `gain`, the level of the event, sent as a 32-bit float.
+- `ratv_companion::message::encode` writes no `_i` for a response, as the
+  responses of the device have none.
 - `ratv_companion::message`: `HidClick` (a `_hidC` click, `_hBtS` 0),
   `FetchSiriStatus` and the reader `siri_status_enabled`.
 - `ratv_codec::opack::Encoder::float32` writes a 32-bit float.

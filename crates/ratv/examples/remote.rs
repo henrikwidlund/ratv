@@ -183,7 +183,7 @@ async fn ask_siri(tv: &AppleTv, path: &str) -> Result<(), Box<dyn std::error::Er
     for packet in packets {
         tick.tick().await;
         if siri.ended() {
-            println!("the TV stopped recording");
+            println!("the Siri session ended");
             break;
         }
         siri.send(packet).await?;
@@ -225,7 +225,7 @@ async fn ask_siri_pcm(
     for chunk in samples.chunks(1600) {
         tick.tick().await;
         if siri.ended() {
-            println!("the TV stopped recording");
+            println!("the Siri session ended");
             break;
         }
         siri.push_pcm(chunk).await?;
