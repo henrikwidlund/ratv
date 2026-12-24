@@ -200,6 +200,27 @@ First release, version 0.1.0.
 - `ended` of `Siri` and `companion::Siri` takes `&self`. `Debug` of
   `Siri`, `companion::Siri` and `mrp::Siri` shows counts and flags, not
   the audio.
+- Over Companion, Siri follows the iPhone remote:
+  - `start_siri` sends a click and a press of the Siri key before
+    `_siriStart`. `finish` and the drop of `Siri` send the key up, then
+    `_siriStop`.
+  - `start_siri` does not wait for the answer to `_siriStart`. An error
+    answer, or no answer within the timeout, fails the next `send`,
+    `push_pcm` or `finish` with that error; Siri is still released.
+  - `_siriStart` and `_siriStop` send `_vtDurMs` and `_vtTwoShotSec` as
+    64-bit floats, and each audio event sends its level as a 32-bit float.
+  - The level of an audio event is measured from the samples of
+    `push_pcm`. For packets from `send` it is 1.0, or the value of
+    `set_gain` on `Siri` and `companion::Siri`.
+  - `companion::SiriOptions::ptt_flags` sends `_pttEligible` as boolean
+    true and no `_isVT`, as tvOS does.
+  - When Companion reported that the device is asleep, `start_siri` clicks,
+    presses and releases the Siri key, sends no `_siriStart`, and fails
+    with `Error::SiriAsleep`. `AppleTv::start_siri` does not use MRP then.
+  - A Menu key press while Siri is held sends `_siriStop` first. `ended`
+    is then true, and `finish` sends only the key up.
+  - The connect sends `FetchSiriStatus`. Its answer sets `siri_enabled`
+    when it can be read, else the system information does.
 - Over MRP, after `send` or `push_pcm` failed with
   `Error::SiriNotRecording`, `finish` also fails with it when no audio was
   kept or sent after that. That give-up also drops the samples of a
@@ -290,6 +311,11 @@ First release, version 0.1.0.
 
 **Protocol crates**
 
+- **BREAKING** (`ratv-companion`): `message::SiriAudio` has the public
+  field `gain`, the level of the event, sent as a 32-bit float.
+- `ratv_companion::message`: `HidClick` (a `_hidC` click, `_hBtS` 0),
+  `FetchSiriStatus` and the reader `siri_status_enabled`.
+- `ratv_codec::opack::Encoder::float32` writes a 32-bit float.
 - `ratv_codec::time`: `cocoa_time` and `system_time` convert between a
   `SystemTime` and Apple time (seconds since 2001-01-01). `ratv_mrp` gives
   both under the same names.

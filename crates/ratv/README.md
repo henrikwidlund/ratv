@@ -298,6 +298,24 @@ open (see [Notes about the Apple TV](#notes-about-the-apple-tv)). With
 feature `opus`, send 16-bit, 16 kHz, mono PCM in chunks of any size with
 `push_pcm` instead. `Siri` can move to another task.
 
+Over Companion, ratv sends what the iPhone remote sends:
+
+- `start_siri` clicks and presses the Siri key and starts the Siri session.
+  `finish` and the drop of `Siri` release the key and stop the session.
+- `start_siri` does not wait for the answer to the session start. If the TV
+  refuses the start or does not answer, the next `send`, `push_pcm` or
+  `finish` fails with that error, and Siri is still released.
+- Each audio event has a level from 0.0 to 1.0. `push_pcm` measures it from
+  the samples. For packets from `send`, it is 1.0, or the value of
+  `set_gain`.
+- When Companion reported that the TV is asleep, `start_siri` only clicks,
+  presses and releases the Siri key, and fails with `Error::SiriAsleep`. It
+  does not use MRP then. Wake the TV, wait until `last_power_state` is
+  awake, and start again.
+- A Menu press (`Key::Menu`, also from `play_pause` on the screensaver)
+  while Siri is held stops the Siri session first. `Siri::ended` is then
+  true, later audio is not sent, and `finish` only releases the key.
+
 Over Companion, keep the connection open until Siri has answered, for example
 for 20 s after `finish`. On tvOS 27.2.1, when the connection closed a few
 seconds after `finish`, Siri did not answer. Over MRP this was not tested.

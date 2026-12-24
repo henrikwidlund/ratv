@@ -367,6 +367,16 @@ impl<'b> Encoder<'b> {
         self
     }
 
+    /// Writes a 32-bit float. The decoder reads it as [`Value::Float`].
+    pub fn float32(&mut self, v: f32) -> &mut Self {
+        self.count();
+        let start = self.out.len();
+        self.out.push(0x35);
+        self.out.extend_from_slice(&v.to_le_bytes());
+        self.track(start);
+        self
+    }
+
     /// Writes an absolute time in seconds since 2001-01-01 UTC.
     pub fn date(&mut self, v: f64) -> &mut Self {
         self.count();
@@ -1091,6 +1101,34 @@ mod tests {
         d.value(0).unwrap();
         assert_eq!(d.objects.len(), 1);
         assert_eq!(d.objects.get(0).unwrap().1, Some(text.as_str()));
+    }
+
+    #[test]
+    fn float32() {
+        let mut out = Vec::new();
+        Encoder::new(&mut out).float32(0.25);
+        assert_eq!(out, hex("350000803e"));
+        assert_eq!(decode(&out).unwrap(), Value::Float(0.25));
+
+        // The second equal value is a reference. The float is index 0 of the
+        // object table, so the repeated string is index 1.
+        let mut out = Vec::new();
+        Encoder::new(&mut out).array(4, |e| {
+            e.float32(0.25).str("x1").float32(0.25).str("x1");
+        });
+        assert_eq!(out, hex("d4350000803e427831a0a1"));
+        let quarter = || Value::Float(0.25);
+        assert_eq!(
+            decode(&out).unwrap(),
+            Value::Array(vec![quarter(), s("x1"), quarter(), s("x1")])
+        );
+
+        // A 64-bit float with the same value is another object.
+        let mut out = Vec::new();
+        Encoder::new(&mut out).array(2, |e| {
+            e.float32(0.25).float(0.25);
+        });
+        assert_eq!(out, hex("d2350000803e36000000000000d03f"));
     }
 
     #[test]

@@ -844,6 +844,10 @@ async fn apple_tv_siri_without_companion_uses_mrp() {
         shape(&format!("{siri:?}")),
         "Mrp(Siri { packets: N, bytes: N, kept: N, held: B, recording: B, .. })"
     );
+    // MRP sends no level, so `set_gain` changes nothing.
+    let before = format!("{siri:?}");
+    siri.set_gain(0.25);
+    assert_eq!(format!("{siri:?}"), before);
     siri.finish().await.unwrap();
     tv.close().await.unwrap();
     device.log.assert_closes(3).await;

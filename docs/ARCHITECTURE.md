@@ -71,7 +71,8 @@ in the README.
     `double_tap` uses `press`)
   - the release that Companion `double_tap` sends when it fails or its
     future is dropped, unless its first down event was not sent
-  - the Siri release
+  - the Siri release: the Siri key up and `_siriStop` over Companion, also
+    the `_siriStop` that a Companion Menu press sends while Siri is held
   - the Companion session stop request of `close` and of the drop of the
     last clone
   - the Companion reply to `_siriEndpoint`

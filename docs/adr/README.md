@@ -74,4 +74,5 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0041](0041-relative-volume-and-fades-wait-for-a-device-test.md) | Relative volume and fades wait for a device test | Accepted |
 | [0042](0042-ratv-stays-a-generic-apple-tv-library.md) | ratv stays a generic Apple TV library | Accepted |
 | [0043](0043-provenance-is-attested-in-its-own-job.md) | Provenance is attested in its own job | Accepted |
+| [0044](0044-companion-siri-follows-the-iphone-remote.md) | Companion Siri follows the iPhone remote, as read from the iOS code | Accepted |
 

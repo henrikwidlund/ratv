@@ -130,6 +130,11 @@ pub enum Error {
     /// Siri was released without audio.
     #[error("no audio was sent to Siri")]
     SiriNoAudio,
+    /// Siri was not started because the device is asleep. Over Companion,
+    /// the Siri key was pressed and released, as the iPhone remote does, and
+    /// no Siri session was started. Wake the device first.
+    #[error("Siri was not started, the device is asleep")]
+    SiriAsleep,
     /// The device cannot change the volume, for example with HDMI audio without CEC.
     #[error("volume control is not available")]
     VolumeNotAvailable,
@@ -147,7 +152,10 @@ pub enum Error {
     /// The request was not written to the network in time, for example
     /// because the device does not read. It was removed, so it is not sent.
     /// The Companion release of `press`, `hold`, `ButtonHold`, `KeyHold` and
-    /// `Siri::finish` is queued again, see [`Error::is_not_sent`].
+    /// `Siri::finish` is queued again, see [`Error::is_not_sent`]. After the
+    /// Siri session ended, that is only the Siri key up, not `_siriStop`.
+    /// Over Companion, `Siri::send`, `push_pcm` and `finish` also return it
+    /// when `_siriStart` was not sent in time; then no `_siriStop` is sent.
     #[error("{0} was not sent in time")]
     SendTimeout(&'static str),
     /// The connection closed while a call or a connect step waited. The request
@@ -453,6 +461,7 @@ impl Error {
             | Self::SiriDisabled
             | Self::SiriNotRecording
             | Self::SiriNoAudio
+            | Self::SiriAsleep
             | Self::VolumeNotAvailable
             | Self::NoChapter
             | Self::Protocol(_)
@@ -583,9 +592,16 @@ impl Error {
     /// either. The Companion release of `press`, `hold`, `ButtonHold`,
     /// `KeyHold` and `Siri::finish` that fails with [`Error::SendTimeout`] is
     /// still sent later, without a time limit, unless the connection closes
-    /// first. So the device does not keep the button or Siri held. The Siri
-    /// release is not sent later when the device stopped recording and audio
-    /// was sent: the device already ended the session.
+    /// first. So the device does not keep the button or Siri held. The
+    /// Companion Siri release is the Siri key up and then `_siriStop`. After
+    /// the Siri session ended (the device stopped recording and audio was
+    /// sent, or a Menu key ended it), only the key up is sent later, not
+    /// `_siriStop`: the session is over on the device.
+    ///
+    /// Companion `start_siri` sends the Siri key and then `_siriStart`. When
+    /// the Siri key press was not sent, no key release is sent. When
+    /// `_siriStart` was not sent, no `_siriStop` is sent, but the key release
+    /// is. [`Error::SiriAsleep`] gives false: the Siri key was sent.
     ///
     /// `double_tap` is not covered: when it fails, some of its 4 messages can
     /// still be sent.
@@ -690,6 +706,7 @@ mod tests {
             Error::Timeout,
             Error::Protocol("x"),
             Error::TaskPanicked,
+            Error::SiriAsleep,
         ] {
             assert!(!err.is_not_sent(), "{err}");
         }
@@ -722,6 +739,10 @@ mod tests {
         for (argument, text) in texts {
             assert_eq!(Error::InvalidArgument(argument).to_string(), text);
         }
+        assert_eq!(
+            Error::SiriAsleep.to_string(),
+            "Siri was not started, the device is asleep"
+        );
         #[cfg(all(feature = "companion", feature = "mrp"))]
         {
             use crate::Protocol;
@@ -982,6 +1003,7 @@ mod tests {
             Error::SiriDisabled,
             Error::SiriNotRecording,
             Error::SiriNoAudio,
+            Error::SiriAsleep,
             Error::NoTextField,
             io(ErrorKind::PermissionDenied),
         ] {

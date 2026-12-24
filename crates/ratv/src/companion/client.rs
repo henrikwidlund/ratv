@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ratv_companion::message::{
     self, Account, App, AttentionState, ButtonState, Event, FetchAccounts, FetchApps,
-    FetchAttentionState, FetchSupportedActions, Hid, HidCommand, Interest, LaunchApp, MediaControl,
-    MediaControlFlags, Message, MessageType, Outgoing, SessionStart, SessionStop,
-    SiriEndpointReply, SwitchAccount, SystemInfo, TextInputStart, TextInputStop, Touch, TouchPhase,
-    TouchStart, TvRemoteSessionStart, event,
+    FetchAttentionState, FetchSiriStatus, FetchSupportedActions, Hid, HidClick, HidCommand,
+    Interest, LaunchApp, MediaControl, MediaControlFlags, Message, MessageType, Outgoing,
+    SessionStart, SessionStop, SiriEndpointReply, SiriStop, SwitchAccount, SystemInfo,
+    TextInputStart, TextInputStop, Touch, TouchPhase, TouchStart, TvRemoteSessionStart, event,
 };
 use ratv_companion::now_playing::{FetchNowPlaying, NowPlaying};
 use ratv_companion::text_input::{self, TextInputCommand, TextSession};
@@ -157,6 +157,14 @@ struct Shared {
     /// Number of [`Event::SiriEndpoint`] requests from the device. A full
     /// event channel can lose an event; a counter cannot.
     siri_endpoints: AtomicU32,
+    /// [`STOP_OWED`] or [`STOP_OWED_PTT`] while a [`Siri`](super::Siri) has
+    /// queued `_siriStart` and no side has taken the `_siriStop` for it, else
+    /// [`STOP_NOT_OWED`]. Only the side that swaps it to [`STOP_NOT_OWED`]
+    /// may send `_siriStop`, so it is sent at most once for a session. That
+    /// side sends none after an endpoint or for a start that was not sent.
+    siri_stop_owed: AtomicU8,
+    /// Number of Siri sessions that a Menu key ended, see [`Client::button`].
+    siri_stops: AtomicU32,
     /// [`NP_KNOWN`] when the device answered the now playing fetch without an
     /// error or sent now playing that could be read, so an empty value means
     /// that nothing plays.
@@ -189,6 +197,14 @@ const fn from_flag(v: u8) -> Option<bool> {
         _ => None,
     }
 }
+
+/// Value of [`Shared::siri_stop_owed`]: no `_siriStop` is owed.
+const STOP_NOT_OWED: u8 = 0;
+/// Value of [`Shared::siri_stop_owed`]: a `_siriStop` is owed.
+const STOP_OWED: u8 = 1;
+/// Value of [`Shared::siri_stop_owed`]: a `_siriStop` with
+/// [`SiriStop::ptt_flags`] is owed.
+const STOP_OWED_PTT: u8 = 2;
 
 /// Value of [`Shared::attention`] before a power state event or a known
 /// fetch answer.
@@ -348,6 +364,23 @@ impl Shared {
         self.screen_fetch_done.fetch_or(!screen, Ordering::Relaxed);
     }
 
+    /// After the connect fetches. Stores the Siri setting from the reply to
+    /// [`FetchSiriStatus`] when it can be read, else from the [`SystemInfo`]
+    /// reply `info`. The Siri setting is optional, so replies that cannot be
+    /// read only leave it unknown.
+    fn siri_answered(&self, info: &[u8], status: Option<&[u8]>) {
+        let enabled = |reply, read: fn(&Message<'_>) -> Option<bool>| {
+            Message::decode(reply).ok().and_then(|m| read(&m))
+        };
+        let siri = status
+            .and_then(|reply| enabled(reply, message::siri_status_enabled))
+            .or_else(|| enabled(info, message::siri_enabled));
+        tracing::debug!(?siri, "Siri enabled");
+        // An `Event::SiriStatus` may have come first. It is newer.
+        let flag = &self.siri_enabled;
+        let _ = flag.compare_exchange(0, to_flag(siri), Ordering::Relaxed, Ordering::Relaxed);
+    }
+
     /// After the connect fetches. `no_now_playing` and `no_power` are true
     /// if that fetch got no answer in time. Picks the request that
     /// [`Client::refresh`] waits for.
@@ -501,7 +534,18 @@ impl Client {
         let touch_area = TouchStart::default();
         // Each request has its own limit, so an optional one that gets no
         // answer does not fail the connect.
-        let (info, touch_start, session, tv_remote, text_input, interest, power, actions, playing) = tokio::join!(
+        let (
+            info,
+            touch_start,
+            session,
+            tv_remote,
+            text_input,
+            interest,
+            power,
+            actions,
+            playing,
+            siri,
+        ) = tokio::join!(
             within(step, client.request_with(&info, None)),
             within(step, client.request_with(&touch_area, None)),
             within(step, client.request_with(&session, None)),
@@ -528,39 +572,28 @@ impl Client {
             within(step, client.request_with(&FetchSupportedActions, None)),
             // The device then sends what plays as an event.
             within(step, client.request_with(&FetchNowPlaying, None)),
+            within(step, client.request_with(&FetchSiriStatus, None)),
         );
         // Before the other replies, so a later error still stops the session.
         let session = session.map_err(|err| client.connect_error(err))?;
         let device = message::session_start_response(&Message::decode(&session)?)?;
-        client.inner.session_id.store(
-            message::combined_session_id(device, ours),
-            Ordering::Relaxed,
-        );
-        // The Siri state is optional, so a reply that cannot be read only leaves it unknown.
+        let id = message::combined_session_id(device, ours);
+        client.inner.session_id.store(id, Ordering::Relaxed);
         let info = info.map_err(|err| client.connect_error(err))?;
-        let siri = Message::decode(&info)
-            .ok()
-            .and_then(|m| message::siri_enabled(&m));
-        tracing::debug!(?siri, "Siri enabled");
-        // An `Event::SiriStatus` may have come first. It is newer.
-        let flag = &shared.siri_enabled;
-        let _ = flag.compare_exchange(0, to_flag(siri), Ordering::Relaxed, Ordering::Relaxed);
+        shared.siri_answered(&info, siri.as_deref().ok());
         // If the device sent the now playing event, it came before this reply.
         shared.fetches_answered(playing.is_ok(), actions.is_ok());
         shared.set_refresh_probe(unanswered(&playing), unanswered(&power));
         shared.power_answered(power, &client.inner.span);
         // Older tvOS versions may not support these.
-        for (id, result) in [
+        log_failed(&[
             ("_touchStart", touch_start),
             ("TVRCSessionStart", tv_remote),
             ("_tiStart", text_input),
             ("FetchSupportedActionsEvent", actions),
             ("FetchCurrentNowPlayingInfoEvent", playing),
-        ] {
-            if let Err(err) = result {
-                tracing::debug!(%err, "{id} failed");
-            }
-        }
+            ("FetchSiriStatus", siri),
+        ]);
         interest.map_err(|err| client.connect_error(err))?;
         tracing::debug!("connected");
         Ok(client)
@@ -770,6 +803,224 @@ impl Client {
         self.inner.shared.siri_endpoints.load(Ordering::Acquire)
     }
 
+    /// Number of Siri sessions that a Menu key ended so far.
+    pub(super) fn siri_stops(&self) -> u32 {
+        self.inner.shared.siri_stops.load(Ordering::Acquire)
+    }
+
+    /// Marks that a `_siriStop` is owed for the `_siriStart` that was queued.
+    pub(super) fn owe_siri_stop(&self, ptt_flags: bool) {
+        let owed = if ptt_flags { STOP_OWED_PTT } else { STOP_OWED };
+        let flag = &self.inner.shared.siri_stop_owed;
+        flag.store(owed, Ordering::Release);
+    }
+
+    /// Takes the owed `_siriStop`. `Some` with its `ptt_flags` for the one
+    /// caller that must send it, or that decides to send none. `None` if no
+    /// `_siriStop` is owed.
+    pub(super) fn take_siri_stop(&self) -> Option<bool> {
+        let flag = &self.inner.shared.siri_stop_owed;
+        match flag.swap(STOP_NOT_OWED, Ordering::AcqRel) {
+            STOP_NOT_OWED => None,
+            owed => Some(owed == STOP_OWED_PTT),
+        }
+    }
+
+    /// Ends the Siri session of this connection, if `_siriStart` was queued
+    /// and no `_siriStop` was sent: queues `_siriStop`, which skips the
+    /// outbox size limit.
+    fn end_siri(&self) {
+        let Some(ptt_flags) = self.take_siri_stop() else {
+            return;
+        };
+        let stops = &self.inner.shared.siri_stops;
+        stops.fetch_add(1, Ordering::Release);
+        tracing::debug!(parent: &self.inner.span, "Siri ended by Menu");
+        let _ = self.queue_event(&SiriStop { ptt_flags }, true);
+    }
+
+    /// Queues a request and returns at once. [`check_reply`](Self::check_reply)
+    /// reads the answer. The time limit is the timeout, from now.
+    /// Fails with [`Error::Closed`], [`Error::QueueFull`] or a too large
+    /// request ([`Error::is_too_large`]); then it was not sent.
+    pub(super) fn request_later<M: Outgoing>(&self, msg: &M) -> Result<PendingReply, Error> {
+        let xid = self.next_xid();
+        tracing::trace!(parent: &self.inner.span, id = M::ID, xid, "request");
+        let (reply, rx) = oneshot::channel();
+        let reads = self.inner.shared.reads.load(Ordering::Relaxed);
+        let seq = self.inner.silent.seq.load(Ordering::Relaxed);
+        // Before the request is queued, so nothing can fail after it.
+        let deadline = self.deadline();
+        let queued = self.queue(msg, xid, Some(reply), false)?;
+        Ok(PendingReply {
+            id: M::ID,
+            xid,
+            rx,
+            deadline,
+            queued,
+            reads,
+            seq,
+        })
+    }
+
+    /// The time limit of a request that is queued now: the timeout from now.
+    fn deadline(&self) -> tokio::time::Instant {
+        let now = tokio::time::Instant::now();
+        // A very long timeout, for example `Duration::MAX`, would overflow.
+        now.checked_add(self.inner.timeout)
+            .unwrap_or_else(|| now + Duration::from_hours(100 * 365 * 24))
+    }
+
+    /// Reads the answer to a request from [`request_later`](Self::request_later)
+    /// without a wait. `None` while there is no answer and the time limit has
+    /// not passed. Else the result that [`request`](Self::request) gives, with
+    /// the same count toward [`ClientOptions::max_silent_timeouts`]. An answer
+    /// that came after the time limit counts as an answer. After `Some`, do
+    /// not call it again for this request.
+    pub(super) fn check_reply(&self, pending: &mut PendingReply) -> Option<Result<(), Error>> {
+        match pending.rx.try_recv() {
+            Ok(reply) => Some(self.reply_read(pending, reply)),
+            Err(oneshot::error::TryRecvError::Closed) => Some(Err(self.reply_closed(pending))),
+            Err(oneshot::error::TryRecvError::Empty) => (tokio::time::Instant::now()
+                >= pending.deadline)
+                .then(|| Err(self.reply_timed_out(pending))),
+        }
+    }
+
+    /// Waits for the answer to a request until its time limit. The result is
+    /// the one of [`check_reply`](Self::check_reply).
+    async fn wait_reply(&self, pending: &mut PendingReply) -> Result<(), Error> {
+        match tokio::time::timeout_at(pending.deadline, &mut pending.rx).await {
+            Ok(Ok(reply)) => self.reply_read(pending, reply),
+            Ok(Err(_)) => Err(self.reply_closed(pending)),
+            Err(_) => Err(self.reply_timed_out(pending)),
+        }
+    }
+
+    /// The device answered the request of `pending`.
+    fn reply_read(&self, pending: &PendingReply, reply: Reply) -> Result<(), Error> {
+        self.inner.silent.count.store(0, Ordering::Relaxed);
+        let (id, xid) = (pending.id, pending.xid);
+        match reply {
+            Ok(_) => {
+                tracing::trace!(parent: &self.inner.span, id, xid, "response");
+                Ok(())
+            }
+            Err(err) => {
+                tracing::debug!(parent: &self.inner.span, id, xid, %err, "request failed");
+                Err(err.into())
+            }
+        }
+    }
+
+    /// The connection closed before the answer to the request of `pending`.
+    /// A request that is still queued was not sent; it is removed.
+    fn reply_closed(&self, pending: &PendingReply) -> Error {
+        if self.inner.shared.outbox().remove(pending.queued) {
+            Error::Closed
+        } else {
+            Error::Disconnected
+        }
+    }
+
+    /// The time limit of the request of `pending` passed. A request that is
+    /// still queued is removed. Else the timeout counts toward
+    /// [`ClientOptions::max_silent_timeouts`].
+    fn reply_timed_out(&self, pending: &PendingReply) -> Error {
+        let removed = self.inner.shared.outbox().remove(pending.queued);
+        let (id, xid) = (pending.id, pending.xid);
+        tracing::debug!(parent: &self.inner.span, id, xid, removed, "request timed out");
+        if removed {
+            // Never sent, so it does not show that the device stopped answering.
+            return Error::SendTimeout(id);
+        }
+        self.timed_out(pending.reads, pending.seq);
+        Error::NoAnswer(id)
+    }
+
+    /// Clicks the Siri key with one message and then presses it, as the
+    /// iPhone remote does for its side button. Waits for both answers, at
+    /// most the timeout in total. Returns the hold of the pressed key.
+    ///
+    /// Both requests are queued, or neither. When a wait fails, a request
+    /// that is still in the outbox is removed. The release is queued when
+    /// this fails or its future is dropped, unless the press was not sent.
+    /// The click needs no release.
+    pub(super) async fn press_siri_key(&self) -> Result<ButtonHold, Error> {
+        let command = HidCommand::Siri;
+        let (mut click, mut press) = self.queue_siri_key(command)?;
+        let mut hold = ButtonHold {
+            client: self.clone(),
+            command,
+            armed: true,
+        };
+        let result = match self.wait_reply(&mut click).await {
+            Ok(()) => self.wait_reply(&mut press).await.inspect_err(|err| {
+                // `Closed` or `SendTimeout`: the press was removed.
+                hold.armed = !err.is_not_sent();
+            }),
+            Err(err) => {
+                // No release without a press.
+                if self.inner.shared.outbox().remove(press.queued) {
+                    hold.armed = false;
+                }
+                Err(err)
+            }
+        };
+        result.map(|()| hold)
+    }
+
+    /// Queues the click and the press of `command` as two requests, or
+    /// neither: if the press does not fit, the click is removed again. Both
+    /// have the same time limit and count as one silent timeout.
+    fn queue_siri_key(&self, command: HidCommand) -> Result<(PendingReply, PendingReply), Error> {
+        let (x1, x2) = (self.next_xid(), self.next_xid());
+        let id = <Hid as Outgoing>::ID;
+        tracing::trace!(parent: &self.inner.span, id, x1, x2, "requests");
+        let ((reply1, rx1), (reply2, rx2)) = (oneshot::channel(), oneshot::channel());
+        let reads = self.inner.shared.reads.load(Ordering::Relaxed);
+        let seq = self.inner.silent.seq.load(Ordering::Relaxed);
+        // Before the requests are queued, so nothing can fail between the
+        // press and its hold.
+        let deadline = self.deadline();
+        let (q1, q2) = {
+            let mut out = self.inner.shared.outbox();
+            // Checked while locked: the task clears `pending` after the link closes.
+            if !self.inner.link.is_open() {
+                return Err(Error::Closed);
+            }
+            let q1 = out.push(&HidClick { command }, x1, false)?;
+            let down = Hid {
+                command,
+                state: ButtonState::Down,
+            };
+            let q2 = match out.push(&down, x2, false) {
+                Ok(q2) => q2,
+                Err(err) => {
+                    // The task cannot take the click while the outbox is locked.
+                    let removed = out.remove(q1);
+                    debug_assert!(removed);
+                    return Err(err);
+                }
+            };
+            out.pending.retain(|(_, tx)| !tx.is_closed());
+            out.pending.push((x1, reply1));
+            out.pending.push((x2, reply2));
+            (q1, q2)
+        };
+        self.inner.shared.wake.notify_one();
+        let pending = |xid, rx, queued| PendingReply {
+            id,
+            xid,
+            rx,
+            deadline,
+            queued,
+            reads,
+            seq,
+        };
+        Ok((pending(x1, rx1, q1), pending(x2, rx2, q2)))
+    }
+
     pub(super) fn span(&self) -> &Span {
         &self.inner.span
     }
@@ -888,7 +1139,21 @@ impl Client {
     /// Sets the state of a button. The device does not answer
     /// [`HidCommand::Screensaver`], so that event is only queued and `Ok`
     /// means only that.
+    ///
+    /// A [`HidCommand::Menu`] press ends the Siri session of a
+    /// [`Siri`](super::Siri) of this connection, as the Menu and Back keys of
+    /// the iPhone remote do: `_siriStop` is sent before the key, and it skips
+    /// the outbox size limit. [`Siri::ended`](super::Siri::ended) is then
+    /// true. This holds for every call that presses Menu over this
+    /// connection, for example [`press`](Self::press),
+    /// [`hold`](Self::hold), [`button_down`](Self::button_down) and
+    /// [`double_tap`](Self::double_tap). When the Menu press then fails, for
+    /// example with [`Error::QueueFull`], the session is still ended. A Menu
+    /// release does not end it.
     pub async fn button(&self, command: HidCommand, state: ButtonState) -> Result<(), Error> {
+        if command == HidCommand::Menu && state == ButtonState::Down {
+            self.end_siri();
+        }
         let msg = Hid { command, state };
         if command == HidCommand::Screensaver {
             self.send_event(&msg).await
@@ -1482,6 +1747,24 @@ impl Drop for ButtonHold {
     }
 }
 
+/// A queued request whose answer is read later, with [`Client::check_reply`]
+/// or `Client::wait_reply`. Made by [`Client::request_later`] and
+/// `Client::queue_siri_key`.
+pub(super) struct PendingReply {
+    /// Message identifier of the request.
+    id: &'static str,
+    xid: u32,
+    rx: oneshot::Receiver<Reply>,
+    /// End of the wait for the answer.
+    deadline: tokio::time::Instant,
+    /// Place of the request in the outbox.
+    queued: Queued,
+    /// [`Shared::reads`] when the request was queued.
+    reads: u64,
+    /// [`SilentTimeouts::seq`] when the request was queued.
+    seq: u64,
+}
+
 /// Tells the task to close the connection when dropped.
 struct CloseOnDrop<'a>(&'a Shared);
 
@@ -1503,6 +1786,15 @@ struct Touching<'a> {
 /// True if a connect request from [`within`] got no answer in time.
 const fn unanswered<T>(result: &Result<T, Error>) -> bool {
     matches!(result, Err(Error::Timeout))
+}
+
+/// Logs each optional connect request that failed, with its message ID.
+fn log_failed(results: &[(&str, Result<Bytes, Error>)]) {
+    for (id, result) in results {
+        if let Err(err) = result {
+            tracing::debug!(%err, "{id} failed");
+        }
+    }
 }
 
 /// Waits at most `limit` for `f`.

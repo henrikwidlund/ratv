@@ -48,12 +48,32 @@ struct Log {
     client_closed: bool,
     /// `_hidT` events as (x, y, phase).
     touches: Vec<(i64, i64, i64)>,
-    /// Siri messages in order: `start`, `stop`, or the packet sizes of an audio event.
+    /// Siri messages in order: `click`, `down` and `up` for a Siri key
+    /// message with `_hBtS` 0, 1 and 2, `start`, `stop`, or the packet sizes
+    /// of an audio event. Also `menu` for a Menu key press, which ends a Siri
+    /// session.
     siri: Vec<String>,
     /// `_pttEligible` of each Siri start and stop.
-    siri_ptt: Vec<Option<i64>>,
+    siri_ptt: Vec<Option<bool>>,
+    /// Level of each audio event.
+    siri_levels: Vec<f64>,
     /// Set before connecting: Siri is off in the device settings.
     siri_off: bool,
+    /// How the device answers `FetchSiriStatus`.
+    siri_fetch: SiriFetch,
+    /// Number of `FetchSiriStatus` requests.
+    siri_fetches: usize,
+    /// Sends a `SiriStatus` event that says off before it handles the next
+    /// message. Taken when sent.
+    siri_off_event: bool,
+    /// How the device answers `_siriStart`.
+    siri_start: SiriStartAnswer,
+    /// Answers the Siri key message with this `_hBtS` with an error.
+    siri_key_error: Option<i64>,
+    /// Does not answer the click and the press of the Siri key.
+    siri_key_silent: bool,
+    /// Answers `_siriStop` with an error.
+    siri_stop_error: bool,
     /// Does not answer `FetchCurrentNowPlayingInfoEvent`.
     no_now_playing: bool,
     /// Answers `FetchCurrentNowPlayingInfoEvent` with an error.
@@ -128,6 +148,39 @@ struct Log {
     closes: ClientCloses,
 }
 
+/// Answer of the fake device to `FetchSiriStatus`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SiriFetch {
+    /// The Siri info as the content, with the value of `Log::siri_off`.
+    #[default]
+    Same,
+    /// Siri is on, with the Siri info as the content.
+    On,
+    /// Siri is off, with the Siri info in a `_siriInfo` field.
+    Off,
+    /// An empty dictionary, which has no Siri info.
+    Empty,
+    /// An error.
+    Error,
+    /// No answer.
+    Silent,
+}
+
+/// Answer of the fake device to `_siriStart`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SiriStartAnswer {
+    /// An empty response.
+    #[default]
+    Accept,
+    /// An error.
+    Refuse,
+    /// No answer.
+    Silent,
+    /// An error, sent when the Siri key up arrives, before the answer to
+    /// the key up.
+    RefuseAtKeyUp,
+}
+
 /// Value of an integer key in an OPACK dictionary.
 fn int_key<'v>(v: &'v Value<'_>, key: i64) -> Option<&'v Value<'v>> {
     v.as_dict()?
@@ -148,11 +201,15 @@ fn siri_endpoint_request() -> Vec<u8> {
     ev
 }
 
-/// Checks a `_siA` event and returns its packet sizes, like `3+2`.
-fn siri_audio(msg: &Message<'_>) -> String {
+/// Checks a `_siA` event and returns its packet sizes, like `3+2`, and its
+/// level.
+fn siri_audio(msg: &Message<'_>) -> (String, f64) {
     let c = msg.content().unwrap();
     let data = int_key(c, 3).and_then(Value::as_bytes).unwrap();
-    assert_eq!(int_key(c, 4).and_then(Value::as_f64), Some(1.0));
+    // A float, not an integer.
+    let Some(&Value::Float(level)) = int_key(c, 4) else {
+        panic!("no float level in {c:?}");
+    };
     let mut offset = 0;
     let mut sizes = Vec::new();
     for p in int_key(c, 5).and_then(Value::as_array).unwrap() {
@@ -162,7 +219,7 @@ fn siri_audio(msg: &Message<'_>) -> String {
         sizes.push(size.to_string());
     }
     assert_eq!(usize::try_from(offset).unwrap(), data.len());
-    sizes.join("+")
+    (sizes.join("+"), level)
 }
 
 /// `_tiD` archive of a focused text field, shaped like the one tvOS sends.
@@ -339,6 +396,55 @@ fn siri_capability(status: i64) -> Vec<u8> {
     .encode()
 }
 
+/// `SiriStatus` event: status 1 is on, 2 is off.
+fn siri_status_event(status: i64) -> Vec<u8> {
+    let capability = siri_capability(status);
+    let mut ev = Vec::new();
+    Encoder::new(&mut ev).dict(4, |e| {
+        e.str("_i").str("SiriStatus");
+        e.str("_x").int(4);
+        e.str("_t").int(MessageType::Event as i64);
+        e.str("_c").dict(1, |e| {
+            e.str("deviceCapabilitiesV2").array(1, |e| {
+                e.data(&capability);
+            });
+        });
+    });
+    ev
+}
+
+/// Answer to `FetchSiriStatus`, if any.
+fn siri_fetch(log: &Watched<Log>, xid: u32, id: &str) -> Option<Vec<u8>> {
+    let (fetch, off) = {
+        let mut log = log.lock().unwrap();
+        log.siri_fetches += 1;
+        (log.siri_fetch, log.siri_off)
+    };
+    let info = |e: &mut Encoder<'_>, status| {
+        let capability = siri_capability(status);
+        e.dict(1, |e| {
+            e.str("deviceCapabilitiesV2").array(1, |e| {
+                e.data(&capability);
+            });
+        });
+    };
+    match fetch {
+        SiriFetch::Same => Some(response(xid, id, |e| info(e, if off { 2 } else { 1 }))),
+        SiriFetch::On => Some(response(xid, id, |e| info(e, 1))),
+        SiriFetch::Off => Some(response(xid, id, |e| {
+            e.dict(1, |e| {
+                e.str("_siriInfo");
+                info(e, 2);
+            });
+        })),
+        SiriFetch::Empty => Some(response(xid, id, |e| {
+            e.dict(0, |_| {});
+        })),
+        SiriFetch::Error => Some(error_response(xid, -6714, "No request handler")),
+        SiriFetch::Silent => None,
+    }
+}
+
 /// `NowPlayingInfo` event with `archive` as its data.
 fn now_playing_event_with(archive: &[u8]) -> Vec<u8> {
     let mut ev = Vec::new();
@@ -484,6 +590,8 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
     // tvOS 26 ignores `Fetch*` requests until a TV Remote session is started.
     let mut tv_remote = false;
     let mut interest_seen = false;
+    // `_x` of a `_siriStart` that is answered when the Siri key up arrives.
+    let mut held_start = None;
     while let Some(frame) = read_frame(&mut s, &mut conn).await {
         assert_eq!(frame.ty, FrameType::E_OPACK);
         let msg = Message::decode(&frame.payload).unwrap();
@@ -493,6 +601,10 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
         let status = log.lock().unwrap().status_event.take();
         if let Some(state) = status {
             let ev = system_status_event(state);
+            send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
+        }
+        if std::mem::take(&mut log.lock().unwrap().siri_off_event) {
+            let ev = siri_status_event(2);
             send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
         }
         let invalid = log.lock().unwrap().invalid_payload.take();
@@ -538,14 +650,28 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                 tv_remote = true;
                 Some(response(xid, &id, empty))
             }
-            "FetchAttentionState" | "FetchLaunchableApplicationsEvent" if !tv_remote => None,
+            "FetchAttentionState" | "FetchLaunchableApplicationsEvent" | "FetchSiriStatus"
+                if !tv_remote =>
+            {
+                None
+            }
+            "FetchSiriStatus" => siri_fetch(&log, xid, &id),
             "_sessionStop" if session_gone => Some(error_response(xid, 58809, "Session not found")),
             "_sessionStop" => {
                 let mut log = log.lock().unwrap();
                 log.session_stopped = true;
                 (!log.no_stop_reply).then(|| response(xid, &id, empty))
             }
-            "_hidC" => hid_command(&mut s, &mut conn, &log, &msg, xid, &id, &mut after_reply).await,
+            "_hidC" => {
+                // The Siri key up.
+                if (int("_hidC"), int("_hBtS")) == (Some(10), Some(2))
+                    && let Some(start) = held_start.take()
+                {
+                    let refused = error_response(start, -6705, "Siri failed");
+                    send(&mut s, &mut conn, FrameType::E_OPACK, &refused).await;
+                }
+                hid_command(&mut s, &mut conn, &log, &msg, xid, &id, &mut after_reply).await
+            }
             "_mcc" => Some(media_control(&log, &msg, xid, &id)),
             "FetchAttentionState" if log.lock().unwrap().no_attention => None,
             "FetchAttentionState" if std::mem::take(&mut log.lock().unwrap().fail_attention) => {
@@ -630,18 +756,43 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                 None
             }
             "_siriStart" | "_siriStop" => {
-                assert_eq!(int("_vtDurMs"), Some(0));
+                // Floats, not integers.
+                for key in ["_vtDurMs", "_vtTwoShotSec"] {
+                    assert_eq!(msg.field(key), Some(&Value::Float(0.0)), "{key}");
+                }
+                assert_eq!(msg.value().get("_isVT"), None);
+                // A boolean, not an integer.
+                let ptt = msg.value().get("_pttEligible").map(|v| {
+                    v.as_bool()
+                        .unwrap_or_else(|| panic!("_pttEligible is {v:?}"))
+                });
                 let mut log = log.lock().unwrap();
                 log.siri.push(id.trim_start_matches("_siri").to_lowercase());
-                log.siri_ptt
-                    .push(msg.value().get("_pttEligible").and_then(Value::as_i64));
-                Some(response(xid, &id, empty))
+                log.siri_ptt.push(ptt);
+                let answer = if id == "_siriStart" {
+                    log.siri_start
+                } else if log.siri_stop_error {
+                    SiriStartAnswer::Refuse
+                } else {
+                    SiriStartAnswer::Accept
+                };
+                match answer {
+                    SiriStartAnswer::Accept => Some(response(xid, &id, empty)),
+                    SiriStartAnswer::Refuse => Some(error_response(xid, -6705, "Siri failed")),
+                    SiriStartAnswer::Silent => None,
+                    SiriStartAnswer::RefuseAtKeyUp => {
+                        held_start = Some(xid);
+                        None
+                    }
+                }
             }
             "_siA" => {
-                let audio = siri_audio(&msg);
+                let (audio, level) = siri_audio(&msg);
                 // A packet of 99 bytes stands for the end of speech.
                 let end = audio.starts_with("99");
-                log.lock().unwrap().siri.push(audio);
+                let mut log = log.lock().unwrap();
+                log.siri.push(audio);
+                log.siri_levels.push(level);
                 end.then(siri_endpoint_request)
             }
             "_siriEndpoint" => {
@@ -666,18 +817,7 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
             }
             // Test only: the device sends `SiriStatus` with Siri off.
             "turnSiriOff" => {
-                let capability = siri_capability(2);
-                let mut ev = Vec::new();
-                Encoder::new(&mut ev).dict(4, |e| {
-                    e.str("_i").str("SiriStatus");
-                    e.str("_x").int(4);
-                    e.str("_t").int(MessageType::Event as i64);
-                    e.str("_c").dict(1, |e| {
-                        e.str("deviceCapabilitiesV2").array(1, |e| {
-                            e.data(&capability);
-                        });
-                    });
-                });
+                let ev = siri_status_event(2);
                 send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
                 Some(response(xid, &id, empty))
             }
@@ -805,9 +945,9 @@ fn system_info(log: &Watched<Log>, msg: &Message<'_>, xid: u32, id: &str) -> Vec
     })
 }
 
-/// Handles a `_hidC` key event and returns the answer, if any. Logs the key
-/// and can send a `SystemStatus` event first. Sets `after_reply` to the event
-/// to send after the answer.
+/// Handles a `_hidC` key event and returns the answer, if any. Logs the key,
+/// a Siri key and a Menu press also with the Siri messages, and can send a
+/// `SystemStatus` event first. Sets `after_reply` to the event to send after the answer.
 async fn hid_command(
     s: &mut impl DeviceIo,
     conn: &mut Connection,
@@ -819,19 +959,37 @@ async fn hid_command(
 ) -> Option<Vec<u8>> {
     let int = |k: &str| msg.field(k).and_then(Value::as_i64);
     let command = int("_hidC").unwrap();
-    log.lock()
-        .unwrap()
-        .hid
-        .push((command, int("_hBtS").unwrap()));
-    let (menu_event, menu_error, menu_paused, hold_menu) = {
-        let log = log.lock().unwrap();
+    let state = int("_hBtS").unwrap();
+    let (menu_event, menu_error, menu_paused, hold_menu, siri_key_error, siri_key_silent) = {
+        let mut log = log.lock().unwrap();
+        log.hid.push((command, state));
+        if command == 10 {
+            let key = match state {
+                0 => "click",
+                1 => "down",
+                2 => "up",
+                _ => panic!("Siri key with _hBtS {state}"),
+            };
+            log.siri.push(key.into());
+        }
+        if (command, state) == (5, 1) {
+            log.siri.push("menu".into());
+        }
         (
             log.menu_event,
             log.menu_error,
             log.menu_paused,
             log.hold_menu,
+            log.siri_key_error,
+            log.siri_key_silent,
         )
     };
+    if command == 10 && siri_key_silent && state != 2 {
+        return None;
+    }
+    if command == 10 && siri_key_error == Some(state) {
+        return Some(error_response(xid, -6705, "Siri key failed"));
+    }
     let menu_down = command == 5 && int("_hBtS") == Some(1);
     let menu_up = command == 5 && int("_hBtS") == Some(2);
     if menu_down && let Some(state) = menu_event {

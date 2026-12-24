@@ -217,6 +217,40 @@ mod mrp_device {
                 assert_eq!(mrp_log.lock().unwrap().buttons, []);
             }
 
+            /// `AppleTv::start_siri` fails with `SiriAsleep` when Companion
+            /// reported that the device is asleep, and does not use MRP then.
+            #[tokio::test]
+            async fn siri_asleep_does_not_use_mrp() {
+                use ratv::{Error, Siri};
+
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                let client = tv.companion().unwrap();
+                client
+                    .request(&companion::SendSystemStatus(1))
+                    .await
+                    .unwrap();
+                let err = tv.start_siri().await.err().unwrap();
+                assert!(matches!(err, Error::SiriAsleep), "{err}");
+                // After the device reports awake, Siri starts over Companion.
+                client
+                    .request(&companion::SendSystemStatus(3))
+                    .await
+                    .unwrap();
+                let siri = tv.start_siri().await.unwrap();
+                assert!(matches!(siri, Siri::Companion(_)), "{siri:?}");
+                drop(siri);
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_eq!(
+                    comp_log.lock().unwrap().siri,
+                    [
+                        "click", "down", "up", "click", "down", "start", "up", "stop"
+                    ]
+                );
+                // No Siri button over MRP.
+                assert_eq!(mrp_log.lock().unwrap().buttons, []);
+            }
+
             /// `key_down` presses over Companion, and its `KeyHold` releases
             /// over the same protocol. After Companion closed, the release
             /// fails and is not sent over MRP.

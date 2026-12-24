@@ -310,6 +310,29 @@ impl Outgoing for Hid {
     }
 }
 
+/// Clicks a button with one message: `_hidC` with `_hBtS` 0.
+///
+/// A [`Hid`] click is two messages, `Down` and `Up`, and the sender chooses
+/// the time between them. Here the device makes the key down and the key up
+/// itself, so no release is sent after it. The iPhone remote sends it for
+/// [`HidCommand::Siri`] before it holds that key.
+#[derive(Debug, Clone, Copy)]
+pub struct HidClick {
+    /// Button.
+    pub command: HidCommand,
+}
+
+impl Outgoing for HidClick {
+    const ID: &str = "_hidC";
+
+    fn content(&self, e: &mut Encoder<'_>) {
+        e.dict(2, |e| {
+            e.str("_hBtS").int(0);
+            e.str("_hidC").int(self.command as i64);
+        });
+    }
+}
+
 /// Media control command (`_mcc`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(missing_docs)]
@@ -598,6 +621,30 @@ pub fn siri_enabled(msg: &Message<'_>) -> Option<bool> {
     siri_info_enabled(msg.field("_siriInfo")?)
 }
 
+/// Requests the Siri setting. See [`siri_status_enabled`].
+#[derive(Debug, Clone, Copy)]
+pub struct FetchSiriStatus;
+
+impl Outgoing for FetchSiriStatus {
+    const ID: &str = "FetchSiriStatus";
+
+    fn content(&self, e: &mut Encoder<'_>) {
+        empty(e);
+    }
+}
+
+/// Reads from a [`FetchSiriStatus`] response if Siri is on in the device
+/// settings.
+///
+/// Takes the Siri info from the content itself, as in
+/// [`event::SIRI_STATUS`], or else from its `_siriInfo` field, as in a
+/// [`SystemInfo`] response. `None` if the response does not say.
+#[must_use]
+pub fn siri_status_enabled(msg: &Message<'_>) -> Option<bool> {
+    let content = msg.content()?;
+    siri_info_enabled(content).or_else(|| siri_info_enabled(content.get("_siriInfo")?))
+}
+
 /// Reads if Siri is on from Siri info, as in `_siriInfo` or [`event::SIRI_STATUS`].
 fn siri_info_enabled(info: &Value<'_>) -> Option<bool> {
     info.get("deviceCapabilitiesV2")?
@@ -797,8 +844,8 @@ impl Outgoing for TextInputStop {
 /// events and [`SiriStop`]. The response is empty.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SiriStart {
-    /// Also send `_isVT = 0` and `_pttEligible = 1`.
-    /// The iPhone gives these as options; it is not known if they are sent.
+    /// Also send `_pttEligible` as boolean true, as tvOS does when it is
+    /// the sender. The iPhone does not send it.
     pub ptt_flags: bool,
 }
 
@@ -845,32 +892,35 @@ impl Outgoing for SiriStop {
 /// Content of [`SiriStart`] and [`SiriStop`]: no voice trigger ("Hey Siri").
 fn siri_content(e: &mut Encoder<'_>) {
     e.dict(2, |e| {
-        e.str("_vtDurMs").int(0);
-        e.str("_vtTwoShotSec").int(0);
+        e.str("_vtDurMs").float(0.0);
+        e.str("_vtTwoShotSec").float(0.0);
     });
 }
 
 const fn siri_header_len(ptt_flags: bool) -> usize {
-    if ptt_flags { 2 } else { 0 }
+    if ptt_flags { 1 } else { 0 }
 }
 
-/// Not a voice trigger, push to talk.
+/// Push to talk.
 fn siri_header(ptt_flags: bool, e: &mut Encoder<'_>) {
     if ptt_flags {
-        e.str("_isVT").int(0);
-        e.str("_pttEligible").int(1);
+        e.str("_pttEligible").bool(true);
     }
 }
 
 /// Opus packets for Siri: 16 kHz, mono, 20 ms each. This is an event.
 ///
-/// The iPhone sends 5 packets (100 ms) in each event.
+/// The iPhone sends 5 packets (100 ms) in each event, with the level of its
+/// microphone for that time.
 #[derive(Debug, Clone, Copy)]
 pub struct SiriAudio<'a> {
     /// The packets, one after the other.
     pub data: &'a [u8],
     /// Size of each packet in `data`, in order. The sizes add up to `data.len()`.
     pub sizes: &'a [u16],
+    /// Level of the audio in the event: linear, 0.0 is silence and 1.0 is
+    /// full scale. Sent as a 32-bit float, as is: not limited.
+    pub gain: f32,
 }
 
 impl Outgoing for SiriAudio<'_> {
@@ -885,7 +935,7 @@ impl Outgoing for SiriAudio<'_> {
         e.dict(3, |e| {
             e.int(3).data(self.data);
             // Linear gain.
-            e.int(4).float(1.0);
+            e.int(4).float32(self.gain);
             e.int(5).array(self.sizes.len(), |e| {
                 let mut offset = 0;
                 for &size in self.sizes {
@@ -1003,6 +1053,16 @@ mod tests {
         m.field(k).and_then(Value::as_str)
     }
 
+    /// Place of the first `part` in `raw`.
+    fn find(raw: &[u8], part: &[u8]) -> Option<usize> {
+        raw.windows(part.len()).position(|w| w == part)
+    }
+
+    /// Number of bytes `byte` in `raw`.
+    fn count(raw: &[u8], byte: u8) -> usize {
+        raw.iter().map(|&b| usize::from(b == byte)).sum()
+    }
+
     #[test]
     fn system_info_matches_pyatv_layout() {
         let m = roundtrip(&SystemInfo {
@@ -1027,29 +1087,48 @@ mod tests {
             roundtrip(&SiriStart::default()),
             roundtrip(&SiriStop::default()),
         ] {
-            assert_eq!(int(&m, "_vtDurMs"), Some(0));
-            assert_eq!(int(&m, "_vtTwoShotSec"), Some(0));
+            assert_eq!(m.field("_vtDurMs"), Some(&Value::Float(0.0)));
+            assert_eq!(m.field("_vtTwoShotSec"), Some(&Value::Float(0.0)));
+            assert_eq!(m.value().get("_isVT"), None);
             assert_eq!(m.value().get("_pttEligible"), None);
         }
-        let flags = |m: Message<'_>| {
+        // The decoder gives one float type for both sizes, so the size is
+        // checked in the bytes: one 64-bit float 0.0 for `_vtDurMs`, and a
+        // reference to it for `_vtTwoShotSec`.
+        let mut raw = Vec::new();
+        encode(&SiriStart::default(), 7, &mut raw);
+        let zero = [0x36, 0, 0, 0, 0, 0, 0, 0, 0];
+        let at = find(&raw, b"_vtDurMs").unwrap() + "_vtDurMs".len();
+        assert_eq!(raw[at..at + 9], zero);
+        assert_eq!(raw.windows(9).filter(|w| *w == zero).count(), 1);
+        assert_eq!(count(&raw, 0x36), 1);
+        let at = find(&raw, b"_vtTwoShotSec").unwrap() + "_vtTwoShotSec".len();
+        // `_i`, `_siriStart`, `_x`, `_t`, `_c` and `_vtDurMs` are the objects
+        // 0 to 5, so the float is object 6.
+        assert_eq!(raw[at], 0xA6);
+        let flags = |m: Message<'static>| {
             let v = m.value();
-            (
-                v.get("_isVT").and_then(Value::as_i64),
-                v.get("_pttEligible").and_then(Value::as_i64),
-            )
+            (v.get("_isVT").cloned(), v.get("_pttEligible").cloned())
         };
         assert_eq!(
             flags(roundtrip(&SiriStart { ptt_flags: true })),
-            (Some(0), Some(1))
+            (None, Some(Value::Bool(true)))
         );
         assert_eq!(
             flags(roundtrip(&SiriStop { ptt_flags: true })),
-            (Some(0), Some(1))
+            (None, Some(Value::Bool(true)))
         );
-        let m = roundtrip(&SiriAudio {
+        let audio = SiriAudio {
             data: &[1, 2, 3, 4, 5],
             sizes: &[3, 2],
-        });
+            gain: 0.25,
+        };
+        // The level is a 32-bit float, and the only float in the message.
+        let mut raw = Vec::new();
+        encode(&audio, 7, &mut raw);
+        assert!(find(&raw, &[0x0C, 0x35, 0x00, 0x00, 0x80, 0x3E]).is_some());
+        assert_eq!(count(&raw, 0x36), 0);
+        let m = roundtrip(&audio);
         // Integer keys, as the iPhone sends them.
         let field = |v: &Value<'static>, k: i64| {
             v.as_dict()
@@ -1061,7 +1140,7 @@ mod tests {
             field(c, 3).and_then(|v| v.as_bytes().map(<[u8]>::to_vec)),
             Some(vec![1, 2, 3, 4, 5])
         );
-        assert_eq!(field(c, 4).and_then(|v| v.as_f64()), Some(1.0));
+        assert_eq!(field(c, 4), Some(Value::Float(0.25)));
         let packets = field(c, 5).unwrap();
         let packets: Vec<(i64, i64)> = packets
             .as_array()
@@ -1106,6 +1185,15 @@ mod tests {
         });
         assert_eq!(int(&m, "_hidC"), Some(6));
         assert_eq!(int(&m, "_hBtS"), Some(1));
+        let m = roundtrip(&HidClick {
+            command: HidCommand::Siri,
+        });
+        assert_eq!(int(&m, "_hidC"), Some(10));
+        assert_eq!(int(&m, "_hBtS"), Some(0));
+        assert_eq!(
+            m.content().and_then(Value::as_dict).map(<[_]>::len),
+            Some(2)
+        );
     }
 
     #[test]
@@ -1287,6 +1375,56 @@ mod tests {
         );
         let raw = event("SiriStatus", empty);
         assert_eq!(Event::parse(&Message::decode(&raw).unwrap()), None);
+    }
+
+    #[test]
+    fn fetch_siri_status() {
+        let m = roundtrip(&FetchSiriStatus);
+        assert_eq!(
+            m.content().and_then(Value::as_dict).map(<[_]>::len),
+            Some(0)
+        );
+        // No Siri info.
+        assert_eq!(siri_status_enabled(&m), None);
+
+        let on = siri_capability(1);
+        let off = siri_capability(2);
+        // The Siri info in a `_siriInfo` field.
+        assert_eq!(
+            siri_status_enabled(&system_info_response(&[&on])),
+            Some(true)
+        );
+        assert_eq!(
+            siri_status_enabled(&system_info_response(&[&off])),
+            Some(false)
+        );
+        // The Siri info as the content.
+        let content = |capability: &[u8]| {
+            let raw = event("FetchSiriStatus", |e| {
+                e.dict(1, |e| {
+                    e.str("deviceCapabilitiesV2").array(1, |e| {
+                        e.data(capability);
+                    });
+                });
+            });
+            Message::decode(&raw).unwrap().into_owned()
+        };
+        assert_eq!(siri_status_enabled(&content(&on)), Some(true));
+        assert_eq!(siri_status_enabled(&content(&off)), Some(false));
+        // Cannot be read: a capability that is no archive, a `_siriInfo`
+        // that is no dictionary, and no content.
+        assert_eq!(siri_status_enabled(&content(b"x")), None);
+        let raw = event("FetchSiriStatus", |e| {
+            e.dict(1, |e| {
+                e.str("_siriInfo").int(1);
+            });
+        });
+        assert_eq!(siri_status_enabled(&Message::decode(&raw).unwrap()), None);
+        let mut raw = Vec::new();
+        Encoder::new(&mut raw).dict(1, |e| {
+            e.str("_t").int(3);
+        });
+        assert_eq!(siri_status_enabled(&Message::decode(&raw).unwrap()), None);
     }
 
     #[test]

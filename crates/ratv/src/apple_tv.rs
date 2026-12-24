@@ -1599,6 +1599,19 @@ impl AppleTv {
     /// Companion with [`Error::SiriDisabled`] if Siri is off, and with
     /// [`Error::Closed`] if the protocol it uses is closed. Over MRP, audio is
     /// kept until the device records, see [`Error::SiriNotRecording`].
+    ///
+    /// Over Companion, the Siri key is clicked and then held down around the
+    /// Siri session, as the iPhone remote does, and this call does not wait
+    /// for the answer to `_siriStart`: a start error shows in the next
+    /// [`Siri::send`], `Siri::push_pcm` or [`Siri::finish`]. Fails with
+    /// [`Error::SiriAsleep`] if Companion reported that the device is asleep;
+    /// MRP is not tried then. The Siri key is pressed and released, and no
+    /// Siri session starts. After a wake, wait for the awake state first
+    /// (see [`last_power_state`](Self::last_power_state)). A Menu key press over Companion ends
+    /// the Siri session, see [`companion::Client::button`]; that includes
+    /// the Menu press of [`play_pause`](Self::play_pause) on the
+    /// screensaver. See [`companion::Client::start_siri`] for the time limits
+    /// and for what is sent when a message of the start fails.
     pub async fn start_siri(&self) -> Result<Siri, Error> {
         match self.route(false, Some(()), Some(())) {
             Some(Route::Companion(c, ())) => c

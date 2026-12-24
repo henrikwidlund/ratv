@@ -610,7 +610,8 @@ async fn hold_release_not_written_is_sent_later() {
     log.assert_closes(1).await;
 }
 
-/// A Siri release that was not sent in time is sent by the drop.
+/// A Siri release that was not sent in time is sent later: the key up by
+/// its hold, then `_siriStop` by the drop.
 #[tokio::test]
 async fn siri_release_not_written_is_sent_later() {
     let (client, log, blocked) = connect_gated().await;
@@ -618,15 +619,60 @@ async fn siri_release_not_written_is_sent_later() {
         .start_siri(&companion::SiriOptions::default())
         .await
         .unwrap();
+    // The answer to `_siriStart` comes before the writes are blocked.
+    settle(&client).await;
     for size in 1..=3 {
         siri.send(&vec![0; size]).await.unwrap();
     }
     block_writes(&client, &blocked).await;
+    // The error of the key up, which is the first release message.
     let err = siri.finish().await.unwrap_err();
+    assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
+    unblock_writes(&blocked);
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "1+2+3", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// Polls `future` once. `None` if it waits.
+fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> Option<F::Output> {
+    use std::task::{Context, Poll, Waker};
+
+    match future.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+/// A `_siriStop` that was not sent in time, after the key up was answered,
+/// is sent by the drop.
+#[tokio::test]
+async fn siri_stop_not_written_is_sent_later() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    siri.send(&[0]).await.unwrap();
+    let mut finish = Box::pin(siri.finish());
+    // Queues the audio and the key up, and waits for the answer to the key up.
+    assert!(poll_once(finish.as_mut()).is_none());
+    // The answer to the key up comes before the writes are blocked.
+    settle(&client).await;
+    block_writes(&client, &blocked).await;
+    let err = finish.await.unwrap_err();
     assert!(matches!(err, Error::SendTimeout("_siriStop")), "{err}");
     unblock_writes(&blocked);
     settle(&client).await;
-    assert_eq!(log.lock().unwrap().siri, ["start", "1+2+3", "stop"]);
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "1", "up", "stop"]
+    );
     drop(client);
     log.assert_closes(1).await;
 }
@@ -671,16 +717,27 @@ async fn press_not_written_sends_no_release() {
     assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
     let err = client.button_down(HidCommand::Up).await.unwrap_err();
     assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
+    // The click and the press of the Siri key are removed, so no
+    // `_siriStart` and no release are sent.
     let options = companion::SiriOptions::default();
     let err = client.start_siri(&options).await.err().unwrap();
-    assert!(matches!(err, Error::SendTimeout("_siriStart")), "{err}");
+    assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
     unblock_writes(&blocked);
     settle(&client).await;
+    {
+        let log = log.lock().unwrap();
+        assert!(log.hid.is_empty(), "{:?}", log.hid);
+        assert!(log.siri.is_empty(), "{:?}", log.siri);
+    }
+    // The next start works.
+    drop(client.start_siri(&options).await.unwrap());
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "up", "stop"]
+    );
     drop(client);
     log.assert_closes(1).await;
-    let log = log.lock().unwrap();
-    assert!(log.hid.is_empty(), "{:?}", log.hid);
-    assert!(log.siri.is_empty(), "{:?}", log.siri);
 }
 
 /// Message with `len` bytes of data, which the fake device ignores.
@@ -755,6 +812,8 @@ async fn siri_audio_kept_when_outbox_full() {
         .start_siri(&companion::SiriOptions::default())
         .await
         .unwrap();
+    // The answer to `_siriStart` comes before the writes are blocked.
+    settle(&client).await;
     block_writes(&client, &blocked).await;
     // One audio event in the outbox, before the outbox is full.
     let before = tokio::time::Instant::now();
@@ -777,7 +836,7 @@ async fn siri_audio_kept_when_outbox_full() {
     assert!(matches!(err, Error::QueueFull), "{err}");
     unblock_writes(&blocked);
     // The first audio event was in the outbox, so the outbox has room now.
-    log.wait(|l| l.siri.len() >= 2).await;
+    log.wait(|l| l.siri.len() >= 4).await;
     // A late event is sent with no timer too.
     let before = tokio::time::Instant::now();
     siri.send(&[0; 11]).await.unwrap();
@@ -785,7 +844,16 @@ async fn siri_audio_kept_when_outbox_full() {
     siri.finish().await.unwrap();
     assert_eq!(
         log.lock().unwrap().siri,
-        ["start", "1+2+3+4+5", "6+7+8+9+10", "11", "stop"]
+        [
+            "click",
+            "down",
+            "start",
+            "1+2+3+4+5",
+            "6+7+8+9+10",
+            "11",
+            "up",
+            "stop"
+        ]
     );
     drop(client);
     log.assert_closes(1).await;
@@ -1883,16 +1951,28 @@ async fn siri() {
     assert_eq!(
         log.siri,
         [
+            "click",
+            "down",
             "start",
             "1+2+3+4+5",
             "6+7+8+9+10",
             "11+12",
+            "up",
             "stop",
+            "click",
+            "down",
             "start",
+            "up",
             "stop"
         ]
     );
+    assert_eq!(
+        log.hid,
+        [(10, 0), (10, 1), (10, 2), (10, 0), (10, 1), (10, 2)]
+    );
     assert_eq!(log.siri_ptt, [None; 4]);
+    // Without `set_gain`, the level of packets from `send` is 1.0.
+    assert_eq!(log.siri_levels, [1.0; 3]);
 }
 
 #[tokio::test]
@@ -2307,6 +2387,14 @@ async fn siri_kept_over_close() {
     let mut kept = kept;
     let err = kept.send(&[1, 2, 3]).await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
+    #[cfg(feature = "opus")]
+    {
+        let err = kept.push_pcm(&[0; 320]).await.unwrap_err();
+        assert!(matches!(err, Error::Closed), "{err}");
+    }
+    // The release cannot be sent.
+    let err = kept.finish().await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
     log.assert_closes(1).await;
 }
 
@@ -2417,12 +2505,24 @@ async fn siri_endpoint() {
     assert!(!siri.ended());
     send_until_ended(&mut siri).await;
     siri.send(&[3]).await.unwrap();
+    // The `Siri` saw the endpoint, so no `_siriStop` is owed: a Menu press
+    // sends none.
+    client.press(HidCommand::Menu).await.unwrap();
     siri.finish().await.unwrap();
     settle(&client).await;
-    // No `_siriStop` after `_siriEndpoint`: the device already ended the session.
+    // No `_siriStop` after `_siriEndpoint`: the device already ended the
+    // session. The key up is still sent.
     assert_eq!(
         log.lock().unwrap().siri,
-        ["start", "99+1+1+1+1", "endpoint reply"]
+        [
+            "click",
+            "down",
+            "start",
+            "99+1+1+1+1",
+            "endpoint reply",
+            "menu",
+            "up"
+        ]
     );
     // Other subscribers get the event too.
     assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e == Event::SiriEndpoint));
@@ -2435,7 +2535,10 @@ async fn siri_endpoint() {
     siri.send(&[4]).await.unwrap();
     siri.finish().await.unwrap();
     settle(&client).await;
-    assert_eq!(log.lock().unwrap().siri[3..], ["start", "1", "stop"]);
+    assert_eq!(
+        log.lock().unwrap().siri[7..],
+        ["click", "down", "start", "1", "up", "stop"]
+    );
     drop(client);
     log.assert_closes(1).await;
 }
@@ -2468,7 +2571,15 @@ async fn siri_endpoint_before_audio() {
     settle(&client).await;
     assert_eq!(
         log.lock().unwrap().siri,
-        ["start", "endpoint reply", "1", "stop"]
+        [
+            "click",
+            "down",
+            "start",
+            "endpoint reply",
+            "1",
+            "up",
+            "stop"
+        ]
     );
 
     // An endpoint while packets are kept but not sent yet, then one after
@@ -2491,10 +2602,18 @@ async fn siri_endpoint_before_audio() {
     siri.send(&[3]).await.unwrap(); // Not sent.
     siri.finish().await.unwrap();
     settle(&client).await;
-    // No release after the second endpoint.
+    // No `_siriStop` after the second endpoint, only the key up.
     assert_eq!(
-        log.lock().unwrap().siri[4..],
-        ["start", "endpoint reply", "1+1+1+1+1", "endpoint reply"]
+        log.lock().unwrap().siri[7..],
+        [
+            "click",
+            "down",
+            "start",
+            "endpoint reply",
+            "1+1+1+1+1",
+            "endpoint reply",
+            "up"
+        ]
     );
 
     // Dropped after an endpoint before audio: the release is sent.
@@ -2506,14 +2625,15 @@ async fn siri_endpoint_before_audio() {
     drop(siri);
     settle(&client).await;
     assert_eq!(
-        log.lock().unwrap().siri[8..],
-        ["start", "endpoint reply", "stop"]
+        log.lock().unwrap().siri[14..],
+        ["click", "down", "start", "endpoint reply", "up", "stop"]
     );
     drop(client);
     log.assert_closes(1).await;
 }
 
-/// Dropping Siri after the device stopped recording sends no release either.
+/// Dropping Siri after the device stopped recording sends the key up and no
+/// `_siriStop`.
 #[tokio::test]
 async fn siri_dropped_after_endpoint() {
     let (client, log) = connect().await;
@@ -2531,7 +2651,14 @@ async fn siri_dropped_after_endpoint() {
     settle(&client).await;
     assert_eq!(
         log.lock().unwrap().siri,
-        ["start", "99+1+1+1+1", "endpoint reply"]
+        [
+            "click",
+            "down",
+            "start",
+            "99+1+1+1+1",
+            "endpoint reply",
+            "up"
+        ]
     );
     drop(client);
     log.assert_closes(1).await;
@@ -2584,14 +2711,72 @@ async fn siri_ended_then_closed() {
     );
     client.close().await.unwrap();
     siri.send(&[3]).await.unwrap();
+    #[cfg(feature = "opus")]
+    siri.push_pcm(&[0; 320]).await.unwrap();
     let err = siri.send(&vec![0; 65_536]).await.unwrap_err();
     assert!(
         matches!(err, Error::InvalidArgument(Argument::PacketSize)),
         "{err}"
     );
-    // No release is sent, so a closed connection is not an error.
+    // The session is over on the device, so the key up that cannot be sent
+    // on the closed connection is not an error.
     siri.finish().await.unwrap();
     assert!(!log.lock().unwrap().siri.iter().any(|s| s == "stop"));
+    log.assert_closes(1).await;
+}
+
+/// A connection that closed after a Menu press ended the session, before the
+/// answer to `_siriStart` was read, is no start error: `finish` returns `Ok`.
+#[tokio::test]
+async fn siri_ended_then_closed_before_start_answer() {
+    let (client, log) = connect_with(Log {
+        siri_start: SiriStartAnswer::Silent,
+        ..Log::default()
+    })
+    .await;
+    let siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    client.press(HidCommand::Menu).await.unwrap();
+    client.close().await.unwrap();
+    siri.finish().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "stop", "menu"]
+    );
+}
+
+/// A timeout that is too long for a sum with the time of now.
+#[tokio::test]
+async fn siri_with_longest_timeout() {
+    let (creds, controller) = pair().await;
+    let log = Fake::default();
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let mut opts = options();
+    opts.timeout = Duration::MAX;
+    opts.connect_timeout = Some(WAIT_LIMIT);
+    let run = async {
+        let client = companion::Client::connect_stream(client_io, &creds, &opts)
+            .await
+            .unwrap();
+        let mut siri = client
+            .start_siri(&companion::SiriOptions::default())
+            .await
+            .unwrap();
+        siri.send(b"Voice").await.unwrap();
+        siri.finish().await.unwrap();
+        settle(&client).await;
+        client
+    };
+    let client = tokio::time::timeout(WAIT_LIMIT, run).await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "5", "up", "stop"]
+    );
+    drop(client);
     log.assert_closes(1).await;
 }
 
@@ -2604,7 +2789,10 @@ async fn siri_without_audio() {
         .unwrap();
     assert!(matches!(siri.finish().await, Err(Error::SiriNoAudio)));
     settle(&client).await;
-    assert_eq!(log.lock().unwrap().siri, ["start", "stop"]);
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "up", "stop"]
+    );
     drop(client);
     log.assert_closes(1).await;
 }
@@ -2621,7 +2809,26 @@ async fn siri_ptt_flags() {
         "Siri { packets: 0, kept: 1, held: true, ended: false, ptt_flags: true, .. }"
     );
     siri.finish().await.unwrap();
-    assert_eq!(log.lock().unwrap().siri_ptt, [Some(1); 2]);
+    // Ended by a Menu press, which sends `_siriStop`.
+    let siri = client.start_siri(&options).await.unwrap();
+    client.press(HidCommand::Menu).await.unwrap();
+    siri.finish().await.unwrap();
+    // Dropped: the drop queues `_siriStop`.
+    drop(client.start_siri(&options).await.unwrap());
+    settle(&client).await;
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.siri,
+            [
+                "click", "down", "start", "2", "up", "stop", "click", "down", "start", "stop",
+                "menu", "up", "click", "down", "start", "up", "stop"
+            ]
+        );
+        // Each `_siriStart` and `_siriStop` has `_pttEligible` as a boolean,
+        // and no `_isVT`: the fake device checks both.
+        assert_eq!(log.siri_ptt, [Some(true); 6]);
+    }
     drop(client);
     log.assert_closes(1).await;
 }
@@ -2657,8 +2864,1120 @@ async fn siri_pcm() {
     drop(client);
     log.assert_closes(1).await;
     let log = log.lock().unwrap();
-    assert_eq!(log.siri.len(), 3);
-    assert_eq!(log.siri[1].split('+').count(), 3);
+    assert_eq!(log.siri.len(), 6, "{:?}", log.siri);
+    assert_eq!(log.siri[3].split('+').count(), 3);
+}
+
+/// Connects over an in-memory stream with a timeout of 100 ms.
+async fn connect_short(log: Log, max_silent_timeouts: u32) -> (companion::Client, Fake) {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(log);
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let mut opts = options();
+    opts.timeout = Duration::from_millis(100);
+    opts.connect_timeout = Some(WAIT_LIMIT);
+    opts.max_silent_timeouts = max_silent_timeouts;
+    let client = companion::Client::connect_stream(client_io, &creds, &opts)
+        .await
+        .unwrap();
+    (client, log)
+}
+
+/// Queues filler events until the outbox is full.
+async fn fill_outbox(client: &companion::Client) {
+    let mut queued = 0;
+    while client.send_event(&Filler(256 * 1024)).await.is_ok() {
+        queued += 1;
+        assert!(queued < 8, "outbox not full");
+    }
+}
+
+/// Like [`settle`], after the outbox was full: tries again until the request
+/// fits and is answered within the timeout of the client.
+async fn settle_full(client: &companion::Client) {
+    let retry = async {
+        while client.volume().await.is_err() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(WAIT_LIMIT, retry).await.unwrap();
+}
+
+/// True for the error answer of the fake device to a Siri message.
+const fn is_siri_refusal(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Companion(ratv_companion::Error::Device { code: -6705, .. })
+    )
+}
+
+/// The Siri setting comes from the answer to `FetchSiriStatus` when it can
+/// be read, else from the system info. A `SiriStatus` event that came before
+/// the answers stays.
+#[tokio::test]
+async fn siri_setting_read_from_fetch() {
+    // (Answer to the fetch, system info says off, event that says off, result.)
+    for (siri_fetch, siri_off, siri_off_event, enabled) in [
+        (SiriFetch::Same, false, false, true),
+        (SiriFetch::Same, true, false, false),
+        // The fetch says on, the system info says off.
+        (SiriFetch::On, true, false, true),
+        // The fetch says off, the system info says on.
+        (SiriFetch::Off, false, false, false),
+        // An error answer leaves the value of the system info.
+        (SiriFetch::Error, false, false, true),
+        (SiriFetch::Error, true, false, false),
+        // An answer that cannot be read leaves the value of the system info.
+        (SiriFetch::Empty, false, false, true),
+        (SiriFetch::Empty, true, false, false),
+        // Both answers say on, the event before them says off.
+        (SiriFetch::Same, false, true, false),
+    ] {
+        let (client, log) = connect_with(Log {
+            siri_off,
+            siri_fetch,
+            siri_off_event,
+            ..Log::default()
+        })
+        .await;
+        assert_eq!(
+            client.siri_enabled(),
+            Some(enabled),
+            "{siri_fetch:?} {siri_off} {siri_off_event}"
+        );
+        // The device answers the fetch only after `TVRCSessionStart`.
+        assert_eq!(log.lock().unwrap().siri_fetches, 1);
+        drop(client);
+        log.assert_closes(1).await;
+    }
+}
+
+/// A device that does not answer `FetchSiriStatus`: the connect ends at the
+/// time limit of the request, and the Siri setting is the one of the system
+/// info.
+#[tokio::test]
+async fn connect_without_siri_fetch_answer() {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(Log {
+        siri_fetch: SiriFetch::Silent,
+        siri_off: true,
+        ..Log::default()
+    });
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    pause_clock();
+    let mut opts = options();
+    // The time limit of each connect request.
+    let limit = Duration::from_millis(300);
+    opts.connect_timeout = Some(limit);
+    let start = tokio::time::Instant::now();
+    let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+    let client = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .unwrap();
+    // Not before the limit, and no other wait after it.
+    let elapsed = start.elapsed();
+    assert!(elapsed >= limit && elapsed < limit * 2, "{elapsed:?}");
+    assert_eq!(client.siri_enabled(), Some(false));
+    assert_eq!(log.lock().unwrap().siri_fetches, 1);
+    // The connection works.
+    client.press(HidCommand::Up).await.unwrap();
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// `start_siri` does not wait for the answer to `_siriStart`: without an
+/// answer it returns, and the audio is sent.
+#[tokio::test]
+async fn siri_start_does_not_wait_for_answer() {
+    let (client, log) = connect_with(Log {
+        siri_start: SiriStartAnswer::Silent,
+        ..Log::default()
+    })
+    .await;
+    pause_clock();
+    let before = tokio::time::Instant::now();
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        siri.send(&[1]).await.unwrap();
+    }
+    log.wait(|l| l.siri.len() >= 4).await;
+    // `finish` does not wait for the answer either.
+    siri.finish().await.unwrap();
+    // No wait for a time limit: the paused clock did not move.
+    assert_eq!(before.elapsed(), Duration::ZERO);
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "1+1+1+1+1", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// An error answer to `_siriStart` fails the next `send`, `push_pcm` and
+/// `finish` with that error. The audio is not sent, and Siri is released.
+#[tokio::test]
+async fn siri_start_refused() {
+    let (client, log) = connect_with(Log {
+        siri_start: SiriStartAnswer::Refuse,
+        ..Log::default()
+    })
+    .await;
+    let options = companion::SiriOptions::default();
+    let mut siri = client.start_siri(&options).await.unwrap();
+    // Kept: the answer cannot have come, because the background task has
+    // not run since `_siriStart` was queued.
+    for _ in 0..2 {
+        siri.send(&[1]).await.unwrap();
+    }
+    settle(&client).await;
+    for _ in 0..5 {
+        let err = siri.send(&[2]).await.unwrap_err();
+        assert!(is_siri_refusal(&err), "{err}");
+    }
+    #[cfg(feature = "opus")]
+    {
+        let err = siri.push_pcm(&[0; 1600]).await.unwrap_err();
+        assert!(is_siri_refusal(&err), "{err}");
+    }
+    assert!(!siri.ended());
+    assert_eq!(
+        format!("{siri:?}"),
+        "Siri { packets: 0, kept: 0, held: true, ended: false, ptt_flags: false, .. }"
+    );
+    let err = siri.finish().await.unwrap_err();
+    assert!(is_siri_refusal(&err), "{err}");
+    settle(&client).await;
+    // No audio. The start was sent, so `_siriStop` is sent too.
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "up", "stop"]
+    );
+    // The next start works.
+    log.lock().unwrap().siri_start = SiriStartAnswer::Accept;
+    let mut siri = client.start_siri(&options).await.unwrap();
+    siri.send(&[3]).await.unwrap();
+    siri.finish().await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().siri[5..],
+        ["click", "down", "start", "1", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// An error answer to `_siriStart` that comes while `finish` waits for the
+/// answer to the key up is returned by `finish`.
+#[tokio::test]
+async fn siri_start_refused_during_release() {
+    let (client, log) = connect_with(Log {
+        siri_start: SiriStartAnswer::RefuseAtKeyUp,
+        ..Log::default()
+    })
+    .await;
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    siri.send(&[1]).await.unwrap();
+    let err = siri.finish().await.unwrap_err();
+    assert!(is_siri_refusal(&err), "{err}");
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "1", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A start error comes before the `Ok` of an ended session: after a refused
+/// start and a Menu press, `finish` fails with the start error.
+#[tokio::test]
+async fn siri_start_refused_then_menu() {
+    let (client, log) = connect_with(Log {
+        siri_start: SiriStartAnswer::Refuse,
+        ..Log::default()
+    })
+    .await;
+    let siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    // Sends `_siriStop`. The refusal is read by `finish`.
+    client.press(HidCommand::Menu).await.unwrap();
+    assert!(siri.ended());
+    let err = siri.finish().await.unwrap_err();
+    assert!(is_siri_refusal(&err), "{err}");
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "stop", "menu", "up"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// Without an answer to `_siriStart` within the timeout, `finish` releases
+/// Siri and fails with `NoAnswer`.
+#[tokio::test]
+async fn siri_start_without_answer() {
+    let log = Log {
+        siri_start: SiriStartAnswer::Silent,
+        ..Log::default()
+    };
+    let (client, log) = connect_short(log, 0).await;
+    pause_clock();
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    // Kept: before the time limit, the start is not an error. `finish` does
+    // not send it after the start failed.
+    siri.send(&[1]).await.unwrap();
+    // A delay on purpose: past the time limit of `_siriStart`.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let err = siri.finish().await.unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("_siriStart")), "{err}");
+    assert!(!err.is_not_sent());
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "up", "stop"]
+    );
+    assert!(client.is_connected());
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A `_siriStart` without an answer counts as a silent timeout.
+#[tokio::test]
+async fn siri_start_without_answer_is_a_silent_timeout() {
+    let log = Log {
+        siri_start: SiriStartAnswer::Silent,
+        ..Log::default()
+    };
+    let (client, log) = connect_short(log, 1).await;
+    pause_clock();
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    // Before the time limit, the start is not an error.
+    siri.send(&[1]).await.unwrap();
+    // A delay on purpose: past the time limit of `_siriStart`.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for _ in 0..2 {
+        let err = siri.send(&[1]).await.unwrap_err();
+        assert!(matches!(err, Error::NoAnswer("_siriStart")), "{err}");
+    }
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason.as_deref(), Some(Error::NoAnswer("requests"))),
+        "{reason:?}"
+    );
+    drop(siri);
+    log.assert_closes(1).await;
+}
+
+/// An answer to `_siriStart` that is read only after the time limit still
+/// counts as an answer.
+#[tokio::test]
+async fn siri_start_answer_read_after_time_limit() {
+    let (client, log) = connect_short(Log::default(), 0).await;
+    pause_clock();
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    // A delay on purpose: past the time limit of `_siriStart`.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    siri.send(&[1]).await.unwrap();
+    siri.finish().await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "1", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A `_siriStart` that is still in the outbox at its time limit was not
+/// sent: `send` and `finish` fail with `SendTimeout`, the key up is sent, and
+/// no `_siriStop`.
+#[tokio::test]
+async fn siri_start_not_written() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    let options = companion::SiriOptions::default();
+    let mut start = Box::pin(client.start_siri(&options));
+    // Queues the click and the press of the Siri key.
+    assert!(poll_once(start.as_mut()).is_none());
+    // Both answers come before the writes are blocked.
+    settle(&client).await;
+    block_writes(&client, &blocked).await;
+    // Queues `_siriStart`, which stays in the outbox.
+    let mut siri = start.await.unwrap();
+    // A delay on purpose: past the time limit of `_siriStart`.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let err = siri.send(&[1]).await.unwrap_err();
+    assert!(matches!(err, Error::SendTimeout("_siriStart")), "{err}");
+    assert!(err.is_not_sent());
+    unblock_writes(&blocked);
+    let err = siri.finish().await.unwrap_err();
+    assert!(matches!(err, Error::SendTimeout("_siriStart")), "{err}");
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().siri, ["click", "down", "up"]);
+    // The next start works.
+    drop(client.start_siri(&options).await.unwrap());
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri[3..],
+        ["click", "down", "start", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// `finish` before the time limit of a `_siriStart` that is still in the
+/// outbox: the key up is not sent in time and is sent later, and no
+/// `_siriStop` is sent for the start that was not sent.
+#[tokio::test]
+async fn siri_finish_before_start_not_written() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    let options = companion::SiriOptions::default();
+    let mut start = Box::pin(client.start_siri(&options));
+    // Queues the click and the press of the Siri key.
+    assert!(poll_once(start.as_mut()).is_none());
+    // Both answers come before the writes are blocked.
+    settle(&client).await;
+    block_writes(&client, &blocked).await;
+    // Queues `_siriStart`, which stays in the outbox.
+    let siri = start.await.unwrap();
+    let before = tokio::time::Instant::now();
+    // The error of the key up, which is the first release message.
+    let err = siri.finish().await.unwrap_err();
+    assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
+    // The time limit of the key up only: no `_siriStop` is queued for the
+    // start that was not sent, so `finish` does not wait for one.
+    let elapsed = before.elapsed();
+    let limit = Duration::from_millis(100);
+    assert!(elapsed >= limit && elapsed < limit * 2, "{elapsed:?}");
+    unblock_writes(&blocked);
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().siri, ["click", "down", "up"]);
+    // The next start works.
+    drop(client.start_siri(&options).await.unwrap());
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri[3..],
+        ["click", "down", "start", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// When `_siriStart` does not fit in the outbox, `start_siri` fails and the
+/// key release is queued.
+#[tokio::test]
+async fn siri_start_not_queued_releases_key() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    let options = companion::SiriOptions::default();
+    let mut start = Box::pin(client.start_siri(&options));
+    // Queues the click and the press of the Siri key.
+    assert!(poll_once(start.as_mut()).is_none());
+    // Both answers come before the writes are blocked.
+    settle(&client).await;
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let err = start.await.err().unwrap();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    unblock_writes(&blocked);
+    // Not `settle`: its request does not fit while the outbox is full.
+    log.wait(|l| l.siri.len() >= 3).await;
+    assert_eq!(log.lock().unwrap().siri, ["click", "down", "up"]);
+    // The next start works.
+    settle_full(&client).await;
+    drop(client.start_siri(&options).await.unwrap());
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri[3..],
+        ["click", "down", "start", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// On a closed connection, `send` and `finish` fail with `Closed`, also when
+/// the answer to `_siriStart` has not come.
+#[tokio::test]
+async fn siri_closed_before_start_answer() {
+    let (client, log) = connect_with(Log {
+        siri_start: SiriStartAnswer::Silent,
+        ..Log::default()
+    })
+    .await;
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    let err = siri.send(&[1]).await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    let err = siri.finish().await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().siri, ["click", "down", "start"]);
+}
+
+/// A `Siri` that is dropped before the answer to `_siriStart` came sends
+/// the key up and `_siriStop`.
+#[tokio::test]
+async fn siri_dropped_before_start_answer() {
+    let (client, log) = connect_with(Log {
+        siri_start: SiriStartAnswer::Silent,
+        ..Log::default()
+    })
+    .await;
+    let siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    drop(siri);
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// When the outbox is full, `start_siri` queues nothing: no Siri key
+/// message and no release.
+#[tokio::test]
+async fn siri_key_not_queued_sends_nothing() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let options = companion::SiriOptions::default();
+    let err = client.start_siri(&options).await.err().unwrap();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    unblock_writes(&blocked);
+    settle_full(&client).await;
+    {
+        let log = log.lock().unwrap();
+        assert!(log.hid.is_empty(), "{:?}", log.hid);
+        assert!(log.siri.is_empty(), "{:?}", log.siri);
+    }
+    // The next start works.
+    drop(client.start_siri(&options).await.unwrap());
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// Siri key messages that are still in the outbox when the connection
+/// closes were not sent: the start fails with `Closed`.
+#[tokio::test]
+async fn siri_key_queued_at_close_is_not_sent() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    block_writes(&client, &blocked).await;
+    let options = companion::SiriOptions::default();
+    // `biased` polls the start first, and its first poll queues the click
+    // and the press.
+    let start = client.start_siri(&options);
+    let fail = async {
+        fail_writes(&blocked);
+    };
+    let both = async { tokio::join!(biased; start, fail) };
+    let (result, ()) = tokio::time::timeout(WAIT_LIMIT, both).await.unwrap();
+    let err = result.err().unwrap();
+    assert!(matches!(err, Error::Closed), "{err}");
+    assert!(err.is_not_sent());
+    assert!(!client.is_connected());
+    // Only writes fail, so the task still closes gracefully.
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().siri, Vec::<String>::new());
+}
+
+/// A refused click or press of the Siri key fails the start with that
+/// error. No `_siriStart` is sent, and the key release is queued.
+#[tokio::test]
+async fn siri_key_refused_releases_key() {
+    // `_hBtS` of the refused message: the click, then the press.
+    for state in [0, 1] {
+        let (client, log) = connect_with(Log {
+            siri_key_error: Some(state),
+            ..Log::default()
+        })
+        .await;
+        let options = companion::SiriOptions::default();
+        let err = client.start_siri(&options).await.err().unwrap();
+        assert!(is_siri_refusal(&err), "{state}: {err}");
+        settle(&client).await;
+        assert_eq!(log.lock().unwrap().siri, ["click", "down", "up"], "{state}");
+        // The next start works.
+        log.lock().unwrap().siri_key_error = None;
+        drop(client.start_siri(&options).await.unwrap());
+        settle(&client).await;
+        assert_eq!(
+            log.lock().unwrap().siri[3..],
+            ["click", "down", "start", "up", "stop"],
+            "{state}"
+        );
+        drop(client);
+        log.assert_closes(1).await;
+    }
+}
+
+/// A device that answers neither the click nor the press of the Siri key:
+/// the start fails with `NoAnswer`, sends no `_siriStart`, and queues the key
+/// release. The two requests count as one silent timeout.
+#[tokio::test]
+async fn siri_key_without_answer() {
+    let log = Log {
+        siri_key_silent: true,
+        ..Log::default()
+    };
+    let (client, log) = connect_short(log, 2).await;
+    pause_clock();
+    let options = companion::SiriOptions::default();
+    let start_fails = || async {
+        let start = client.start_siri(&options);
+        let result = tokio::time::timeout(WAIT_LIMIT, start).await.unwrap();
+        let err = result.err().unwrap();
+        assert!(matches!(err, Error::NoAnswer("_hidC")), "{err}");
+        assert!(!err.is_not_sent());
+    };
+    // One failed start is one of the two silent timeouts that close.
+    start_fails().await;
+    log.wait(|l| l.siri.len() >= 3).await;
+    // A wait for a close that must not come. The paused clock moves only
+    // when all tasks wait, so the task has handled the timeout and has read
+    // the answer to the key up when this sleep ends.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(client.is_connected());
+    assert_eq!(log.lock().unwrap().siri, ["click", "down", "up"]);
+    // The next start works.
+    log.lock().unwrap().siri_key_silent = false;
+    drop(client.start_siri(&options).await.unwrap());
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri[3..],
+        ["click", "down", "start", "up", "stop"]
+    );
+    // Two failed starts, one after the other, are two silent timeouts.
+    log.lock().unwrap().siri_key_silent = true;
+    start_fails().await;
+    log.wait(|l| l.siri.len() >= 11).await;
+    // As above.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(client.is_connected());
+    assert_eq!(log.lock().unwrap().siri[8..], ["click", "down", "up"]);
+    start_fails().await;
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason.as_deref(), Some(Error::NoAnswer("requests"))),
+        "{reason:?}"
+    );
+    log.assert_closes(1).await;
+}
+
+/// A refused key up or `_siriStop` fails `finish` with that error. Both
+/// release messages are sent.
+#[tokio::test]
+async fn siri_release_refused() {
+    // The key up is refused, then `_siriStop`.
+    for key_up in [true, false] {
+        let (client, log) = connect_with(Log {
+            siri_key_error: key_up.then_some(2),
+            siri_stop_error: !key_up,
+            ..Log::default()
+        })
+        .await;
+        let mut siri = client
+            .start_siri(&companion::SiriOptions::default())
+            .await
+            .unwrap();
+        siri.send(&[1]).await.unwrap();
+        let err = siri.finish().await.unwrap_err();
+        assert!(is_siri_refusal(&err), "{key_up}: {err}");
+        settle(&client).await;
+        assert_eq!(
+            log.lock().unwrap().siri,
+            ["click", "down", "start", "1", "up", "stop"],
+            "{key_up}"
+        );
+        drop(client);
+        log.assert_closes(1).await;
+    }
+}
+
+/// A `start_siri` whose future is dropped while it waits for the answers to
+/// the key messages queues the key release.
+#[tokio::test]
+async fn siri_start_dropped_releases_key() {
+    let (client, log) = connect().await;
+    let options = companion::SiriOptions::default();
+    let mut start = Box::pin(client.start_siri(&options));
+    // Queues the click and the press of the Siri key.
+    assert!(poll_once(start.as_mut()).is_none());
+    drop(start);
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().siri, ["click", "down", "up"]);
+    // The next start works.
+    drop(client.start_siri(&options).await.unwrap());
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri[3..],
+        ["click", "down", "start", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// `finish` with a full outbox fails with `QueueFull`, does not send the
+/// rest of the audio, and still releases Siri.
+#[tokio::test]
+async fn siri_finish_with_full_outbox_releases() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    // The answer to `_siriStart` comes before the writes are blocked.
+    settle(&client).await;
+    for _ in 0..2 {
+        siri.send(&[1]).await.unwrap();
+    }
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let err = siri.finish().await.unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    unblock_writes(&blocked);
+    // Not `settle`: its request does not fit while the outbox is full.
+    log.wait(|l| l.siri.len() >= 5).await;
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Menu press ends the Siri session: `_siriStop` is sent before the Menu
+/// key, `ended` is true, later audio is not sent, and `finish` sends only
+/// the key up and returns `Ok`.
+#[tokio::test]
+async fn menu_ends_siri() {
+    let (client, log) = connect().await;
+    let options = companion::SiriOptions::default();
+    // Without a `Siri`, only the key is sent.
+    client.press(HidCommand::Menu).await.unwrap();
+    let mut siri = client.start_siri(&options).await.unwrap();
+    // A Menu release does not end the session.
+    client
+        .button(HidCommand::Menu, ButtonState::Up)
+        .await
+        .unwrap();
+    assert!(!siri.ended());
+    // Before the first audio.
+    client.press(HidCommand::Menu).await.unwrap();
+    assert!(siri.ended());
+    siri.send(&[1]).await.unwrap(); // Not sent.
+    assert_eq!(
+        format!("{siri:?}"),
+        "Siri { packets: 0, kept: 0, held: true, ended: true, ptt_flags: false, .. }"
+    );
+    // Not `SiriNoAudio`: the session ended before.
+    siri.finish().await.unwrap();
+    // After the release: no second `_siriStop`.
+    client.press(HidCommand::Menu).await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().siri,
+        [
+            "menu", "click", "down", "start", "stop", "menu", "up", "menu"
+        ]
+    );
+
+    // After audio was sent.
+    let mut siri = client.start_siri(&options).await.unwrap();
+    for _ in 0..5 {
+        siri.send(&[1]).await.unwrap();
+    }
+    assert!(!siri.ended());
+    client.press(HidCommand::Menu).await.unwrap();
+    assert!(siri.ended());
+    siri.send(&[1]).await.unwrap(); // Not sent.
+    siri.finish().await.unwrap();
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri[8..],
+        ["click", "down", "start", "1+1+1+1+1", "stop", "menu", "up"]
+    );
+
+    // Ended by a Menu press and then dropped: only the key up is queued.
+    let siri = client.start_siri(&options).await.unwrap();
+    client.press(HidCommand::Menu).await.unwrap();
+    drop(siri);
+    // After a drop and after a `finish` that sent `_siriStop`, a Menu press
+    // sends no second one.
+    drop(client.start_siri(&options).await.unwrap());
+    client.press(HidCommand::Menu).await.unwrap();
+    let mut siri = client.start_siri(&options).await.unwrap();
+    siri.send(&[1]).await.unwrap();
+    siri.finish().await.unwrap();
+    client.press(HidCommand::Menu).await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().siri[15..],
+        [
+            "click", "down", "start", "stop", "menu", "up", "click", "down", "start", "up", "stop",
+            "menu", "click", "down", "start", "1", "up", "stop", "menu"
+        ]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Menu press from another task while `finish` waits for the answer to
+/// the key up: `_siriStop` is sent once, by the Menu press.
+#[tokio::test]
+async fn menu_during_finish_sends_one_stop() {
+    let (client, log) = connect().await;
+    let siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    let mut finish = Box::pin(siri.finish());
+    // Queues the key up and waits for its answer.
+    assert!(poll_once(finish.as_mut()).is_none());
+    client.press(HidCommand::Menu).await.unwrap();
+    // Not `SiriNoAudio`: `finish` sees that the session ended.
+    finish.await.unwrap();
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "up", "stop", "menu"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Menu press after the endpoint, before the `Siri` saw the endpoint in a
+/// call, still sends `_siriStop`. `finish` then sends none.
+#[tokio::test]
+async fn menu_after_endpoint_sends_one_stop() {
+    let (client, log) = connect().await;
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    for size in [99, 1, 1, 1, 1] {
+        siri.send(&vec![0; size]).await.unwrap();
+    }
+    log.wait(|l| l.siri.iter().any(|s| s == "endpoint reply"))
+        .await;
+    client.press(HidCommand::Menu).await.unwrap();
+    assert!(siri.ended());
+    siri.finish().await.unwrap();
+    settle(&client).await;
+    assert_eq!(
+        log.lock().unwrap().siri,
+        [
+            "click",
+            "down",
+            "start",
+            "99+1+1+1+1",
+            "endpoint reply",
+            "stop",
+            "menu",
+            "up"
+        ]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Menu press that does not fit in the outbox still ends the Siri session:
+/// `_siriStop` skips the outbox size limit, and no Menu key is sent.
+#[tokio::test]
+async fn menu_not_queued_still_ends_siri() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    let siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    // The answer to `_siriStart` comes before the writes are blocked.
+    settle(&client).await;
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let err = client.press(HidCommand::Menu).await.unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    assert!(siri.ended());
+    unblock_writes(&blocked);
+    // Not `settle`: its request does not fit while the outbox is full.
+    log.wait(|l| l.siri.len() >= 4).await;
+    settle_full(&client).await;
+    siri.finish().await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "stop", "up"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// While the device is asleep, `start_siri` clicks, presses and releases the
+/// Siri key, sends no `_siriStart`, and fails with `SiriAsleep`.
+#[tokio::test]
+async fn siri_asleep() {
+    let (client, log) = connect_with(Log {
+        attention: Some(1),
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(client.last_power_state(), AttentionState::Asleep);
+    let options = companion::SiriOptions::default();
+    let err = client.start_siri(&options).await.err().unwrap();
+    assert!(matches!(err, Error::SiriAsleep), "{err}");
+    assert!(!err.is_not_sent());
+    assert!(!err.is_transient());
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().siri, ["click", "down", "up"]);
+    assert_eq!(log.lock().unwrap().hid, [(10, 0), (10, 1), (10, 2)]);
+
+    // An error of a key message is returned in place of `SiriAsleep`: of
+    // the press, then of the key up.
+    for (state, from) in [(1, 3), (2, 6)] {
+        log.lock().unwrap().siri_key_error = Some(state);
+        let err = client.start_siri(&options).await.err().unwrap();
+        assert!(is_siri_refusal(&err), "{state}: {err}");
+        settle(&client).await;
+        assert_eq!(
+            log.lock().unwrap().siri[from..],
+            ["click", "down", "up"],
+            "{state}"
+        );
+    }
+    log.lock().unwrap().siri_key_error = None;
+
+    // After the device reports awake, Siri starts.
+    client.request(&SendSystemStatus(3)).await.unwrap();
+    let siri = client.start_siri(&options).await.unwrap();
+    assert!(matches!(siri.finish().await, Err(Error::SiriNoAudio)));
+    assert_eq!(
+        log.lock().unwrap().siri[9..],
+        ["click", "down", "start", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// With an unknown power state, Siri starts.
+#[tokio::test]
+async fn siri_starts_with_unknown_power_state() {
+    let (client, log) = connect_with(Log {
+        status_event: Some(0),
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(client.last_power_state(), AttentionState::Unknown);
+    let siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(siri.finish().await, Err(Error::SiriNoAudio)));
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "up", "stop"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// `set_gain` gives the level of the events of packets from `send`. Values
+/// outside 0.0 to 1.0 are limited, and NaN counts as 1.0.
+#[tokio::test]
+async fn siri_gain() {
+    let (client, log) = connect().await;
+    // The events are sent no faster than real time.
+    pause_clock();
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    for gain in [None, Some(0.25), Some(f32::NAN), Some(-1.0), Some(2.0)] {
+        if let Some(gain) = gain {
+            siri.set_gain(gain);
+        }
+        for _ in 0..5 {
+            siri.send(&[1]).await.unwrap();
+        }
+    }
+    // The level of the time when the event is sent.
+    siri.send(&[1]).await.unwrap();
+    siri.set_gain(0.5);
+    siri.finish().await.unwrap();
+    drop(client);
+    log.assert_closes(1).await;
+    assert_eq!(
+        log.lock().unwrap().siri_levels,
+        [1.0, 0.25, 1.0, 0.0, 1.0, 0.5]
+    );
+}
+
+/// The level of an event from `push_pcm` is the root mean square of its
+/// samples, where 1.0 is full scale. The silence that fills the last frame
+/// counts.
+#[cfg(feature = "opus")]
+#[tokio::test]
+async fn siri_pcm_levels() {
+    let (client, log) = connect().await;
+    // The events are sent no faster than real time.
+    pause_clock();
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    // The gain is only for packets from `send`.
+    siri.set_gain(0.75);
+    // Silence, full scale and half of full scale: one event of 5 packets each.
+    for sample in [0, i16::MIN, 16_384] {
+        siri.push_pcm(&[sample; 1600]).await.unwrap();
+    }
+    // Half a frame at half of full scale. `finish` fills the frame.
+    siri.push_pcm(&[16_384; 160]).await.unwrap();
+    siri.finish().await.unwrap();
+    drop(client);
+    log.assert_closes(1).await;
+    let log = log.lock().unwrap();
+    let packets: Vec<usize> = log.siri[3..7]
+        .iter()
+        .map(|event| event.split('+').count())
+        .collect();
+    assert_eq!(packets, [5, 5, 5, 1]);
+    assert_eq!(log.siri_levels[..3], [0.0, 1.0, 0.5]);
+    // The root mean square of 160 samples of 0.5 and 160 samples of 0.0.
+    let expected = 0.5 / std::f64::consts::SQRT_2;
+    let level = log.siri_levels[3];
+    assert!((level - expected).abs() < 1e-6, "{level}");
+    assert_eq!(log.siri_levels.len(), 4);
+}
+
+/// Packets from `send` and audio from `push_pcm` in one `Siri`: every packet
+/// is sent, and an event with a packet from `send` gets the gain.
+#[cfg(feature = "opus")]
+#[tokio::test]
+async fn siri_send_then_pcm() {
+    let (client, log) = connect().await;
+    // The events are sent no faster than real time.
+    pause_clock();
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        siri.send(&[1]).await.unwrap();
+    }
+    siri.push_pcm(&[16_384; 1600]).await.unwrap();
+    siri.finish().await.unwrap();
+    drop(client);
+    log.assert_closes(1).await;
+    let log = log.lock().unwrap();
+    assert_eq!(log.siri.len(), 7, "{:?}", log.siri);
+    assert!(log.siri[3].starts_with("1+1+"), "{:?}", log.siri);
+    assert_eq!(log.siri[3].split('+').count(), 5);
+    assert_eq!(log.siri[4].split('+').count(), 2);
+    assert_eq!(log.siri_levels, [1.0, 0.5]);
+}
+
+/// `push_pcm` keeps the packets and their levels in buffers that grow only
+/// for the first event, so a push that sends no event allocates nothing.
+/// The counter is per thread.
+#[cfg(feature = "opus")]
+#[tokio::test]
+async fn siri_push_pcm_allocations() {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use allocation_counter::measure;
+
+    let (client, log) = connect().await;
+    // The events are sent no faster than real time.
+    pause_clock();
+    let mut siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    let kept = |siri: &companion::Siri| -> usize {
+        let text = format!("{siri:?}");
+        let rest = &text[text.find("kept: ").unwrap() + "kept: ".len()..];
+        rest[..rest.find(',').unwrap()].parse().unwrap()
+    };
+    // One frame of 320 samples of noise, each sample shifted right by
+    // `shift`, so each shift has its own level.
+    let noise = |shift: u32| -> Vec<i16> {
+        let mut seed = 1u32;
+        (0..320)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                ((seed >> 16) as i16) >> shift
+            })
+            .collect()
+    };
+    // The first event starts the encoder and sizes the buffers. It is the
+    // loudest one.
+    let pcm = noise(0);
+    for _ in 0..5 {
+        siri.push_pcm(&pcm).await.unwrap();
+    }
+    assert_eq!(kept(&siri), 0);
+    for (shift, event) in (1..=4).zip(1..) {
+        let pcm = noise(shift);
+        for count in 1..=4 {
+            let info = measure(|| {
+                let push = pin!(siri.push_pcm(&pcm));
+                // Fewer than 5 packets are kept: nothing waits.
+                let poll = push.poll(&mut Context::from_waker(Waker::noop()));
+                assert!(matches!(poll, Poll::Ready(Ok(()))));
+            });
+            assert_eq!(kept(&siri), count);
+            assert_eq!(info.count_total, 0, "push_pcm allocated {info:?}");
+        }
+        // Sends an event with the 5 kept packets.
+        siri.push_pcm(&pcm).await.unwrap();
+        assert_eq!(kept(&siri), 0);
+        log.wait(|l| l.siri_levels.len() > event).await;
+        // The level is measured from the samples of this event.
+        let levels = log.lock().unwrap().siri_levels.clone();
+        assert!(levels[event] < levels[event - 1], "{levels:?}");
+    }
+    siri.finish().await.unwrap();
+    drop(client);
+    log.assert_closes(1).await;
+    let log = log.lock().unwrap();
+    assert_eq!(log.siri.len(), 10, "{:?}", log.siri);
+    assert!(log.siri[3..8].iter().all(|e| e.split('+').count() == 5));
 }
 
 /// Over Companion, `ratv::Siri::send` keeps the packet in buffers that grow
@@ -2718,14 +4037,14 @@ async fn apple_tv_siri_send_allocations() {
     tv.close().await.unwrap();
     log.assert_closes(1).await;
     let log = log.lock().unwrap();
-    assert_eq!(log.siri.len(), 13, "{:?}", log.siri);
-    assert!(log.siri[1..12].iter().all(|e| e == "40+40+40+40+40"));
+    assert_eq!(log.siri.len(), 16, "{:?}", log.siri);
+    assert!(log.siri[3..14].iter().all(|e| e == "40+40+40+40+40"));
 }
 
 #[cfg(feature = "mrp")]
 #[tokio::test]
 async fn apple_tv_siri_uses_companion() {
-    use ratv::{AppleTv, Endpoints, Siri};
+    use ratv::{AppleTv, Endpoints, Key, Siri};
 
     let (creds, controller) = pair().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2750,6 +4069,7 @@ async fn apple_tv_siri_uses_companion() {
     assert!(matches!(siri, Siri::Companion(_)));
     let shared: &Siri = &siri;
     assert!(!shared.ended());
+    siri.set_gain(0.25);
     siri.send(&b"Hey"[..]).await.unwrap();
     // Counts and flags, no audio.
     assert_eq!(
@@ -2757,7 +4077,21 @@ async fn apple_tv_siri_uses_companion() {
         "Companion(Siri { packets: 0, kept: 1, held: true, ended: false, ptt_flags: false, .. })"
     );
     siri.finish().await.unwrap();
-    assert_eq!(log.lock().unwrap().siri, ["start", "3", "stop"]);
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "3", "up", "stop"]
+    );
+    // The level of `set_gain`.
+    assert_eq!(log.lock().unwrap().siri_levels, [0.25]);
+    // A Menu key over Companion ends the session.
+    let siri = tv.start_siri().await.unwrap();
+    tv.press(Key::Menu).await.unwrap();
+    assert!(siri.ended());
+    siri.finish().await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().siri[6..],
+        ["click", "down", "start", "stop", "menu", "up"]
+    );
     assert_eq!(tv.siri_enabled(), Some(true));
     assert_eq!(tv.guide_supported(), Some(true));
     assert_eq!(tv.media_controls(), Some(MediaControlFlags(0x103)));
@@ -3385,7 +4719,7 @@ async fn drop_after_siri_is_graceful() {
     log.assert_closes(1).await;
     let log = log.lock().unwrap();
     assert!(log.session_stopped);
-    assert_eq!(log.siri, ["start", "4", "stop"]);
+    assert_eq!(log.siri, ["click", "down", "start", "4", "up", "stop"]);
 }
 
 /// A `Fake` panics when it is dropped after a client session started on it,

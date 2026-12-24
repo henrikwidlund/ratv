@@ -8,8 +8,12 @@ use crate::{Error, companion, mrp};
 ///
 /// Siri is released when this is dropped, but call [`finish`](Self::finish)
 /// to send the rest of the audio and to know whether the release failed.
-/// Over Companion, no release is sent after the device stopped recording, if
-/// audio was sent.
+/// Over Companion, the Siri key is held down while this exists, and the
+/// release is the Siri key up and then `_siriStop`. After the session ended
+/// (see [`ended`](Self::ended)), only the key up is sent. A start error over
+/// Companion shows in [`send`](Self::send), `push_pcm` or
+/// [`finish`](Self::finish), see
+/// [`companion::Client::start_siri`](crate::companion::Client::start_siri).
 /// It holds a client clone, so dropping the other clones does not stop the connection.
 #[must_use = "Siri stays active until `finish` is called or this is dropped"]
 #[derive(Debug)]
@@ -58,10 +62,16 @@ impl Siri {
     /// Sends one Opus packet of 20 ms, 16 kHz, mono.
     /// Send one packet every 20 ms. A packet over 65535 bytes gives
     /// [`Error::InvalidArgument`]. On a closed connection, fails with
-    /// [`Error::Closed`], unless the device stopped recording before (see
+    /// [`Error::Closed`], unless the Companion session ended before (see
     /// [`ended`](Self::ended)). Over MRP, fails with
     /// [`Error::SiriNotRecording`] after 30 s of audio kept while the device
     /// does not record.
+    /// Over Companion, when the start failed (an error answer to
+    /// `_siriStart`, [`Error::NoAnswer`] or [`Error::SendTimeout`] after its
+    /// time limit, or a connection that closed), this call and each later
+    /// one fails with that error and the audio is dropped; call
+    /// [`finish`](Self::finish) then. The event of the packet carries the
+    /// level of [`set_gain`](Self::set_gain), or 1.0.
     /// On [`Error::QueueFull`] the packet is kept and sent with the next
     /// call; do not send it again. Over Companion, it is also kept if the
     /// returned future is dropped.
@@ -77,10 +87,12 @@ impl Siri {
     }
 
     /// Sends signed 16-bit, 16 kHz, mono PCM in chunks of any size.
-    /// Do not mix with [`send`](Self::send). Fails with [`Error::Closed`]
-    /// and, over MRP, [`Error::SiriNotRecording`] as [`send`](Self::send)
+    /// Do not mix with [`send`](Self::send). Fails with [`Error::Closed`],
+    /// over Companion with the start error, and, over MRP,
+    /// [`Error::SiriNotRecording`] as [`send`](Self::send)
     /// does; then the samples of a frame that is not full yet are dropped
-    /// with the kept audio.
+    /// with the kept audio. Over Companion, each event carries the level of
+    /// its samples: their root mean square, where 1.0 is full scale.
     /// On [`Error::QueueFull`] the audio is kept and sent with the next call;
     /// do not push it again. Over Companion, it is also kept if the returned
     /// future is dropped.
@@ -92,10 +104,23 @@ impl Siri {
         }
     }
 
-    /// True after the device stopped recording. Call
-    /// [`finish`](Self::finish) then. Always false for MRP. Over Companion,
-    /// a stop of recording that the device reports before the first audio
-    /// is sent does not count, see
+    /// Sets the level of the Companion audio events that are sent after this
+    /// call, for packets from [`send`](Self::send): 0.0 is silence, 1.0 is
+    /// full scale. Other values are limited to this range, and NaN counts as
+    /// 1.0. See [`companion::Siri::set_gain`](crate::companion::Siri::set_gain).
+    /// Does nothing over MRP, which sends no level.
+    pub const fn set_gain(&mut self, gain: f32) {
+        match self {
+            Self::Companion(s) => s.set_gain(gain),
+            Self::Mrp(_) => {}
+        }
+    }
+
+    /// True after the session ended: the device stopped recording, or, over
+    /// Companion, a Menu key press over the same Companion connection ended
+    /// it. Call [`finish`](Self::finish) then. Always false for MRP. Over
+    /// Companion, a stop of recording that the device reports before the
+    /// first audio is sent does not count, see
     /// [`companion::Siri::ended`](crate::companion::Siri::ended).
     #[must_use]
     pub fn ended(&self) -> bool {
@@ -115,9 +140,12 @@ impl Siri {
     /// [`Error::SiriNotRecording`] if it does not start in time, or at once
     /// if a send already failed with it and no audio was kept or sent after
     /// that. Over
-    /// Companion, after the device stopped recording (see
-    /// [`ended`](Self::ended)), and audio was sent, no release is sent and
-    /// this does not fail with [`Error::Closed`], see
+    /// Companion, the release is the Siri key up and then `_siriStop`, and
+    /// this waits for the answer to each. After the session ended (see
+    /// [`ended`](Self::ended)), only the key up is sent and
+    /// this does not fail with [`Error::Closed`] for it. When the start
+    /// failed, the rest of the audio is not sent, Siri is released, and this
+    /// fails with the start error, unless the release fails. See
     /// [`companion::Siri::finish`](crate::companion::Siri::finish).
     /// Fails with [`Error::QueueFull`] if the outbox is full: the rest of the
     /// audio is not sent, and Siri is released.
