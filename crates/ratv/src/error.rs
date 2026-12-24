@@ -600,7 +600,9 @@ impl Error {
     /// Companion `start_siri` sends the Siri key and then `_siriStart`. When
     /// the Siri key press was not sent, no key release is sent. When
     /// `_siriStart` was not sent, no `_siriStop` is sent, but the key release
-    /// is. [`Error::SiriAsleep`] gives false: the Siri key was sent.
+    /// is. The exception is a Menu press before the start error was
+    /// returned: its `_siriStop` is still sent. [`Error::SiriAsleep`] gives
+    /// false: the Siri key was sent.
     ///
     /// `double_tap` is not covered: when it fails, some of its 4 messages can
     /// still be sent.

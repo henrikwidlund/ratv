@@ -318,8 +318,10 @@ impl Siri {
     /// When the start failed (see [`send`](Self::send)), the rest of the
     /// audio is not sent, Siri is released, and this fails with the start
     /// error, unless the release fails. No `_siriStop` is sent for a
-    /// `_siriStart` that was not sent ([`Error::is_not_sent`]). This call
-    /// does not wait for an answer to `_siriStart` that has not come.
+    /// `_siriStart` that was not sent ([`Error::is_not_sent`]). The
+    /// exception is a Menu press before the start error was read: its
+    /// `_siriStop` is still sent. This call does not wait for an answer to
+    /// `_siriStart` that has not come.
     ///
     /// Fails with [`Error::SiriNoAudio`] if no audio was sent, for example
     /// because none was given, and with [`Error::Closed`] on a closed

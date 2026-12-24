@@ -157,8 +157,10 @@ struct Shared {
     /// [`STOP_OWED`] or [`STOP_OWED_PTT`] while a [`Siri`](super::Siri) has
     /// queued `_siriStart` and no side has taken the `_siriStop` for it, else
     /// [`STOP_NOT_OWED`]. Only the side that swaps it to [`STOP_NOT_OWED`]
-    /// may send `_siriStop`, so it is sent at most once for a session. That
-    /// side sends none for a start that was not sent.
+    /// may send `_siriStop`, so it is sent at most once for a session. A
+    /// [`Siri`](super::Siri) sends none for a start that was not sent. A Menu
+    /// key sends it also for a start that is not sent yet or was removed
+    /// from the outbox.
     siri_stop_owed: AtomicU8,
     /// Number of Siri sessions that a Menu key ended, see [`Client::button`].
     siri_stops: AtomicU32,
