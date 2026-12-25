@@ -1,15 +1,16 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ratv_companion::message::{
     self, Account, App, AttentionState, ButtonState, Event, FetchAccounts, FetchApps,
     FetchAttentionState, FetchSiriStatus, FetchSupportedActions, Hid, HidClick, HidCommand,
-    Interest, LaunchApp, MediaControl, MediaControlFlags, Message, MessageType, Outgoing,
-    SessionStart, SessionStop, SiriEndpointReply, SiriStop, SwitchAccount, SystemInfo,
-    TextInputStart, TextInputStop, Touch, TouchPhase, TouchStart, TvRemoteSessionStart, event,
+    Interest, LaunchApp, MediaControl, MediaControlFlags, Message, MessageType, NoHandlerReply,
+    Outgoing, SessionStart, SessionStop, SiriStop, SwitchAccount, SystemInfo, TextInputStart,
+    TextInputStop, Touch, TouchPhase, TouchStart, TouchStop, TvRemoteSessionStart,
+    TvRemoteSessionStop, event,
 };
 use ratv_companion::now_playing::{FetchNowPlaying, NowPlaying};
 use ratv_companion::text_input::{self, TextInputCommand, TextSession};
@@ -56,11 +57,45 @@ const WAKE_AFTER_SLEEP: Duration = Duration::from_secs(6);
 /// outbox can be larger than this by one message. These skip it: the button
 /// releases of `press` (also the screensaver key up), `hold` and
 /// `ButtonHold`, the finger lifts of `swipe` and `tap`, the releases from the
-/// drop guards of these and of `double_tap`, the Siri stop, the
-/// `_siriEndpoint` reply, and the session stop of `close` and of the drop of
-/// the last clone. Releases sent with the public `button` and `touch`, also
-/// the ones `double_tap` sends, do not.
+/// drop guards of these and of `double_tap`, the Siri stop, the answer to
+/// `_siriEndpoint`, and the close messages of `close` and of the drop of the
+/// last clone (at most 8, see [`Inner::queue_stops`]). Releases sent with
+/// the public `button` and `touch`, also the ones `double_tap` sends, do
+/// not. The answer to another request of the device does not either: it is
+/// dropped when the outbox is full.
 const MAX_OUTBOX: usize = 1 << 20;
+/// Longest wait of `close` for the answers to the close requests before
+/// `_sessionStop`, as the iPhone remote of iOS 27.3.1 waits.
+const STOP_WAIT: Duration = Duration::from_secs(2);
+/// Registrations that the close removes, in the order of the iPhone remote
+/// of iOS 27.3.1. It removes none for `TVSystemStatus`, and the library none
+/// for `SystemStatus`.
+const DEREGISTERED: [&str; 4] = [
+    event::SUPPORTED_ACTIONS,
+    event::NOW_PLAYING_INFO,
+    event::SIRI_STATUS,
+    event::MEDIA_CONTROL,
+];
+
+/// Own session id of the next connect, see [`take_id`]. One counter for the
+/// process, as rapportd of tvOS 27.3.1 keeps one as a client.
+static SESSION_IDS: AtomicU32 = AtomicU32::new(1);
+
+/// `id`, or 1 for 0: the transaction id and the session id skip 0.
+const fn nonzero_id(id: u32) -> u32 {
+    if id == 0 { 1 } else { id }
+}
+
+/// The id after `id`: adds 1, and skips 0 when the counter wraps.
+const fn id_after(id: u32) -> u32 {
+    nonzero_id(id.wrapping_add(1))
+}
+
+/// Takes the id that `counter` holds and stores the one after it, see
+/// [`id_after`].
+fn take_id(counter: &AtomicU32) -> u32 {
+    counter.update(Ordering::Relaxed, Ordering::Relaxed, id_after)
+}
 
 /// Connected Companion session.
 ///
@@ -73,8 +108,9 @@ const MAX_OUTBOX: usize = 1 << 20;
 ///
 /// When the last clone is dropped, the task stops the session and closes the
 /// connection as `close` does, in the background, within 1 s, while the
-/// runtime runs. It does not wait for the answer to the stop request.
-/// `close` waits for the close.
+/// runtime runs: it sends the same close messages in the same order,
+/// `_sessionStop` last, without a wait for their answers. `close` waits for
+/// the close.
 #[derive(Debug, Clone)]
 pub struct Client {
     inner: Arc<Inner>,
@@ -97,31 +133,118 @@ struct Inner {
     touch_base: Instant,
     /// True while a [`Siri`](super::Siri) exists.
     siri_active: AtomicBool,
+    /// `_i` of the `_touchStart` answer that came before the connect
+    /// returned. The close sends `_touchStop` with it.
+    touch_id: OnceLock<i64>,
+    /// True when the newest `_tiStart` that finished, at connect or in a
+    /// text call, was answered in time without an error. The close then
+    /// sends `_tiStop`.
+    text_started: AtomicBool,
     span: Span,
 }
 
 impl Drop for Inner {
     /// Tells the task to stop the session and close the connection. The task
     /// is not aborted, so that it can close it cleanly, which takes up to
-    /// [`link::CLOSE_LIMIT`]. No stop request is sent without a session, or
-    /// when [`Client::close`] already queued one.
+    /// [`link::CLOSE_LIMIT`]. See [`Inner::close_now`] for the close
+    /// messages.
     fn drop(&mut self) {
-        let session_id = *self.session_id.get_mut();
-        {
-            let mut out = self.shared.outbox();
-            // After the end of the task, nothing reads the outbox.
-            if self.link.is_open() {
-                if session_id != 0 && !out.close {
-                    let next = self.xid.get_mut();
-                    let xid = *next;
-                    *next = xid.wrapping_add(1);
-                    let _ = out.push(&SessionStop { session_id }, xid, true);
-                }
-                out.close = true;
-            }
-        }
+        self.close_now(&mut self.shared.outbox());
         self.shared.wake.notify_one();
         self.shared.dropped.notify_one();
+    }
+}
+
+/// A close request that [`Client::close`] waits for: its message identifier
+/// and the receiver of its answer.
+type StopWait = Option<(&'static str, oneshot::Receiver<Reply>)>;
+
+impl Inner {
+    /// Queues each close message that is not queued yet, `_sessionStop`
+    /// last, with no wait for answers, and tells the task to close. Does
+    /// nothing after the end of the task, which does not read it then.
+    fn close_now(&self, out: &mut Outbox) {
+        if !self.link.is_open() {
+            return;
+        }
+        self.queue_stops(out, false);
+        self.queue_session_stop(out, false);
+        out.close = true;
+    }
+
+    /// Queues the close messages before `_sessionStop`, in the order of the
+    /// iPhone remote of iOS 27.3.1: `TVRCSessionStop`, one `_interest` event
+    /// for each of [`DEREGISTERED`], `_tiStop` when the text session is
+    /// started, and `_touchStop` when the touch id is known. With `wait`,
+    /// returns the waits for the answers of the requests. Queues them once
+    /// for a connection, and not without a session.
+    fn queue_stops(&self, out: &mut Outbox, wait: bool) -> [StopWait; 3] {
+        if out.stop != Stop::None || !self.has_session() {
+            return [None, None, None];
+        }
+        out.stop = Stop::Requests;
+        let tv_remote = self.push_stop(out, &TvRemoteSessionStop, wait);
+        for name in DEREGISTERED {
+            let interest = Interest {
+                register: &[],
+                deregister: &[name],
+            };
+            self.push_stop(out, &interest, false);
+        }
+        let text = if self.text_started.load(Ordering::Relaxed) {
+            self.push_stop(out, &TextInputStop, wait)
+        } else {
+            None
+        };
+        let touch = self.touch_id.get().copied();
+        let touch = touch.and_then(|id| self.push_stop(out, &TouchStop { id }, wait));
+        [tv_remote, text, touch]
+    }
+
+    /// Queues `_sessionStop` once for a connection, and not without a
+    /// session. With `wait`, returns the wait for its answer.
+    fn queue_session_stop(&self, out: &mut Outbox, wait: bool) -> StopWait {
+        if out.stop == Stop::Session || !self.has_session() {
+            return None;
+        }
+        out.stop = Stop::Session;
+        let session_id = self.session_id.load(Ordering::Relaxed);
+        self.push_stop(out, &SessionStop { session_id }, wait)
+    }
+
+    /// True if the session started and the task still reads the outbox.
+    fn has_session(&self) -> bool {
+        self.session_id.load(Ordering::Relaxed) != 0 && self.link.is_open()
+    }
+
+    /// Pushes a close message, which skips the outbox size limit. With
+    /// `wait`, returns the wait for the answer of a request.
+    fn push_stop<M: Outgoing>(&self, out: &mut Outbox, msg: &M, wait: bool) -> StopWait {
+        let xid = take_id(&self.xid);
+        tracing::trace!(parent: &self.span, id = M::ID, xid, "close message");
+        out.push(msg, xid, true).ok()?;
+        if !wait {
+            return None;
+        }
+        let (reply, rx) = oneshot::channel();
+        out.pending.push((xid, reply));
+        Some((M::ID, rx))
+    }
+
+    /// Waits until `deadline` for the answer to a close request and logs
+    /// the result. A close request that is still in the outbox at
+    /// `deadline` stays there.
+    async fn stop_answered(&self, wait: StopWait, deadline: tokio::time::Instant) {
+        let Some((id, rx)) = wait else {
+            return;
+        };
+        let span = &self.span;
+        match tokio::time::timeout_at(deadline, rx).await {
+            Ok(Ok(Ok(_))) => tracing::trace!(parent: span, id, "response"),
+            Ok(Ok(Err(err))) => tracing::debug!(parent: span, id, %err, "close request failed"),
+            Ok(Err(_)) => tracing::debug!(parent: span, id, "closed before the answer"),
+            Err(_) => tracing::debug!(parent: span, id, "close request timed out"),
+        }
     }
 }
 
@@ -160,7 +283,7 @@ struct Shared {
     /// may send `_siriStop`, so it is sent at most once for a session. A
     /// [`Siri`](super::Siri) sends none for a start that was not sent. A Menu
     /// key sends it also for a start that is not sent yet or was removed
-    /// from the outbox.
+    /// from the outbox, while the `Siri` has not read that yet.
     siri_stop_owed: AtomicU8,
     /// Number of Siri sessions that a Menu key ended, see [`Client::button`].
     siri_stops: AtomicU32,
@@ -249,8 +372,22 @@ struct Outbox {
     pending: Vec<(u32, oneshot::Sender<Reply>)>,
     /// Set by `close`, and when the last client is dropped.
     close: bool,
+    /// Close messages that are queued.
+    stop: Stop,
     /// Set when requests time out and nothing is received.
     stalled: bool,
+}
+
+/// Close messages of a connection that are queued, see [`Inner::queue_stops`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// None.
+    #[default]
+    None,
+    /// The ones before `_sessionStop`.
+    Requests,
+    /// All.
+    Session,
 }
 
 /// Shows lengths and flags only: the buffer can hold text input.
@@ -260,6 +397,7 @@ impl std::fmt::Debug for Outbox {
             .field("buf_len", &self.buf.len())
             .field("pending", &self.pending.len())
             .field("close", &self.close)
+            .field("stop", &self.stop)
             .field("stalled", &self.stalled)
             .finish_non_exhaustive()
     }
@@ -425,6 +563,14 @@ impl Client {
     /// Connects to `addr`, runs pair-verify and starts a session.
     /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of zero.
     ///
+    /// The start messages follow the order of the iPhone remote of iOS
+    /// 27.3.1. The connect registers for the events `_iMC`, `SiriStatus`,
+    /// `TVSystemStatus`, `SystemStatus`, `SupportedActions` and
+    /// `NowPlayingInfo`, one `_interest` event for each. It returns when
+    /// each start request is answered or the time limit of a connect step
+    /// passed, counted once for all of them. Only `_systemInfo` and
+    /// `_sessionStart` must work; the connect fails when one of them fails.
+    ///
     /// The TV closes an open connection that uses the same credentials.
     ///
     /// If this future is dropped before it ends, the connection closes: at
@@ -507,20 +653,22 @@ impl Client {
                 link,
                 events: events.downgrade(),
                 now_playing,
-                xid: AtomicU32::new(rng::u32() >> 16),
+                xid: AtomicU32::new(nonzero_id(rng::u32())),
                 timeout: options.timeout,
                 silent: SilentTimeouts::default(),
                 max_silent_timeouts: options.max_silent_timeouts,
                 session_id: AtomicU64::new(0),
                 touch_base: Instant::now(),
                 siri_active: AtomicBool::new(false),
+                touch_id: OnceLock::new(),
+                text_started: AtomicBool::new(false),
                 span,
             }),
         };
 
         let mut rp_id = [0; mac::TEXT_LEN];
         let rp_id = options.device_id_for(credentials).encode(&mut rp_id);
-        let ours = rng::u32();
+        let ours = take_id(&SESSION_IDS);
         let info = SystemInfo {
             name: &options.name,
             model: &options.model,
@@ -529,55 +677,53 @@ impl Client {
             pub_id: rp_id,
         };
         let session = SessionStart { session_id: ours };
-        // Sent in this order without waiting for each reply. Replies are matched by xid.
-        let touch_area = TouchStart::default();
-        // Each request has its own limit, so an optional one that gets no
-        // answer does not fail the connect.
-        let (
-            info,
-            touch_start,
-            session,
-            tv_remote,
-            text_input,
-            interest,
-            power,
-            actions,
-            playing,
-            siri,
-        ) = tokio::join!(
-            within(step, client.request_with(&info, None)),
-            within(step, client.request_with(&touch_area, None)),
-            within(step, client.request_with(&session, None)),
-            within(step, client.request_with(&TvRemoteSessionStart, None)),
+        let register = |name: &'static str| {
+            let interest = Interest {
+                register: &[name],
+                deregister: &[],
+            };
+            client.queue_event(&interest, false)
+        };
+        // One limit for all start requests. The messages below are queued
+        // here, in the order of the iPhone remote, with no wait;
+        // `_touchStart` and `_tiStart` follow in `touch_text`. Replies are
+        // matched by xid. An optional request that gets no answer does not
+        // fail the connect.
+        let deadline = deadline_after(step);
+        let info = client.start_request(&info, deadline);
+        let session = client.start_request(&session, deadline);
+        let tv_remote = client.start_request(&TvRemoteSessionStart, deadline);
+        let media = register(event::MEDIA_CONTROL);
+        let siri_status = register(event::SIRI_STATUS);
+        let siri = client.start_request(&FetchSiriStatus, deadline);
+        // Before its registration, as the iPhone remote sends it.
+        let power = client.start_request(&FetchAttentionState, deadline);
+        let tv_status = register(event::TV_SYSTEM_STATUS);
+        let status = register(event::SYSTEM_STATUS);
+        let actions_interest = register(event::SUPPORTED_ACTIONS);
+        // The device then sends the current state as an event.
+        let actions = client.start_request(&FetchSupportedActions, deadline);
+        let playing_interest = register(event::NOW_PLAYING_INFO);
+        // The device then sends what plays as an event.
+        let playing = client.start_request(&FetchNowPlaying, deadline);
+        // Queued when `TVRCSessionStart` is answered, as the iPhone remote
+        // does. Also after an error answer, and at the deadline, so that an
+        // older device that does not know it still gets its touch session.
+        let touch_text = async {
+            let tv_remote = tv_remote.await;
+            let touch = client.start_request(&TouchStart::default(), deadline);
             // Makes the device send keyboard focus events.
-            within(step, client.request_with(&TextInputStart, None)),
-            within(
-                step,
-                client.send_event(&Interest {
-                    register: &[
-                        event::MEDIA_CONTROL,
-                        event::SYSTEM_STATUS,
-                        event::TV_SYSTEM_STATUS,
-                        event::SIRI_ENDPOINT,
-                        event::SUPPORTED_ACTIONS,
-                        event::NOW_PLAYING_INFO,
-                    ],
-                    deregister: &[],
-                })
-            ),
-            // After the interest, so each later change comes as an event.
-            within(step, client.request_with(&FetchAttentionState, None)),
-            // The device then sends the current state as an event.
-            within(step, client.request_with(&FetchSupportedActions, None)),
-            // The device then sends what plays as an event.
-            within(step, client.request_with(&FetchNowPlaying, None)),
-            within(step, client.request_with(&FetchSiriStatus, None)),
-        );
+            let text = client.start_request(&TextInputStart, deadline);
+            let (touch, text) = tokio::join!(touch, text);
+            (tv_remote, touch, text)
+        };
+        let (info, session, (tv_remote, touch_start, text_input), siri, power, actions, playing) =
+            tokio::join!(info, session, touch_text, siri, power, actions, playing);
         // Before the other replies, so a later error still stops the session.
         let session = session.map_err(|err| client.connect_error(err))?;
         let device = message::session_start_response(&Message::decode(&session)?)?;
         let id = message::combined_session_id(device, ours);
-        client.inner.session_id.store(id, Ordering::Relaxed);
+        client.session_started(id, &touch_start, &text_input);
         let info = info.map_err(|err| client.connect_error(err))?;
         shared.siri_answered(&info, siri.as_deref().ok());
         // If the device sent the now playing event, it came before this reply.
@@ -593,9 +739,31 @@ impl Client {
             ("FetchCurrentNowPlayingInfoEvent", playing),
             ("FetchSiriStatus", siri),
         ]);
-        interest.map_err(|err| client.connect_error(err))?;
+        media
+            .and(siri_status)
+            .and(tv_status)
+            .and(status)
+            .and(actions_interest)
+            .and(playing_interest)
+            .map_err(|err| client.connect_error(err))?;
         tracing::debug!("connected");
         Ok(client)
+    }
+
+    /// Keeps what the close needs after the session started: the combined
+    /// session id `id`, the touch id of the `_touchStart` answer `touch`,
+    /// and whether the `_tiStart` answer `text` started the text session.
+    fn session_started(&self, id: u64, touch: &Result<Bytes, Error>, text: &Result<Bytes, Error>) {
+        self.inner.session_id.store(id, Ordering::Relaxed);
+        let id = touch
+            .as_deref()
+            .ok()
+            .and_then(|reply| message::touch_start_response(&Message::decode(reply).ok()?));
+        if let Some(id) = id {
+            let _ = self.inner.touch_id.set(id);
+        }
+        let started = &self.inner.text_started;
+        started.store(text.is_ok(), Ordering::Relaxed);
     }
 
     /// Error of a connect request. If it only says that the connection
@@ -619,7 +787,28 @@ impl Client {
     }
 
     fn next_xid(&self) -> u32 {
-        self.inner.xid.fetch_add(1, Ordering::Relaxed)
+        take_id(&self.inner.xid)
+    }
+
+    /// Queues a start request of the connect at once and returns the wait for
+    /// its answer. The wait ends at `deadline` with [`Error::Timeout`]; the
+    /// request then stays queued, and the timeout does not count toward
+    /// [`ClientOptions::max_silent_timeouts`].
+    fn start_request<'a, M: Outgoing>(
+        &'a self,
+        msg: &M,
+        deadline: tokio::time::Instant,
+    ) -> impl Future<Output = Result<Bytes, Error>> + use<'a, M> {
+        let xid = self.next_xid();
+        tracing::trace!(parent: &self.inner.span, id = M::ID, xid, "request");
+        let start = Instant::now();
+        let (reply, rx) = oneshot::channel();
+        let queued = self.queue(msg, xid, Some(reply), false);
+        async move {
+            let queued = queued?;
+            let reply = tokio::time::timeout_at(deadline, rx).await?;
+            self.answer(M::ID, xid, start, queued, reply)
+        }
     }
 
     /// Sends a request and returns the raw response payload.
@@ -638,17 +827,7 @@ impl Client {
     /// the request left the outbox; then it may have been sent.
     /// If the returned future is dropped, the request may still be sent.
     pub async fn request<M: Outgoing + Sync>(&self, msg: &M) -> Result<Bytes, Error> {
-        self.request_with(msg, Some(self.inner.timeout)).await
-    }
-
-    /// Like [`request`](Self::request), with `limit` instead of the timeout.
-    /// `None` waits until the reply or the end of the connection.
-    async fn request_with<M: Outgoing + Sync>(
-        &self,
-        msg: &M,
-        limit: Option<Duration>,
-    ) -> Result<Bytes, Error> {
-        self.send_request(msg, limit, false, true).await
+        self.send_request(msg, false).await
     }
 
     /// Like [`request`](Self::request) for a button or Siri release, which
@@ -657,20 +836,16 @@ impl Client {
         &self,
         msg: &M,
     ) -> Result<Bytes, Error> {
-        self.send_request(msg, Some(self.inner.timeout), true, true)
-            .await
+        self.send_request(msg, true).await
     }
 
-    /// Sends a request and waits at most `limit` for the response. `None`
-    /// waits without a limit. A `release` skips the outbox size limit. With
-    /// `count`, a timeout counts toward
+    /// Sends a request and waits at most the timeout for the response. A
+    /// `release` skips the outbox size limit. A timeout counts toward
     /// [`ClientOptions::max_silent_timeouts`].
     async fn send_request<M: Outgoing + Sync>(
         &self,
         msg: &M,
-        limit: Option<Duration>,
         release: bool,
-        count: bool,
     ) -> Result<Bytes, Error> {
         let xid = self.next_xid();
         tracing::trace!(parent: &self.inner.span, id = M::ID, xid, "request");
@@ -679,25 +854,30 @@ impl Client {
         let reads = self.inner.shared.reads.load(Ordering::Relaxed);
         let seq = self.inner.silent.seq.load(Ordering::Relaxed);
         let queued = self.queue(msg, xid, Some(reply), release)?;
-        let reply = match limit {
-            Some(limit) => {
-                let Ok(reply) = tokio::time::timeout(limit, rx).await else {
-                    let removed = self.inner.shared.outbox().remove(queued);
-                    tracing::debug!(parent: &self.inner.span, id = M::ID, xid, removed, "request timed out");
-                    if removed {
-                        // Never sent, so it does not show that the device stopped answering.
-                        return Err(Error::SendTimeout(M::ID));
-                    }
-                    if count {
-                        self.timed_out(reads, seq);
-                    }
-                    return Err(Error::NoAnswer(M::ID));
-                };
-                self.inner.silent.count.store(0, Ordering::Relaxed);
-                reply
+        let Ok(reply) = tokio::time::timeout(self.inner.timeout, rx).await else {
+            let removed = self.inner.shared.outbox().remove(queued);
+            tracing::debug!(parent: &self.inner.span, id = M::ID, xid, removed, "request timed out");
+            if removed {
+                // Never sent, so it does not show that the device stopped answering.
+                return Err(Error::SendTimeout(M::ID));
             }
-            None => rx.await,
+            self.timed_out(reads, seq);
+            return Err(Error::NoAnswer(M::ID));
         };
+        self.inner.silent.count.store(0, Ordering::Relaxed);
+        self.answer(M::ID, xid, start, queued, reply)
+    }
+
+    /// The result of the request `id` with `xid`, queued at `start`, from
+    /// what its reply channel gave.
+    fn answer(
+        &self,
+        id: &'static str,
+        xid: u32,
+        start: Instant,
+        queued: Queued,
+        reply: Result<Reply, oneshot::error::RecvError>,
+    ) -> Result<Bytes, Error> {
         let Ok(reply) = reply else {
             // The connection closed. A message that is still queued was not sent.
             let removed = self.inner.shared.outbox().remove(queued);
@@ -710,11 +890,11 @@ impl Client {
         let elapsed = start.elapsed();
         match reply {
             Ok(bytes) => {
-                tracing::trace!(parent: &self.inner.span, id = M::ID, xid, ?elapsed, "response");
+                tracing::trace!(parent: &self.inner.span, id, xid, ?elapsed, "response");
                 Ok(bytes)
             }
             Err(err) => {
-                tracing::debug!(parent: &self.inner.span, id = M::ID, xid, ?elapsed, %err, "request failed");
+                tracing::debug!(parent: &self.inner.span, id, xid, ?elapsed, %err, "request failed");
                 Err(err.into())
             }
         }
@@ -859,10 +1039,7 @@ impl Client {
 
     /// The time limit of a request that is queued now: the timeout from now.
     fn deadline(&self) -> tokio::time::Instant {
-        let now = tokio::time::Instant::now();
-        // A very long timeout, for example `Duration::MAX`, would overflow.
-        now.checked_add(self.inner.timeout)
-            .unwrap_or_else(|| now + Duration::from_hours(100 * 365 * 24))
+        deadline_after(self.inner.timeout)
     }
 
     /// Reads the answer to a request from [`request_later`](Self::request_later)
@@ -1045,7 +1222,11 @@ impl Client {
         Ok(queued)
     }
 
-    /// Receives device events (media controls, power state, keyboard focus).
+    /// Receives device events: media controls, Siri status, power state and
+    /// screen changes, which the connect registers, and keyboard focus.
+    /// [`Event::SiriEndpoint`] comes only when the device sends the
+    /// `_siriEndpoint` request; the connect does not register it, as the
+    /// iPhone remote does not.
     /// The [`Event::ScreenChanged`] that answers the fetch during connect is
     /// not sent: it shows the current screen, not a change. Its value is in
     /// [`guide_supported`](Self::guide_supported).
@@ -1143,7 +1324,9 @@ impl Client {
     /// [`hold`](Self::hold), [`button_down`](Self::button_down) and
     /// [`double_tap`](Self::double_tap). When the Menu press then fails, for
     /// example with [`Error::QueueFull`], the session is still ended. A Menu
-    /// release does not end it.
+    /// release does not end it. When the `Siri` already read that its
+    /// `_siriStart` was not sent, the Menu press sends no `_siriStop` and
+    /// `ended` stays false.
     pub async fn button(&self, command: HidCommand, state: ButtonState) -> Result<(), Error> {
         if command == HidCommand::Menu && state == ButtonState::Down {
             self.end_siri();
@@ -1479,8 +1662,15 @@ impl Client {
 
     /// Restarts the text input session to get the current text field.
     async fn text_session(&self) -> Result<Option<TextSession>, Error> {
-        let (stop, start) =
-            tokio::join!(self.request(&TextInputStop), self.request(&TextInputStart));
+        let start = async {
+            let start = self.request(&TextInputStart).await;
+            // Not reached when this future is dropped first: the state then
+            // stays as it was.
+            let started = &self.inner.text_started;
+            started.store(start.is_ok(), Ordering::Relaxed);
+            start
+        };
+        let (stop, start) = tokio::join!(self.request(&TextInputStop), start);
         if let Err(err) = stop {
             tracing::debug!(parent: &self.inner.span, %err, "_tiStop failed");
         }
@@ -1613,58 +1803,76 @@ impl Client {
         self.press(HidCommand::Sleep).await
     }
 
-    /// Stops the session and closes the connection of all clones. Returns
-    /// `Ok` at once when the connection is already closed.
+    /// Stops the session and closes the connection of all clones. Always
+    /// returns `Ok`, at once when the connection is already closed.
     ///
-    /// A device error for the stop request is ignored: the device ends the
-    /// session itself when the app changes or it goes to sleep. A stop
-    /// request that was not sent or not answered, or a connection that closes
-    /// while the stop request waits, is also ignored, because the connection
-    /// closes anyway. Its timeout does not count toward
-    /// [`ClientOptions::max_silent_timeouts`].
+    /// Sends the close messages of the iPhone remote of iOS 27.3.1, with no
+    /// wait between them: `TVRCSessionStop`; one `_interest` event that
+    /// removes each of the registrations `SupportedActions`,
+    /// `NowPlayingInfo`, `SiriStatus` and `_iMC`; `_tiStop` when the newest
+    /// `_tiStart` that finished got an answer without an error in time; and
+    /// `_touchStop` when the connect got a touch id. Then it waits for their
+    /// answers, at most 2 s, sends `_sessionStop` and waits for its answer.
+    /// All waits end at the timeout from the call. The close messages skip
+    /// the outbox size limit, and they are sent once for a connection: a
+    /// call while another one runs sends nothing and returns when the
+    /// connection is closed.
     ///
-    /// After the stop request, the rest of the outbox is sent. Then the write
+    /// A device error, no answer, or a connection that closes while a close
+    /// request waits is ignored: the device ends the session itself when
+    /// the app changes or it goes to sleep, and the connection closes
+    /// anyway. These timeouts do not count toward
+    /// [`ClientOptions::max_silent_timeouts`]. A close request that is not
+    /// sent in time stays queued and is sent if the device reads before the
+    /// close. When this future is dropped, the close messages that are not
+    /// queued yet are queued at once, `_sessionStop` last, and the
+    /// connection closes.
+    ///
+    /// After `_sessionStop`, the rest of the outbox is sent. Then the write
     /// side is shut down, and the data that comes is read until the device
     /// closes (at most 1 s), so the device reads all that was sent.
     ///
     /// When the device does not read, this can take about the timeout plus
     /// one or two write limits ([`ClientOptions::write_timeout`]) plus 1 s.
     /// Calls on other clones while this runs can return `Ok` but not be sent.
-    /// A stop request that is not sent within the timeout is queued again,
-    /// and is sent if the device reads before the close.
     pub async fn close(&self) -> Result<(), Error> {
-        if !self.inner.link.is_open() {
+        let inner = &*self.inner;
+        if !inner.link.is_open() {
             return Ok(());
         }
-        let stop = SessionStop {
-            session_id: self.session_id(),
+        let deadline = self.deadline();
+        let waits = {
+            let mut out = inner.shared.outbox();
+            (out.stop == Stop::None).then(|| inner.queue_stops(&mut out, true))
         };
-        // Closes also when this future is dropped while the stop request waits.
-        let close = CloseOnDrop(&self.inner.shared);
-        // A release, so a full outbox does not keep the stop request out.
-        let result = match self
-            .send_request(&stop, Some(self.inner.timeout), true, false)
-            .await
-        {
-            // Closed while waiting, or the device does not answer.
-            Ok(_) | Err(Error::Disconnected | Error::NoAnswer(_)) => Ok(()),
-            // Not sent in time, so it was removed. Queued again without a wait
-            // for the reply, so it is sent if the device reads later.
-            Err(Error::SendTimeout(_)) => {
-                let _ = self.queue_event(&stop, true);
-                Ok(())
+        let Some(waits) = waits else {
+            // Another `close` queued the close requests. A running one ends
+            // within its timeout; a dropped one queued the rest. One that is
+            // held without a poll ends nothing, so at this deadline this
+            // call does what a dropped `close` does.
+            if tokio::time::timeout_at(deadline, inner.link.closed())
+                .await
+                .is_err()
+            {
+                drop(CloseOnDrop(inner));
+                inner.link.closed().await;
             }
-            // Closed since the check above.
-            Err(err) if err.is_not_sent() => Ok(()),
-            Err(Error::Companion(err @ ratv_companion::Error::Device { .. })) => {
-                tracing::debug!(parent: &self.inner.span, %err, "session already stopped by device");
-                Ok(())
-            }
-            Err(err) => Err(err),
+            return Ok(());
         };
+        inner.shared.wake.notify_one();
+        // Queues the rest and closes, also when this future is dropped
+        // during a wait.
+        let close = CloseOnDrop(inner);
+        let first = deadline.min(deadline_after(STOP_WAIT));
+        for wait in waits {
+            inner.stop_answered(wait, first).await;
+        }
+        let wait = inner.queue_session_stop(&mut inner.shared.outbox(), true);
+        inner.shared.wake.notify_one();
+        inner.stop_answered(wait, deadline).await;
         drop(close);
-        self.inner.link.closed().await;
-        result
+        inner.link.closed().await;
+        Ok(())
     }
 }
 
@@ -1759,13 +1967,15 @@ pub(super) struct PendingReply {
     seq: u64,
 }
 
-/// Tells the task to close the connection when dropped.
-struct CloseOnDrop<'a>(&'a Shared);
+/// Queues the close messages that are not queued yet and tells the task to
+/// close the connection when dropped, see [`Inner::close_now`].
+struct CloseOnDrop<'a>(&'a Inner);
 
 impl Drop for CloseOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.outbox().close = true;
-        self.0.wake.notify_one();
+        let inner = self.0;
+        inner.close_now(&mut inner.shared.outbox());
+        inner.shared.wake.notify_one();
     }
 }
 
@@ -1777,9 +1987,17 @@ struct Touching<'a> {
     armed: bool,
 }
 
-/// True if a connect request from [`within`] got no answer in time.
+/// True if a request from [`Client::start_request`] got no answer in time.
 const fn unanswered<T>(result: &Result<T, Error>) -> bool {
     matches!(result, Err(Error::Timeout))
+}
+
+/// The time `limit` from now.
+fn deadline_after(limit: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    // A very long limit, for example `Duration::MAX`, would overflow.
+    now.checked_add(limit)
+        .unwrap_or_else(|| now + Duration::from_hours(100 * 365 * 24))
 }
 
 /// Logs each optional connect request that failed, with its message ID.
@@ -1789,11 +2007,6 @@ fn log_failed(results: &[(&str, Result<Bytes, Error>)]) {
             tracing::debug!(%err, "{id} failed");
         }
     }
-}
-
-/// Waits at most `limit` for `f`.
-async fn within<T>(limit: Duration, f: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
-    tokio::time::timeout(limit, f).await?
 }
 
 impl Drop for Touching<'_> {
@@ -2015,21 +2228,25 @@ fn dispatch(
             }
         }
         Some(MessageType::Request) => {
-            if let Some(event @ Event::SiriEndpoint) = Event::parse(&msg) {
-                // The iPhone remote has no handler for this request. The
-                // answer is the error of a missing handler. It skips the
-                // outbox limit, as a release does.
-                if let Some(xid) = msg.xid()
-                    && let Err(err) = shared.outbox().push(&SiriEndpointReply, xid, true)
-                {
-                    tracing::debug!(%err, "_siriEndpoint reply failed");
+            // The iPhone remote has no handler for any request of the device.
+            // Each gets the error of a missing handler. Only the answer to
+            // `_siriEndpoint` skips the outbox limit, as a release does.
+            let endpoint = matches!(Event::parse(&msg), Some(Event::SiriEndpoint));
+            if let Some(xid) = msg.xid() {
+                let pushed = shared.outbox().push(&NoHandlerReply, xid, endpoint);
+                match pushed {
+                    Ok(_) => shared.wake.notify_one(),
+                    Err(err) => {
+                        tracing::debug!(%err, id = ?msg.id(), xid, "no-handler answer dropped");
+                    }
                 }
-                shared.wake.notify_one();
+            }
+            if endpoint {
                 tracing::debug!(xid = ?msg.xid(), "Siri endpoint");
-                let _ = events.send(event);
+                let _ = events.send(Event::SiriEndpoint);
             } else {
-                // Not answered. Debug, not trace: the device may wait for an answer.
-                tracing::debug!(id = ?msg.id(), xid = ?msg.xid(), "ignoring device request");
+                // Debug, not trace: unknown requests help to find tvOS changes.
+                tracing::debug!(id = ?msg.id(), xid = ?msg.xid(), "unknown device request");
             }
         }
     }
@@ -2415,6 +2632,149 @@ mod tests {
         assert!(info.count_total <= 1, "response allocated {info:?}");
         assert!(matches!(reply_rx.try_recv(), Ok(Ok(_))));
         assert!(shared.outbox().pending.is_empty());
+    }
+
+    #[test]
+    fn ids_skip_zero() {
+        // The start value.
+        assert_eq!(nonzero_id(0), 1);
+        assert_eq!(nonzero_id(7), 7);
+        assert_eq!(nonzero_id(u32::MAX), u32::MAX);
+        // The step.
+        assert_eq!(id_after(1), 2);
+        assert_eq!(id_after(u32::MAX - 1), u32::MAX);
+        assert_eq!(id_after(u32::MAX), 1);
+        let counter = AtomicU32::new(u32::MAX);
+        assert_eq!(take_id(&counter), u32::MAX);
+        assert_eq!(take_id(&counter), 1);
+        assert_eq!(take_id(&counter), 2);
+        assert_eq!(counter.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn session_ids_count_up() {
+        // Other tests can take ids at the same time, so only the order is known.
+        let first = take_id(&SESSION_IDS);
+        let second = take_id(&SESSION_IDS);
+        assert_ne!(first, 0);
+        assert!(second > first, "{first} {second}");
+    }
+
+    /// Request of the device with `id` and `xid`, as a device sends it.
+    fn device_request(id: &str, xid: u32) -> Bytes {
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(5, |e| {
+            e.str("_i").str(id);
+            e.str("_x").int(xid.into());
+            e.str("_t").int(MessageType::Request as i64);
+            e.str("_c").dict(0, |_| {});
+            e.str("_btHP").bool(false);
+        });
+        out.into()
+    }
+
+    /// The last message in the outbox, which starts at `at`.
+    fn queued_message(shared: &Shared, at: usize) -> Message<'static> {
+        let out = shared.outbox();
+        let (len, payload) = out.buf[at..].split_first_chunk::<4>().unwrap();
+        assert_eq!(u32::from_le_bytes(*len) as usize, payload.len());
+        Message::decode(payload).unwrap().into_owned()
+    }
+
+    #[test]
+    fn full_outbox_drops_only_unknown_answers() {
+        let shared = Shared::default();
+        let (events, mut rx) = broadcast::channel(4);
+        let (tx, _) = watch::channel(NowPlaying::default());
+        let len = |shared: &Shared| shared.outbox().buf.len();
+
+        // With room, an unknown request gets the no-handler answer and no event.
+        dispatch(
+            FrameType::E_OPACK,
+            device_request("unknownRequest", 5),
+            &shared,
+            &events,
+            &tx,
+        );
+        let answer = queued_message(&shared, 0);
+        assert_eq!(answer.kind(), Some(MessageType::Response));
+        assert_eq!(answer.xid(), Some(5));
+        assert!(
+            matches!(
+                answer.error(),
+                Some(ratv_companion::Error::Device { code: 58_822, .. })
+            ),
+            "{answer:?}"
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Over the limit, the answer to an unknown request is dropped.
+        shared.outbox().buf.resize(MAX_OUTBOX + 1, 0);
+        dispatch(
+            FrameType::E_OPACK,
+            device_request("unknownRequest", 6),
+            &shared,
+            &events,
+            &tx,
+        );
+        assert_eq!(len(&shared), MAX_OUTBOX + 1);
+        assert!(rx.try_recv().is_err());
+
+        // The answer to `_siriEndpoint` is still queued, and the event is sent.
+        dispatch(
+            FrameType::E_OPACK,
+            device_request(event::SIRI_ENDPOINT, 7),
+            &shared,
+            &events,
+            &tx,
+        );
+        let answer = queued_message(&shared, MAX_OUTBOX + 1);
+        assert_eq!(answer.xid(), Some(7));
+        assert!(
+            matches!(
+                answer.error(),
+                Some(ratv_companion::Error::Device { code: 58_822, .. })
+            ),
+            "{answer:?}"
+        );
+        assert_eq!(rx.try_recv().unwrap(), Event::SiriEndpoint);
+    }
+
+    /// Event `id` with the power state `state`.
+    fn power_event(id: &str, state: i64) -> Bytes {
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(3, |e| {
+            e.str("_i").str(id);
+            e.str("_t").int(MessageType::Event as i64);
+            e.str("_c").dict(1, |e| {
+                e.str("state").int(state);
+            });
+        });
+        out.into()
+    }
+
+    #[test]
+    fn both_power_events_set_power_state() {
+        let shared = Shared::default();
+        let (events, mut rx) = broadcast::channel(4);
+        let (tx, _) = watch::channel(NowPlaying::default());
+        let state = |shared: &Shared| attention_from(shared.attention.load(Ordering::Relaxed));
+        for (id, code, expected) in [
+            (event::SYSTEM_STATUS, 1, AttentionState::Asleep),
+            (event::TV_SYSTEM_STATUS, 3, AttentionState::Awake),
+            (event::TV_SYSTEM_STATUS, 2, AttentionState::Screensaver),
+            (event::SYSTEM_STATUS, 3, AttentionState::Awake),
+        ] {
+            dispatch(
+                FrameType::E_OPACK,
+                power_event(id, code),
+                &shared,
+                &events,
+                &tx,
+            );
+            assert_eq!(state(&shared), expected, "{id} {code}");
+            assert_eq!(rx.try_recv().unwrap(), Event::SystemStatus(expected));
+        }
     }
 
     #[test]

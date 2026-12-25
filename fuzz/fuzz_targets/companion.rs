@@ -98,6 +98,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = message::siri_enabled(&msg);
         let _ = message::siri_status_enabled(&msg);
         let _ = message::accounts_response(&msg);
+        let _ = message::touch_start_response(&msg);
         // `into_result` is an error exactly when the message has one.
         let error = msg.error();
         assert_eq!(msg.into_result().err(), error);

@@ -572,6 +572,25 @@ the oldest tvOS version that is available:
 
 The pull request names the Apple TV model and the tvOS version of each run.
 
+### Device test results
+
+Two runs of `crates/ratv/examples/session_probe.rs` on 2026-12-25, on an Apple TV 4K
+(AppleTV18,1) with tvOS 27.3. The maintainer decided to test only this device; the check on the
+oldest tvOS version that is available is not done.
+
+| Check | Result |
+|-------|--------|
+| Connect | each start request is answered within about 20 ms; the log shows the order of D1, and `_touchStart` and `_tiStart` come after the `TVRCSessionStart` answer |
+| Events | power events for sleep, wake and the screensaver arrive; now playing, screen and media control flag events arrive. A `SiriStatus` event was not seen, as the Siri setting did not change |
+| `_sv` | runs with "170.18" (a local edit, not committed) and "715.2" give the same answers and the same results of each step; only the events of the last step differ, which follow what was on the screen |
+| Siri hold | the Siri layer opens and Siri answers; `_siriEndpoint` still comes without its registration, so the docs of tasks.md 7.4 do not change |
+| Close | `TVRCSessionStop`, `_tiStop`, `_touchStop` and `_sessionStop` are each answered; the close takes under 70 ms; a new connection right after it works, and keys, touch and text work on it |
+
+The device also sends `TopShelfItems` and `MediaControlStatus` events, which the library does not
+register. The library does not read them.
+
+No part failed, so no part is taken out (ADR 0019).
+
 Rollback: revert the commit. No stored data changes. Callers of `ratv-companion` that moved to
 `NoHandlerReply` or to `TouchStop { id }` must move back.
 

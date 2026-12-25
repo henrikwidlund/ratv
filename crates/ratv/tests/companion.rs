@@ -879,8 +879,9 @@ async fn no_text_field() {
     log.assert_closes(1).await;
 }
 
-/// `close` ends also when the stop request was not sent in time, and the stop
-/// request is sent when the device reads again.
+/// `close` ends also when the close requests were not sent in time. When
+/// the device reads again, it gets them in order, `TVRCSessionStop` before
+/// `_sessionStop`.
 #[tokio::test]
 async fn close_with_stop_not_written() {
     let (client, log, blocked) = connect_gated().await;
@@ -890,8 +891,8 @@ async fn close_with_stop_not_written() {
         let client = client.clone();
         async move { client.close().await }
     });
-    // Unblocks after the stop request was removed (100 ms limit) and
-    // queued again, so the task then sees `close` and the stop request.
+    // Unblocks after the wait for the close requests (100 ms limit), so
+    // the task then sees `close` and all close messages.
     tokio::time::sleep(Duration::from_millis(500)).await;
     unblock_writes(&blocked);
     tokio::time::timeout(WAIT_LIMIT, close)
@@ -901,10 +902,10 @@ async fn close_with_stop_not_written() {
         .unwrap();
     assert!(!client.is_connected());
     log.assert_closes(1).await;
-    assert!(log.lock().unwrap().session_stopped);
+    assert_eq!(close_labels(&log), CLOSE);
 }
 
-/// `close` sends the stop request also when the outbox is full.
+/// `close` sends all close messages also when the outbox is full.
 #[tokio::test]
 async fn close_with_full_outbox_stops_session() {
     let (client, log, blocked) = connect_gated().await;
@@ -919,15 +920,15 @@ async fn close_with_full_outbox_stops_session() {
         assert!(queued < 8, "outbox not full");
     };
     assert!(matches!(err, Error::QueueFull), "{err}");
-    // `biased` polls `close` first, and its first poll queues the stop
-    // request.
+    // `biased` polls `close` first, and its first poll queues the close
+    // requests.
     let unblock = async {
         unblock_writes(&blocked);
     };
     let (result, ()) = tokio::join!(biased; client.close(), unblock);
     result.unwrap();
     log.assert_closes(1).await;
-    assert!(log.lock().unwrap().session_stopped);
+    assert_eq!(close_labels(&log), CLOSE);
 }
 
 /// A write that the device does not read ends at `write_timeout` and closes
@@ -1753,6 +1754,955 @@ async fn connect_with(log: Log) -> (companion::Client, Fake) {
     (client, log)
 }
 
+/// Labels of the start messages: the order of the iPhone remote, then the
+/// touch and text start after the `TVRCSessionStart` answer.
+const START: [&str; 15] = [
+    "_systemInfo",
+    "_sessionStart",
+    "TVRCSessionStart",
+    "_interest +_iMC",
+    "_interest +SiriStatus",
+    "FetchSiriStatus",
+    "FetchAttentionState",
+    "_interest +TVSystemStatus",
+    "_interest +SystemStatus",
+    "_interest +SupportedActions",
+    "FetchSupportedActionsEvent",
+    "_interest +NowPlayingInfo",
+    "FetchCurrentNowPlayingInfoEvent",
+    "_touchStart",
+    "_tiStart",
+];
+
+/// [`Seen::labels`] of the fake device so far.
+fn labels(log: &Watched<Log>) -> Vec<String> {
+    log.lock().unwrap().seen.labels()
+}
+
+/// Options with a connect step limit of 5 s.
+fn step_options() -> ClientOptions {
+    let mut options = options();
+    options.connect_timeout = Some(Duration::from_secs(5));
+    options
+}
+
+/// The start messages follow the order of the iPhone remote, with one
+/// `_interest` event for each name and no `_siriEndpoint` registration.
+/// `_systemInfo` has the values of the iPhone remote.
+#[tokio::test]
+async fn start_messages_follow_iphone_order() {
+    let (creds, controller) = pair().await;
+    let log = Fake::default();
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let client = companion::Client::connect_stream(client_io, &creds, &options())
+        .await
+        .unwrap();
+    assert_eq!(labels(&log), START);
+    {
+        let l = log.lock().unwrap();
+        let interests: Vec<_> = l
+            .seen
+            .messages
+            .iter()
+            .filter(|m| m.id == "_interest")
+            .collect();
+        // The transaction id starts at a random 32-bit value. A start below
+        // 2^16 comes with odds of about 2^-16.
+        let high = l
+            .seen
+            .messages
+            .iter()
+            .any(|m| m.xid.is_some_and(|x| x > 0xFFFF));
+        assert!(high, "{:?}", l.seen.messages);
+        assert_eq!(interests.len(), 6);
+        for m in interests {
+            let names = m.register.as_deref().unwrap();
+            assert_eq!(names.len(), 1, "{m:?}");
+            assert_ne!(names[0], "_siriEndpoint");
+            assert_eq!(m.deregister, None, "{m:?}");
+        }
+        let info = &l.seen.system_infos[0];
+        let text = |key: &str| info.get(key).and_then(Value::as_str);
+        let id = std::str::from_utf8(creds.client_id()).unwrap();
+        assert_eq!(text("_idsID"), Some(id));
+        assert_eq!(text("_sv"), Some("715.2"));
+        assert_eq!(text("_clSrv"), Some("com.apple.tvremoteservices"));
+    }
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// Each request has `_btHP` false on the message. An event has none.
+#[tokio::test]
+async fn requests_carry_bt_hp() {
+    let (client, log) = connect().await;
+    client.press(HidCommand::Select).await.unwrap();
+    client
+        .touch(0.5, 0.5, companion::TouchPhase::Press)
+        .await
+        .unwrap();
+    client
+        .touch(0.5, 0.5, companion::TouchPhase::Release)
+        .await
+        .unwrap();
+    settle(&client).await;
+    {
+        let l = log.lock().unwrap();
+        let messages = &l.seen.messages;
+        for m in messages {
+            let request = m.kind == Some(MessageType::Request);
+            let expected = request.then_some(Value::Bool(false));
+            assert_eq!(m.bt_hp, expected, "{m:?}");
+        }
+        let kind = |id: &str| messages.iter().find(|m| m.id == id).and_then(|m| m.kind);
+        assert_eq!(kind("_hidC"), Some(MessageType::Request));
+        assert_eq!(kind("_hidT"), Some(MessageType::Event));
+        assert_eq!(kind("_interest"), Some(MessageType::Event));
+    }
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// Each connect takes the next own session id of the process, which is in
+/// `_sessionStart` with `_btHP` false.
+#[tokio::test]
+async fn second_connect_has_larger_session_id() {
+    let (creds, controller) = pair().await;
+    let log = Fake::default();
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let (client_io, device_io) = tokio::io::duplex(8192);
+        tokio::spawn(device_session(device_io, controller.clone(), log.clone()));
+        let client = companion::Client::connect_stream(client_io, &creds, &options())
+            .await
+            .unwrap();
+        clients.push(client);
+    }
+    let ids: Vec<_> = {
+        let l = log.lock().unwrap();
+        l.seen
+            .session_starts
+            .iter()
+            .map(|c| {
+                assert_eq!(c.get("_btHP"), Some(&Value::Bool(false)), "{c:?}");
+                c.get("_sid").and_then(Value::as_i64).unwrap()
+            })
+            .collect()
+    };
+    assert_eq!(ids.len(), 2);
+    assert!(ids[1] > ids[0], "{ids:?}");
+    // The tests of this binary run in parallel and take ids from the same
+    // counter, so the second id need not be the next one. They make far
+    // fewer than 2^16 connects, so a random 32-bit id fails this with high
+    // odds.
+    assert!(ids[1] < 1 << 16, "{ids:?}");
+    for (client, id) in clients.iter().zip(&ids) {
+        let ours = client.session_id() & u64::from(u32::MAX);
+        assert_eq!(ours, u64::try_from(*id).unwrap());
+    }
+    for client in &clients {
+        client.close().await.unwrap();
+    }
+    log.assert_closes(2).await;
+}
+
+/// `_touchStart` and `_tiStart` are sent only after the `TVRCSessionStart`
+/// answer.
+#[tokio::test]
+async fn touch_and_text_wait_for_tv_remote_answer() {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(Log {
+        tv_remote_start: Answer::Held,
+        ..Log::default()
+    });
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    pause_clock();
+    let connect = tokio::spawn(async move {
+        companion::Client::connect_stream(client_io, &creds, &step_options()).await
+    });
+    // The clock moves only when all tasks wait, so the device has read all
+    // that the client sent.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(labels(&log), START[..13]);
+    let released = tokio::time::Instant::now();
+    log.lock().unwrap().release(Held::TvRemote);
+    let client = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // The release ended the wait, not the step limit of 5 s.
+    let elapsed = released.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert_eq!(labels(&log), START);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// An error answer to `TVRCSessionStart` still sends `_touchStart` and
+/// `_tiStart`, and the connect works.
+#[tokio::test]
+async fn tv_remote_error_still_starts_touch_and_text() {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(Log {
+        tv_remote_start: Answer::Refuse,
+        ..Log::default()
+    });
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    let opts = step_options();
+    let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+    let client = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .unwrap();
+    // The error answer ended the wait, not the step limit of 5 s.
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert!(client.is_connected());
+    assert_eq!(labels(&log), START);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// Without a `TVRCSessionStart` answer, the connect returns at the step
+/// limit, and `_touchStart` and `_tiStart` are sent then. The device does not
+/// answer them either, so the connect must not wait for them.
+#[tokio::test]
+async fn no_tv_remote_answer_starts_touch_and_text_at_the_limit() {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(Log {
+        tv_remote_start: Answer::Silent,
+        touch_start: TouchStartAnswer::Silent,
+        text_start: Answer::Silent,
+        ..Log::default()
+    });
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    let opts = step_options();
+    let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+    let client = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .unwrap();
+    // The paused clock moves in steps of 1 ms.
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(5100), "{elapsed:?}");
+    log.wait(|l| l.seen.messages.len() == START.len()).await;
+    assert_eq!(labels(&log), START);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// Answers to `_touchStart` and `_tiStart` that come after the connect
+/// returned are dropped, and the connection stays open.
+#[tokio::test]
+async fn late_touch_and_text_answers_are_dropped() {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(Log {
+        touch_start: TouchStartAnswer::Held,
+        text_start: Answer::Held,
+        ..Log::default()
+    });
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    let opts = step_options();
+    let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+    let client = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .unwrap();
+    // The connect waits for the held answers until the step limit.
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
+    {
+        let mut l = log.lock().unwrap();
+        l.release(Held::Touch);
+        l.release(Held::Text);
+    }
+    log.wait(|l| l.held.is_empty() && l.released.is_empty())
+        .await;
+    // Its answer comes after the late ones.
+    client.press(HidCommand::Select).await.unwrap();
+    assert!(client.is_connected());
+    assert_eq!(labels(&log)[..START.len()], START);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// A start request without an answer is no silent timeout. Without a
+/// `TVRCSessionStart` answer, `_touchStart` and `_tiStart` are queued at the
+/// step limit and time out at once, with no read in between.
+#[tokio::test]
+async fn start_request_without_answer_is_no_silent_timeout() {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(Log {
+        no_attention: true,
+        tv_remote_start: Answer::Silent,
+        ..Log::default()
+    });
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let mut options = step_options();
+    options.max_silent_timeouts = 1;
+    pause_clock();
+    let connect = companion::Client::connect_stream(client_io, &creds, &options);
+    let client = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.last_power_state(), AttentionState::Unknown);
+    client.press(HidCommand::Select).await.unwrap();
+    assert!(client.is_connected());
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// The connect fails when `_sessionStart` or `_systemInfo` fails. After a
+/// failed `_sessionStart`, no close message is sent.
+#[tokio::test]
+async fn failed_required_start_request_fails_connect() {
+    for (log, close) in [
+        (
+            Log {
+                fail_session_start: true,
+                ..Log::default()
+            },
+            &[][..],
+        ),
+        (
+            Log {
+                fail_system_info: true,
+                ..Log::default()
+            },
+            &CLOSE[..],
+        ),
+    ] {
+        let (creds, controller) = pair().await;
+        let log = Fake::new(log);
+        let (client_io, device_io) = tokio::io::duplex(8192);
+        tokio::spawn(device_session(device_io, controller, log.clone()));
+        let opts = options();
+        let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+        let err = tokio::time::timeout(WAIT_LIMIT, connect)
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err,
+                Error::Companion(ratv_companion::Error::Device { code: 58_822, .. })
+            ),
+            "{err}"
+        );
+        log.assert_closes(1).await;
+        assert_eq!(labels(&log), [START.as_slice(), close].concat());
+    }
+}
+
+/// A pairing identifier that is not valid UTF-8 is sent in `_idsID` as data.
+#[tokio::test]
+async fn system_info_sends_binary_pairing_id_as_data() {
+    const ID: [u8; 3] = [0xFF, 0xFE, 0x01];
+    let (creds, mut controller) = pair().await;
+    let text = creds.to_secret_string();
+    let (keys, _) = text.expose_secret().rsplit_once(':').unwrap();
+    let creds: Credentials = format!("{keys}:fffe01").parse().unwrap();
+    assert_eq!(creds.client_id(), ID);
+    controller.id = ID.to_vec();
+    let log = Fake::default();
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let client = companion::Client::connect_stream(client_io, &creds, &options())
+        .await
+        .unwrap();
+    {
+        let l = log.lock().unwrap();
+        let id = l.seen.system_infos[0].get("_idsID").unwrap();
+        assert_eq!(id.as_bytes(), Some(&ID[..]), "{id:?}");
+        assert_eq!(id.as_str(), None);
+    }
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// An unknown request of the device gets the no-handler answer with its
+/// `_x`, also three in a row, in order. The connection stays open.
+#[tokio::test]
+async fn unknown_device_requests_get_no_handler_answer() {
+    let (client, log) = connect().await;
+    log.lock()
+        .unwrap()
+        .device_requests
+        .extend([11, 12, 13].map(|xid| DeviceRequest {
+            id: "unknownRequest",
+            xid: Some(xid),
+        }));
+    log.wait(|l| l.seen.no_handler_replies.len() == 3).await;
+    assert_eq!(log.lock().unwrap().seen.no_handler_replies, [11, 12, 13]);
+    client.press(HidCommand::Select).await.unwrap();
+    assert!(client.is_connected());
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// A request without `_x`, or with an `_x` that does not fit in 32 bits,
+/// gets no answer.
+#[tokio::test]
+async fn device_request_without_valid_xid_gets_no_answer() {
+    let (client, log) = connect().await;
+    log.lock().unwrap().device_requests.extend([
+        DeviceRequest {
+            id: "unknownRequest",
+            xid: None,
+        },
+        DeviceRequest {
+            id: "unknownRequest",
+            xid: Some(1 << 32),
+        },
+        // Answered after the two above were read.
+        DeviceRequest {
+            id: "unknownRequest",
+            xid: Some(21),
+        },
+    ]);
+    log.wait(|l| !l.seen.no_handler_replies.is_empty()).await;
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().seen.no_handler_replies, [21]);
+    assert!(client.is_connected());
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// A request with an identifier that the library knows only as an event
+/// gets the no-handler answer and gives no event.
+#[tokio::test]
+async fn request_known_only_as_event_gets_no_handler_answer() {
+    let (client, log) = connect().await;
+    let mut events = client.events();
+    let mut now_playing = client.now_playing();
+    now_playing.borrow_and_update();
+    log.lock().unwrap().device_requests.push(DeviceRequest {
+        id: "NowPlayingInfo",
+        xid: Some(31),
+    });
+    log.wait(|l| !l.seen.no_handler_replies.is_empty()).await;
+    assert_eq!(log.lock().unwrap().seen.no_handler_replies, [31]);
+    // The answer was queued after the request was handled.
+    assert!(events.try_recv().is_err());
+    assert!(!now_playing.has_changed().unwrap());
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// Labels of the close messages of a connection whose touch and text
+/// sessions started.
+const CLOSE: [&str; 8] = [
+    "TVRCSessionStop",
+    "_interest -SupportedActions",
+    "_interest -NowPlayingInfo",
+    "_interest -SiriStatus",
+    "_interest -_iMC",
+    "_tiStop",
+    "_touchStop",
+    "_sessionStop",
+];
+
+/// [`CLOSE`] without the labels in `left_out`.
+fn close_without(left_out: &[&str]) -> Vec<&'static str> {
+    CLOSE
+        .into_iter()
+        .filter(|l| !left_out.contains(l))
+        .collect()
+}
+
+/// Labels of the fake device from the first `TVRCSessionStop` on: the close
+/// messages and what came after them.
+fn close_labels(log: &Watched<Log>) -> Vec<String> {
+    let labels = labels(log);
+    let start = labels
+        .iter()
+        .position(|l| l == "TVRCSessionStop")
+        .unwrap_or(labels.len());
+    labels[start..].to_vec()
+}
+
+/// Like [`connect_with`], with `opts`.
+async fn connect_with_options(log: Log, opts: &ClientOptions) -> (companion::Client, Fake) {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(log);
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let client = companion::Client::connect_stream(client_io, &creds, opts)
+        .await
+        .unwrap();
+    (client, log)
+}
+
+/// `close` sends the close messages of the iPhone remote in its order, then
+/// `_sessionStop` with the combined session id, `_btHP` as the integer 0
+/// and no `_srvT`, and `_touchStop` with the touch id. Each registration
+/// is removed with its own `_interest` event, none for `TVSystemStatus` or
+/// `SystemStatus`.
+#[tokio::test]
+async fn close_messages_follow_iphone_order() {
+    let (client, log) = connect().await;
+    let session_id = client.session_id();
+    client.close().await.unwrap();
+    assert_eq!(labels(&log), [START.as_slice(), &CLOSE].concat());
+    {
+        let l = log.lock().unwrap();
+        let stop = &l.seen.session_stops[..];
+        let [stop] = stop else {
+            panic!("{stop:?}");
+        };
+        let Value::Dict(fields) = stop else {
+            panic!("{stop:?}");
+        };
+        assert_eq!(fields.len(), 2, "{stop:?}");
+        let sid = stop.get("_sid").and_then(Value::as_u64);
+        assert_eq!(sid, Some(session_id));
+        assert_eq!(stop.get("_btHP"), Some(&Value::Int(0)));
+        assert_eq!(l.seen.touch_stops, [Some(Value::Int(TOUCH_ID))]);
+        let close = l.seen.messages.iter().skip(START.len());
+        for m in close.filter(|m| m.id == "_interest") {
+            assert_eq!(m.register, None, "{m:?}");
+            assert_eq!(m.deregister.as_ref().map(Vec::len), Some(1), "{m:?}");
+        }
+    }
+    log.assert_closes(1).await;
+}
+
+/// Without a touch id, `close` sends no `_touchStop`: the device answered
+/// `_touchStart` without `_i`, or did not answer it.
+#[tokio::test]
+async fn close_without_touch_id_sends_no_touch_stop() {
+    for touch_start in [TouchStartAnswer::NoId, TouchStartAnswer::Silent] {
+        let (creds, controller) = pair().await;
+        let log = Fake::new(Log {
+            touch_start,
+            ..Log::default()
+        });
+        let (client_io, device_io) = tokio::io::duplex(8192);
+        tokio::spawn(device_session(device_io, controller, log.clone()));
+        pause_clock();
+        let opts = step_options();
+        let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+        let client = tokio::time::timeout(WAIT_LIMIT, connect)
+            .await
+            .unwrap()
+            .unwrap();
+        client.close().await.unwrap();
+        assert_eq!(labels(&log)[..START.len()], START, "{touch_start:?}");
+        let expected = close_without(&["_touchStop"]);
+        assert_eq!(close_labels(&log), expected, "{touch_start:?}");
+        assert_eq!(log.lock().unwrap().seen.touch_stops, []);
+        log.assert_closes(1).await;
+        tokio::time::resume();
+    }
+}
+
+/// Answers to `_touchStart` and `_tiStart` that come after the connect
+/// returned give no touch id and no text session: `close` sends neither
+/// `_touchStop` nor `_tiStop`.
+#[tokio::test]
+async fn late_touch_and_text_answers_give_no_stops() {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(Log {
+        tv_remote_start: Answer::Silent,
+        touch_start: TouchStartAnswer::Held,
+        text_start: Answer::Held,
+        ..Log::default()
+    });
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    let opts = step_options();
+    let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+    let client = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
+    log.wait(|l| l.held.len() == 2).await;
+    {
+        let mut l = log.lock().unwrap();
+        l.release(Held::Touch);
+        l.release(Held::Text);
+    }
+    log.wait(|l| l.held.is_empty() && l.released.is_empty())
+        .await;
+    // Its answer comes after the late ones.
+    client.press(HidCommand::Select).await.unwrap();
+    client.close().await.unwrap();
+    assert_eq!(labels(&log)[..START.len()], START);
+    assert_eq!(
+        close_labels(&log),
+        close_without(&["_tiStop", "_touchStop"])
+    );
+    log.assert_closes(1).await;
+}
+
+/// Connects with `connect` as the answer to `_tiStart`, makes a text call
+/// with `call` as the answer if it is set, and closes. Returns the result of
+/// the text call and [`close_labels`]. The clock is paused, so a `_tiStart`
+/// without an answer ends at its limit at once.
+async fn close_after_text(
+    connect: Answer,
+    call: Option<Answer>,
+) -> (Option<Result<Option<String>, Error>>, Vec<String>) {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(Log {
+        text_start: connect,
+        ..Log::default()
+    });
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    pause_clock();
+    let opts = step_options();
+    let client = companion::Client::connect_stream(client_io, &creds, &opts)
+        .await
+        .unwrap();
+    let result = if let Some(call) = call {
+        log.lock().unwrap().text_start = call;
+        Some(client.text().await)
+    } else {
+        None
+    };
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    tokio::time::resume();
+    (result, close_labels(&log))
+}
+
+/// `close` sends `_tiStop` only when the newest `_tiStart`, of the connect
+/// or of a text call, got an answer without an error in time.
+#[tokio::test]
+async fn close_sends_ti_stop_for_a_started_text_session() {
+    let no_ti_stop = close_without(&["_tiStop"]);
+    // The connect alone.
+    for connect in [Answer::Refuse, Answer::Silent] {
+        let (_, labels) = close_after_text(connect, None).await;
+        assert_eq!(labels, no_ti_stop, "{connect:?}");
+    }
+    // A text call that got an error after a good connect.
+    let (result, labels) = close_after_text(Answer::Accept, Some(Answer::Refuse)).await;
+    let err = result.unwrap().unwrap_err();
+    assert!(matches!(err, Error::Companion(_)), "{err}");
+    assert_eq!(labels, no_ti_stop);
+    // A text call that worked after a failed connect start.
+    let (result, labels) = close_after_text(Answer::Refuse, Some(Answer::Accept)).await;
+    assert_eq!(result.unwrap().unwrap().as_deref(), Some("hel"));
+    assert_eq!(labels, CLOSE);
+    // A text call without an answer in time after a good connect.
+    let (result, labels) = close_after_text(Answer::Accept, Some(Answer::Silent)).await;
+    let err = result.unwrap().unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("_tiStart")), "{err}");
+    assert_eq!(labels, no_ti_stop);
+}
+
+/// A text call whose `_tiStart` was not sent ends the text session for the
+/// close: after a good connect, `close` sends no `_tiStop`.
+#[tokio::test]
+async fn text_call_not_sent_gives_no_ti_stop() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    block_writes(&client, &blocked).await;
+    let err = client.text().await.unwrap_err();
+    assert!(matches!(err, Error::SendTimeout("_tiStart")), "{err}");
+    unblock_writes(&blocked);
+    client.close().await.unwrap();
+    let labels = labels(&log);
+    assert_eq!(labels[..START.len()], START);
+    // The `_tiStop` of the text call was not sent either.
+    let close = close_without(&["_tiStop"]);
+    assert_eq!(labels[START.len()..], [&["silent"][..], &close].concat());
+    log.assert_closes(1).await;
+}
+
+/// A text call whose future is dropped before its `_tiStart` is answered
+/// leaves the text session as it was.
+#[tokio::test]
+async fn dropped_text_call_keeps_text_session_state() {
+    for (connect, expected) in [
+        (Answer::Accept, close_without(&[])),
+        (Answer::Refuse, close_without(&["_tiStop"])),
+    ] {
+        let (client, log) = connect_with(Log {
+            text_start: connect,
+            ..Log::default()
+        })
+        .await;
+        log.lock().unwrap().text_start = Answer::Held;
+        let held = |l: &Log| l.held.iter().any(|(_, h, _)| *h == Held::Text);
+        tokio::select! {
+            biased;
+            () = log.wait(held) => {}
+            result = client.text() => panic!("text call ended: {result:?}"),
+        }
+        client.close().await.unwrap();
+        assert_eq!(close_labels(&log), expected, "{connect:?}");
+        log.assert_closes(1).await;
+    }
+}
+
+/// An error answer to `TVRCSessionStart` still gives a `TVRCSessionStop`.
+#[tokio::test]
+async fn close_after_tv_remote_error_sends_tv_remote_stop() {
+    let (client, log) = connect_with(Log {
+        tv_remote_start: Answer::Refuse,
+        ..Log::default()
+    })
+    .await;
+    client.close().await.unwrap();
+    assert_eq!(close_labels(&log), CLOSE);
+    log.assert_closes(1).await;
+}
+
+/// Connects with `timeout` and `max_silent_timeouts` 1 to a device that
+/// answers no close message, and closes with a paused clock. Returns the
+/// time from the call of `close` to the read of `_sessionStop`, and to the
+/// return of `close`.
+async fn close_without_answers(timeout: Duration) -> (Duration, Duration) {
+    let mut opts = options();
+    opts.timeout = timeout;
+    opts.max_silent_timeouts = 1;
+    let (client, log) = connect_with_options(Log::default(), &opts).await;
+    log.lock().unwrap().silent_close = true;
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    let close = tokio::spawn({
+        let client = client.clone();
+        async move { client.close().await }
+    });
+    log.wait(|l| l.session_stopped).await;
+    let stopped = start.elapsed();
+    tokio::time::timeout(WAIT_LIMIT, close)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let closed = start.elapsed();
+    // The close requests are no silent timeouts.
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(reason.is_none(), "{reason:?}");
+    assert_eq!(close_labels(&log), CLOSE);
+    log.assert_closes(1).await;
+    tokio::time::resume();
+    (stopped, closed)
+}
+
+/// A device that answers no close message: `_sessionStop` comes 2 s after
+/// the call, and `close` waits for its answer until the timeout of 5 s.
+/// The clean close of the fake takes about 100 ms more.
+#[tokio::test]
+async fn close_without_answers_waits_2_s_then_until_timeout() {
+    let (stopped, closed) = close_without_answers(Duration::from_secs(5)).await;
+    // The paused clock moves in steps of 1 ms.
+    assert!(stopped >= Duration::from_secs(2), "{stopped:?}");
+    assert!(stopped < Duration::from_millis(2100), "{stopped:?}");
+    assert!(closed >= Duration::from_secs(5), "{closed:?}");
+    assert!(closed < Duration::from_millis(5500), "{closed:?}");
+}
+
+/// With a timeout under 2 s, `_sessionStop` comes at the timeout, and
+/// `close` does not wait for its answer.
+#[tokio::test]
+async fn close_with_short_timeout_sends_session_stop_at_the_timeout() {
+    let (stopped, closed) = close_without_answers(Duration::from_secs(1)).await;
+    assert!(stopped >= Duration::from_secs(1), "{stopped:?}");
+    assert!(stopped < Duration::from_millis(1100), "{stopped:?}");
+    assert!(closed < Duration::from_millis(1500), "{closed:?}");
+}
+
+/// The drop of the last clone sends all close messages also when the outbox
+/// is full.
+#[tokio::test]
+async fn drop_with_full_outbox_sends_close_messages() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    drop(client);
+    unblock_writes(&blocked);
+    log.assert_closes(1).await;
+    assert_eq!(close_labels(&log), CLOSE);
+}
+
+/// A device that closes the connection when it gets `TVRCSessionStop`:
+/// `close` returns `Ok` without a wait for the 2 s.
+#[tokio::test]
+async fn close_when_device_closes_at_tv_remote_stop() {
+    let (client, log) = connect_with(Log {
+        close_on_tv_remote_stop: true,
+        ..Log::default()
+    })
+    .await;
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(WAIT_LIMIT, client.close())
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert!(!client.is_connected());
+    assert_eq!(
+        labels(&log).last().map(String::as_str),
+        Some("TVRCSessionStop")
+    );
+    log.no_close_check("the device closes first");
+}
+
+/// A device that does not read: `close` returns after the write limit, and
+/// not later than the timeout plus the write limit plus 1 s.
+#[tokio::test]
+async fn close_when_device_does_not_read() {
+    let mut opts = options();
+    opts.write_timeout = Duration::from_millis(500);
+    let (client, log, blocked) = connect_gated_options(opts).await;
+    pause_clock();
+    block_writes(&client, &blocked).await;
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(WAIT_LIMIT, client.close())
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(!client.is_connected());
+    // The write that waits started right before `start`, so it ends at its
+    // limit of 500 ms.
+    assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+    // Timeout 100 ms, write limit 500 ms, clean close 1 s.
+    assert!(elapsed < Duration::from_millis(1600), "{elapsed:?}");
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason.as_deref(), Some(Error::Timeout)),
+        "{reason:?}"
+    );
+    log.assert_closes(1).await;
+}
+
+/// Two `close` calls at the same time send one set of close messages, and
+/// both return `Ok` after the close. The second call does not cut the wait
+/// of the first one: `_sessionStop` still comes after 2 s.
+#[tokio::test]
+async fn two_close_calls_send_one_set() {
+    let mut opts = options();
+    opts.timeout = Duration::from_secs(5);
+    let (client, log) = connect_with_options(Log::default(), &opts).await;
+    log.lock().unwrap().silent_close = true;
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    let close = || {
+        let client = client.clone();
+        async move {
+            let result = client.close().await;
+            (result, client.is_connected())
+        }
+    };
+    let stopped = async {
+        log.wait(|l| l.session_stopped).await;
+        start.elapsed()
+    };
+    let (first, second, stopped) = tokio::join!(close(), close(), stopped);
+    assert!(matches!(first, (Ok(()), false)), "{first:?}");
+    assert!(matches!(second, (Ok(()), false)), "{second:?}");
+    // The paused clock moves in steps of 1 ms.
+    assert!(stopped >= Duration::from_secs(2), "{stopped:?}");
+    assert!(stopped < Duration::from_millis(2100), "{stopped:?}");
+    assert_eq!(close_labels(&log), CLOSE);
+    log.assert_closes(1).await;
+}
+
+/// A second `close` while the first one is held without a poll: at its own
+/// deadline, the second call queues `_sessionStop` and waits for the close.
+#[tokio::test]
+async fn second_close_ends_at_its_deadline_when_first_is_held() {
+    let mut opts = options();
+    opts.timeout = Duration::from_secs(5);
+    let (client, log) = connect_with_options(Log::default(), &opts).await;
+    log.lock().unwrap().silent_close = true;
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    // Boxed, so that the drop below drops the future.
+    let mut first = Box::pin(client.close());
+    // Queues the close requests, then waits for their answers.
+    assert!(poll_once(first.as_mut()).is_none());
+    let second = tokio::time::timeout(WAIT_LIMIT, client.close());
+    let stopped = async {
+        log.wait(|l| l.session_stopped).await;
+        start.elapsed()
+    };
+    let (second, stopped) = tokio::join!(second, stopped);
+    second.unwrap().unwrap();
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
+    // The paused clock moves in steps of 1 ms.
+    assert!(stopped >= Duration::from_secs(5), "{stopped:?}");
+    assert!(stopped < Duration::from_millis(5100), "{stopped:?}");
+    assert!(!client.is_connected());
+    assert_eq!(close_labels(&log), CLOSE);
+    drop(first);
+    log.assert_closes(1).await;
+}
+
+/// `close` on a closed connection returns `Ok` at once and sends nothing.
+#[tokio::test]
+async fn close_on_closed_connection_sends_nothing() {
+    let (client, log) = connect().await;
+    client.close().await.unwrap();
+    let before = labels(&log);
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    client.close().await.unwrap();
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert_eq!(labels(&log), before);
+    log.assert_closes(1).await;
+}
+
+/// A `close` future that is dropped during the wait for the close requests
+/// queues `_sessionStop` at once, and the connection closes.
+#[tokio::test]
+async fn close_dropped_during_wait_sends_session_stop() {
+    let mut opts = options();
+    opts.timeout = Duration::from_secs(5);
+    let (client, log) = connect_with_options(Log::default(), &opts).await;
+    log.lock().unwrap().silent_close = true;
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    tokio::select! {
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        result = client.close() => panic!("close ended: {result:?}"),
+    }
+    log.wait(|l| l.session_stopped).await;
+    let stopped = start.elapsed();
+    assert!(stopped >= Duration::from_secs(1), "{stopped:?}");
+    assert!(stopped < Duration::from_millis(1100), "{stopped:?}");
+    tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(!client.is_connected());
+    assert_eq!(close_labels(&log), CLOSE);
+    log.assert_closes(1).await;
+}
+
 /// Time of `turn_on` after a sleep that started at `start`.
 async fn turn_on_after(client: &companion::Client, start: tokio::time::Instant) -> Duration {
     tokio::time::timeout(WAIT_LIMIT, client.turn_on())
@@ -2013,8 +2963,13 @@ async fn refresh_reads_state_again() {
         events.try_recv().unwrap(),
         Event::MediaControl(MediaControlFlags(0x603))
     );
-    assert_eq!(log.lock().unwrap().interests, 2);
+    assert_eq!(log.lock().unwrap().interests, 7);
     assert_eq!(log.lock().unwrap().now_playing_fetches, 2);
+    // One `_interest` event with `_iMC`, then the fetch.
+    assert_eq!(
+        labels(&log)[START.len()..],
+        ["_interest +_iMC", "FetchCurrentNowPlayingInfoEvent"]
+    );
     client.close().await.unwrap();
     log.assert_closes(1).await;
 }
@@ -2037,7 +2992,7 @@ async fn refresh_answer_without_event_keeps_value() {
     {
         let l = log.lock().unwrap();
         assert_eq!(l.now_playing_fetches, 2);
-        assert_eq!(l.interests, 2);
+        assert_eq!(l.interests, 7);
     }
     assert_eq!(
         client.now_playing().borrow().state,
@@ -2066,7 +3021,7 @@ async fn refresh_error_answer_and_closed() {
     {
         let l = log.lock().unwrap();
         assert_eq!(l.now_playing_fetches, 2);
-        assert_eq!(l.interests, 2);
+        assert_eq!(l.interests, 7);
     }
     assert_eq!(
         client.now_playing().borrow().state,
@@ -2133,7 +3088,7 @@ async fn refresh_asks_power_state_without_now_playing_answer() {
     {
         let mut l = log.lock().unwrap();
         assert_eq!((l.now_playing_fetches, l.attention_fetches), (1, 2));
-        assert_eq!(l.interests, 2);
+        assert_eq!(l.interests, 7);
         l.fail_attention = true;
     }
     client.refresh().await.unwrap();
@@ -2195,7 +3150,7 @@ async fn refresh_without_fetch_answers_only_registers() {
     {
         let l = log.lock().unwrap();
         assert_eq!((l.now_playing_fetches, l.attention_fetches), (1, 1));
-        assert_eq!(l.interests, 2);
+        assert_eq!(l.interests, 7);
     }
     client.close().await.unwrap();
     let err = client.refresh().await.unwrap_err();
@@ -2306,12 +3261,14 @@ async fn connect_without_optional_answer() {
     log.assert_closes(1).await;
 }
 
-/// A connect that fails after the session started stops the session.
+/// A connect that fails after the session started sends the close messages
+/// in the background. The touch and text sessions started before the error.
 #[tokio::test]
 async fn failed_connect_stops_session() {
     let (creds, controller) = pair().await;
     let log = Fake::new(Log {
         fail_system_info: true,
+        late_system_info_error: true,
         ..Log::default()
     });
     let (client_io, device_io) = tokio::io::duplex(8192);
@@ -2324,7 +3281,7 @@ async fn failed_connect_stops_session() {
         "{err}"
     );
     log.assert_closes(1).await;
-    assert!(log.lock().unwrap().session_stopped);
+    assert_eq!(labels(&log), [START.as_slice(), &CLOSE].concat());
 }
 
 /// After a now playing event that cannot be read, the first one that can be
@@ -3805,6 +4762,73 @@ async fn menu_not_queued_still_ends_siri() {
     log.assert_closes(1).await;
 }
 
+/// `send` read that `_siriStart` was not sent before the Menu press: the
+/// Menu key sends no `_siriStop`, `ended` stays false, and the drop of the
+/// `Siri` sends none either.
+#[tokio::test]
+async fn menu_after_start_not_sent_sends_no_stop() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    let options = companion::SiriOptions::default();
+    let mut start = Box::pin(client.start_siri(&options));
+    // Queues the click and the press of the Siri key.
+    assert!(poll_once(start.as_mut()).is_none());
+    // Both answers come before the writes are blocked.
+    settle(&client).await;
+    block_writes(&client, &blocked).await;
+    // Queues `_siriStart`, which stays in the outbox.
+    let mut siri = start.await.unwrap();
+    // A delay on purpose: past the time limit of `_siriStart`.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let err = siri.send(&[1]).await.unwrap_err();
+    assert!(matches!(err, Error::SendTimeout("_siriStart")), "{err}");
+    unblock_writes(&blocked);
+    client.press(HidCommand::Menu).await.unwrap();
+    assert!(!siri.ended());
+    drop(siri);
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().siri, ["click", "down", "menu", "up"]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Menu press while `_siriStart` is still in the outbox, before the
+/// `Siri` read that it was not sent: the `_siriStop` of the Menu key stays
+/// queued, and `finish` after the time limit of `_siriStart` removes the
+/// start and sends only the key up. The device then gets one `_siriStop`,
+/// the key up, and no `_siriStart`.
+#[tokio::test]
+async fn menu_before_start_error_read_sends_one_stop() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    let options = companion::SiriOptions::default();
+    let mut start = Box::pin(client.start_siri(&options));
+    // Queues the click and the press of the Siri key.
+    assert!(poll_once(start.as_mut()).is_none());
+    // Both answers come before the writes are blocked.
+    settle(&client).await;
+    block_writes(&client, &blocked).await;
+    // Queues `_siriStart`, which stays in the outbox.
+    let siri = start.await.unwrap();
+    // Queues `_siriStop`. The Menu key is not sent in time, so it is
+    // removed, and no Menu release is sent.
+    let err = client.press(HidCommand::Menu).await.unwrap_err();
+    assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
+    assert!(siri.ended());
+    // A delay on purpose: past the time limit of `_siriStart`.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The key up is not sent in time either; it is sent later.
+    let err = siri.finish().await.unwrap_err();
+    assert!(err.is_not_sent(), "{err}");
+    // The release error comes first, not the start error.
+    assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
+    unblock_writes(&blocked);
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().siri, ["click", "down", "stop", "up"]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
 /// While the device is asleep, `start_siri` clicks, presses and releases the
 /// Siri key, sends no `_siriStart`, and fails with `SiriAsleep`.
 #[tokio::test]
@@ -4338,10 +5362,10 @@ async fn apple_tv_from_companion_client() {
     assert_eq!(np.borrow().state, Some(ratv::mrp::PlaybackState::Playing));
     // Without an MRP client, only Companion is asked.
     let fetches = log.lock().unwrap().now_playing_fetches;
-    assert_eq!(log.lock().unwrap().interests, 1);
+    assert_eq!(log.lock().unwrap().interests, 6);
     log.lock().unwrap().paused = true;
     tv.refresh().await.unwrap();
-    assert_eq!(log.lock().unwrap().interests, 2);
+    assert_eq!(log.lock().unwrap().interests, 7);
     assert_eq!(log.lock().unwrap().now_playing_fetches, fetches + 1);
     // The merged value gets the answer shortly after.
     let paused = np.wait_for(|n| n.state == Some(ratv::mrp::PlaybackState::Paused));
@@ -4759,8 +5783,9 @@ async fn drop_of_last_clone_is_graceful() {
     clone.press(HidCommand::Screensaver).await.unwrap();
     drop(clone);
     log.assert_closes(1).await;
+    // The same close messages as for `close`, in the same order.
+    assert_eq!(close_labels(&log), CLOSE);
     let log = log.lock().unwrap();
-    assert!(log.session_stopped);
     assert_eq!(log.hid, [(1, 1), (1, 2), (11, 1), (11, 2)]);
 }
 

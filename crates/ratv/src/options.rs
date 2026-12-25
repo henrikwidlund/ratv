@@ -59,7 +59,7 @@ pub struct ClientOptions {
     /// Number of requests in sequence that get no answer while the device
     /// sends nothing. Companion then closes the connection. A request that was not sent
     /// in time ([`Error::SendTimeout`]) does not count. Requests during connect
-    /// and the stop request of `close` do not count either. A request that
+    /// and the close requests of `close` do not count either. A request that
     /// started before another counted timeout does not count. `0` never closes it.
     /// After this close, `closed` returns [`Error::NoAnswer`].
     pub max_silent_timeouts: u32,

@@ -73,10 +73,13 @@ in the README.
     future is dropped, unless its first down event was not sent
   - the Siri release: the Siri key up and `_siriStop` over Companion, also
     the `_siriStop` that a Companion Menu press sends while Siri is held
-  - the Companion session stop request of `close` and of the drop of the
-    last clone
+  - the Companion close messages of `close` and of the drop of the last
+    clone: `TVRCSessionStop`, the four `_interest` events that remove
+    registrations, `_tiStop`, `_touchStop` and `_sessionStop` (at most 8,
+    queued once for a connection)
   - the Companion answer to `_siriEndpoint`, which is the error of a
-    request without a handler, as tvOS gives it
+    request without a handler, as tvOS gives it. The same answer to another
+    request of the device is dropped when the outbox is full.
 - A request that is still in the outbox at its time limit is removed and
   fails with `Error::SendTimeout`. A request that left the outbox and gets no
   answer within `timeout` fails with `Error::NoAnswer`. The connection stays
@@ -109,11 +112,21 @@ stateDiagram-v2
 ```
 
 - Connect steps of Companion: TCP connect, HAP pair verify, start the task,
-  then the start requests, all sent at once (system info, touch, session,
-  TV remote, text input, events, power state, supported actions, now
-  playing). System info, session and events are required. The others are
-  optional: one that fails or gets no answer in time is skipped and does not
-  fail or restart the connect.
+  then the start messages in the order of the iPhone remote, all queued at
+  once: system info, session, TV remote session, then each event
+  registration next to its fetch (`_iMC`; Siri status and its fetch; the
+  power state fetch, then `TVSystemStatus` and `SystemStatus`; supported
+  actions and their fetch; now playing and its fetch). Each registration is
+  its own `_interest` event with one name. Touch and text input start are
+  queued when the TV remote session is answered, also with an error, or at
+  the limit of the connect step. One limit holds for all start requests.
+  System info and session are required, and an event registration that
+  cannot be queued fails the connect. The other requests are optional: one
+  that fails or gets no answer in time is skipped and does not fail or
+  restart the connect.
+- The Companion task answers each request of the device with the error of
+  a request without a handler, as the iPhone remote does. A request without
+  an `_x` that fits in 32 bits gets no answer.
 - Connect steps of MRP: AirPlay control connection, HAP pair verify, SETUP
   of the event connection, RECORD and SETUP of the data connection,
   `DEVICE_INFO` and its answer. Then the task starts and sends the start
@@ -145,10 +158,20 @@ stateDiagram-v2
 - A clean close shuts down the write side and reads until the device
   closes. A socket that is closed with unread data sends a reset, and the
   device can then lose data that it has not read yet.
-- `close` on Companion sends a session stop request and waits for the
-  answer (at most `timeout`). A stop request that is not sent within
-  `timeout` is queued again without a wait for the answer. Then the task
-  sends the rest of the outbox and does a clean close (at most 1 s). Then
+- `close` on Companion sends the close messages of the iPhone remote, all
+  queued at once: `TVRCSessionStop`; one `_interest` event each that
+  removes `SupportedActions`, `NowPlayingInfo`, `SiriStatus` and `_iMC`
+  (none for `TVSystemStatus` and `SystemStatus`); `_tiStop` when the
+  newest `_tiStart` got an answer without an error in time; `_touchStop`
+  with the touch id of the `_touchStart` answer of the connect, when that
+  answer came in time with an id. It waits
+  for their answers at most 2 s, then sends `_sessionStop` and waits for
+  its answer. All waits end at `timeout` from the call, and errors and
+  missing answers are ignored. A close request that is not sent in time
+  stays queued. The close messages are queued once for a connection: a
+  second `close` sends none and waits for the close. A dropped `close`
+  future queues the rest at once, `_sessionStop` last. Then the task sends
+  the rest of the outbox and does a clean close (at most 1 s). Then
   `close` returns.
 - `close` on MRP sends the rest of the outbox, then TEARDOWN. Then it does
   a clean close of the control, event and data connections at the same
@@ -159,10 +182,11 @@ stateDiagram-v2
   returns at once. Then it does a clean close (at most 1 s). MRP sends no
   TEARDOWN here.
 - When the last clone of a client is dropped, the task closes as for
-  `close`, in the background, while the runtime runs. It does not wait for
-  the answer to the Companion session stop request. A task that still runs
-  after 1 s (`CLOSE_LIMIT` in `crates/ratv/src/link.rs`) is dropped, which
-  drops the sockets without a clean close.
+  `close`, in the background, while the runtime runs. It queues the same
+  Companion close messages in the same order, `_sessionStop` last, and does
+  not wait for their answers. A task that still runs after 1 s
+  (`CLOSE_LIMIT` in `crates/ratv/src/link.rs`) is dropped, which drops the
+  sockets without a clean close.
 - A connect that fails before the task starts does a clean close of the
   open connections, in at most 1 s, before it returns. MRP sends TEARDOWN
   first if pair verify is done. When a step stalls, the connections are

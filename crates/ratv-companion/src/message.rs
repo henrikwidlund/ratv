@@ -2,8 +2,8 @@
 //!
 //! Every message is an OPACK dictionary:
 //! `_i` identifier, `_x` transaction id, `_t` [`MessageType`], `_c` content.
-//! Responses use the `_x` of their request and have no `_i`. Errors use `_ec`, `_ed` and, in
-//! some answers, `_em`.
+//! Requests also have `_btHP`. Responses use the `_x` of their request and have no `_i`.
+//! Errors use `_ec`, `_ed` and, in some answers, `_em`.
 
 use ratv_codec::bplist;
 use ratv_codec::opack::{self, Encoder, Value};
@@ -43,7 +43,9 @@ pub trait Outgoing {
         0
     }
 
-    /// Writes more fields next to `_x`, `_t`, `_c` and, if written, `_i`.
+    /// Writes more fields next to `_x`, `_t`, `_c` and, if written, `_i` and
+    /// `_btHP`. They come after `_c`, and after `_btHP` when it is
+    /// written.
     /// Must write [`header_len`](Self::header_len) key/value pairs.
     ///
     /// # Panics
@@ -52,10 +54,15 @@ pub trait Outgoing {
 }
 
 /// Encodes `msg` with transaction id `xid` and appends it to `out`.
+///
 /// A response gets no `_i`, as the responses of the device have none.
+/// A request gets `_btHP` false after `_c`, as the iPhone remote of iOS 27.3.1
+/// sends it on a network link. Events and responses get none.
 pub fn encode<M: Outgoing>(msg: &M, xid: u32, out: &mut Vec<u8>) {
     let id = !matches!(M::TYPE, MessageType::Response);
-    Encoder::new(out).dict(3 + usize::from(id) + msg.header_len(), |e| {
+    let request = matches!(M::TYPE, MessageType::Request);
+    let len = 3 + usize::from(id) + usize::from(request) + msg.header_len();
+    Encoder::new(out).dict(len, |e| {
         if id {
             e.str("_i").str(M::ID);
         }
@@ -63,6 +70,9 @@ pub fn encode<M: Outgoing>(msg: &M, xid: u32, out: &mut Vec<u8>) {
         e.str("_t").int(M::TYPE as i64);
         e.str("_c");
         msg.content(e);
+        if request {
+            e.str("_btHP").bool(false);
+        }
         msg.header(e);
     });
 }
@@ -162,13 +172,17 @@ impl<'a> Message<'a> {
 }
 
 /// Requests device information. Must be sent before [`SessionStart`].
+///
+/// `_sv` is "715.2" and `_clSrv` is [`SERVICE_TV_REMOTE`], the values of the
+/// iPhone remote of iOS 27.3.1.
 #[derive(Debug, Clone, Copy)]
 pub struct SystemInfo<'a> {
     /// Our display name.
     pub name: &'a str,
     /// Our model, for example `iPhone10,6`.
     pub model: &'a str,
-    /// Our pairing identifier.
+    /// Our pairing identifier. Sent in `_idsID` as text when it is valid
+    /// UTF-8, else as data.
     pub client_id: &'a [u8],
     /// Our Bluetooth-style address, `AA:BB:CC:DD:EE:FF`.
     pub rp_id: &'a str,
@@ -180,15 +194,20 @@ impl Outgoing for SystemInfo<'_> {
     const ID: &str = "_systemInfo";
 
     fn content(&self, e: &mut Encoder<'_>) {
-        e.dict(10, |e| {
+        e.dict(11, |e| {
             e.str("_bf").int(0);
             e.str("_cf").int(512);
             e.str("_clFl").int(128);
+            e.str("_clSrv").str(SERVICE_TV_REMOTE);
             e.str("_i").str(self.rp_id);
-            e.str("_idsID").data(self.client_id);
+            e.str("_idsID");
+            match std::str::from_utf8(self.client_id) {
+                Ok(text) => e.str(text),
+                Err(_) => e.data(self.client_id),
+            };
             e.str("_pubID").str(self.pub_id);
             e.str("_sf").int(256);
-            e.str("_sv").str("170.18");
+            e.str("_sv").str("715.2");
             e.str("model").str(self.model);
             e.str("name").str(self.name);
         });
@@ -196,9 +215,13 @@ impl Outgoing for SystemInfo<'_> {
 }
 
 /// Starts a remote control session. The response has the device session id in `_sid`.
+///
+/// The content has `_srvT`, `_sid` and `_btHP` false as a boolean, as
+/// rapportd of tvOS 27.3.1 sends it as a client.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionStart {
-    /// Our random session id.
+    /// Our session id. rapportd takes it from a counter that starts at 1 and
+    /// skips 0.
     pub session_id: u32,
 }
 
@@ -206,9 +229,10 @@ impl Outgoing for SessionStart {
     const ID: &str = "_sessionStart";
 
     fn content(&self, e: &mut Encoder<'_>) {
-        e.dict(2, |e| {
+        e.dict(3, |e| {
             e.str("_srvT").str(SERVICE_TV_REMOTE);
             e.str("_sid").int(self.session_id.into());
+            e.str("_btHP").bool(false);
         });
     }
 }
@@ -228,6 +252,10 @@ pub fn combined_session_id(device: u32, ours: u32) -> u64 {
 }
 
 /// Stops a session.
+///
+/// The content has `_sid` and `_btHP` as an integer, not as a boolean, and no
+/// `_srvT`, as rapportd of tvOS 27.3.1 sends it as a client. The value 0 of
+/// `_btHP` is assumed.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionStop {
     /// Combined session id, see [`combined_session_id`].
@@ -239,8 +267,8 @@ impl Outgoing for SessionStop {
 
     fn content(&self, e: &mut Encoder<'_>) {
         e.dict(2, |e| {
-            e.str("_srvT").str(SERVICE_TV_REMOTE);
             e.str("_sid").int(self.session_id.cast_signed());
+            e.str("_btHP").int(0);
         });
     }
 }
@@ -256,6 +284,20 @@ impl Outgoing for TvRemoteSessionStart {
         e.dict(1, |e| {
             e.str("ProtocolVersionKey").str("1.2");
         });
+    }
+}
+
+/// Ends the TV Remote session of [`TvRemoteSessionStart`]. The iPhone remote
+/// of iOS 27.3.1 sends it first at close. tvOS 27.3 answers it with an empty
+/// content.
+#[derive(Debug, Clone, Copy)]
+pub struct TvRemoteSessionStop;
+
+impl Outgoing for TvRemoteSessionStop {
+    const ID: &str = "TVRCSessionStop";
+
+    fn content(&self, e: &mut Encoder<'_>) {
+        empty(e);
     }
 }
 
@@ -704,7 +746,8 @@ pub mod event {
     /// Siri info, as in the `_systemInfo` response. Sent without registering interest.
     pub const SIRI_STATUS: &str = "SiriStatus";
     /// Siri stopped listening. Sent as a request; answer with
-    /// [`SiriEndpointReply`](super::SiriEndpointReply).
+    /// [`NoHandlerReply`](super::NoHandlerReply). The iPhone remote does not
+    /// register it with [`Interest`](super::Interest).
     pub const SIRI_ENDPOINT: &str = "_siriEndpoint";
 }
 
@@ -769,15 +812,29 @@ impl Outgoing for TouchStart {
     }
 }
 
+/// Reads the touch id from a [`TouchStart`] response: `_i` in the content.
+/// `None` without a number. tvOS 27.3 sends this `_i`.
+#[must_use]
+pub fn touch_start_response(msg: &Message<'_>) -> Option<i64> {
+    msg.field("_i").and_then(Value::as_i64)
+}
+
 /// Ends a touch session.
 #[derive(Debug, Clone, Copy)]
-pub struct TouchStop;
+pub struct TouchStop {
+    /// Touch id from the [`TouchStart`] response, see
+    /// [`touch_start_response`]. Sent in `_i` of the content, as the iPhone
+    /// remote of iOS 27.3.1 sends it.
+    pub id: i64,
+}
 
 impl Outgoing for TouchStop {
     const ID: &str = "_touchStop";
 
     fn content(&self, e: &mut Encoder<'_>) {
-        empty(e);
+        e.dict(1, |e| {
+            e.str("_i").int(self.id);
+        });
     }
 }
 
@@ -956,17 +1013,20 @@ impl Outgoing for SiriAudio<'_> {
     }
 }
 
-/// Answer to [`Event::SiriEndpoint`]: the error of a request that has no
+/// The error answer to a request that has no handler, for example
+/// [`Event::SiriEndpoint`]. Answers every request of the device that has no
 /// handler. Use the xid of the request.
 ///
-/// The iPhone remote has no handler for the request. The answer has `_ec`
-/// 58822 (-6714 as an unsigned 16-bit value), `_ed` `RPErrorDomain`, `_rT` 0
-/// and an empty content, as tvOS answers an unknown request.
+/// The answer has `_ec` 58822 (-6714 as an unsigned 16-bit value), `_ed`
+/// `RPErrorDomain`, `_rT` 0 and an empty content, and no `_em`, as tvOS 27.3
+/// answers an unknown request. rapportd of tvOS 27.3.1 sends this answer as a
+/// client, with the time in ms in `_rT`.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct SiriEndpointReply;
+pub struct NoHandlerReply;
 
-impl Outgoing for SiriEndpointReply {
-    const ID: &str = event::SIRI_ENDPOINT;
+impl Outgoing for NoHandlerReply {
+    /// Not written: a response has no `_i`.
+    const ID: &str = "";
     const TYPE: MessageType = MessageType::Response;
 
     fn content(&self, e: &mut Encoder<'_>) {
@@ -1010,7 +1070,7 @@ pub enum Event {
         enabled: bool,
     },
     /// Siri stopped listening. Sent as a request; answer with
-    /// [`SiriEndpointReply`]. The iPhone remote has no handler for it and
+    /// [`NoHandlerReply`]. The iPhone remote has no handler for it and
     /// keeps sending audio until the release.
     SiriEndpoint,
 }
@@ -1085,22 +1145,77 @@ mod tests {
         raw.iter().map(|&b| usize::from(b == byte)).sum()
     }
 
+    /// Keys of the message, in order.
+    fn keys(m: &Message<'_>) -> Vec<String> {
+        m.value()
+            .as_dict()
+            .unwrap()
+            .iter()
+            .map(|(k, _)| k.as_str().unwrap().to_owned())
+            .collect()
+    }
+
     #[test]
-    fn system_info_matches_pyatv_layout() {
-        let m = roundtrip(&SystemInfo {
+    fn system_info() {
+        let info = |client_id| SystemInfo {
             name: "BunATV Remote",
             model: "iPhone10,6",
-            client_id: b"4874b16b-4b77-4998-b9d5-091ef8cf486a",
+            client_id,
             rp_id: "E1:48:1F:71:F7:8E",
             pub_id: "02:E3:A0:D9:D3:40",
-        });
+        };
+        let m = roundtrip(&info(b"4874b16b-4b77-4998-b9d5-091ef8cf486a"));
         assert_eq!(int(&m, "_cf"), Some(512));
         assert_eq!(string(&m, "_i"), Some("E1:48:1F:71:F7:8E"));
         assert_eq!(
-            m.field("_idsID").and_then(Value::as_bytes),
-            Some(&b"4874b16b-4b77-4998-b9d5-091ef8cf486a"[..])
+            m.field("_idsID"),
+            Some(&Value::Str("4874b16b-4b77-4998-b9d5-091ef8cf486a".into()))
         );
+        assert_eq!(string(&m, "_sv"), Some("715.2"));
+        assert_eq!(string(&m, "_clSrv"), Some("com.apple.tvremoteservices"));
         assert_eq!(string(&m, "name"), Some("BunATV Remote"));
+        assert_eq!(
+            m.content().and_then(Value::as_dict).map(<[_]>::len),
+            Some(11)
+        );
+        // Not valid UTF-8: sent as data.
+        let m = roundtrip(&info(&[0x34, 0xFF, 0xFE]));
+        assert_eq!(
+            m.field("_idsID"),
+            Some(&Value::Data((&[0x34, 0xFF, 0xFE][..]).into()))
+        );
+        assert_eq!(string(&m, "_sv"), Some("715.2"));
+    }
+
+    #[test]
+    fn bthp_on_requests_only() {
+        // A request: `_btHP` false after `_c`.
+        let mut raw = Vec::new();
+        encode(&TvRemoteSessionStop, 7, &mut raw);
+        let mut expected = vec![0xE5, 0x42, b'_', b'i', 0x4F];
+        expected.extend_from_slice(b"TVRCSessionStop");
+        expected.extend_from_slice(&[0x42, b'_', b'x', 0x0F]);
+        expected.extend_from_slice(&[0x42, b'_', b't', 0x0A]);
+        expected.extend_from_slice(&[0x42, b'_', b'c', 0xE0]);
+        expected.extend_from_slice(&[0x45, b'_', b'b', b't', b'H', b'P', 0x02]);
+        assert_eq!(raw, expected);
+        // A request with header fields: they come after `_btHP`.
+        let m = roundtrip(&SiriStart { ptt_flags: true });
+        assert_eq!(keys(&m), ["_i", "_x", "_t", "_c", "_btHP", "_pttEligible"]);
+        assert_eq!(m.value().get("_btHP"), Some(&Value::Bool(false)));
+        // An event and a response: no `_btHP`.
+        let m = roundtrip(&Touch {
+            timestamp_ns: 5,
+            finger: 1,
+            x: 10,
+            y: 20,
+            phase: TouchPhase::Press,
+        });
+        assert_eq!(keys(&m), ["_i", "_x", "_t", "_c"]);
+        let mut raw = Vec::new();
+        encode(&NoHandlerReply, 9, &mut raw);
+        let m = Message::decode(&raw).unwrap();
+        assert_eq!(keys(&m), ["_x", "_t", "_c", "_rT", "_ec", "_ed"]);
     }
 
     #[test]
@@ -1180,6 +1295,8 @@ mod tests {
     fn tv_remote_session_start() {
         let m = roundtrip(&TvRemoteSessionStart);
         assert_eq!(string(&m, "ProtocolVersionKey"), Some("1.2"));
+        let m = roundtrip(&TvRemoteSessionStop);
+        assert_eq!(m.content().and_then(Value::as_dict), Some(&[][..]));
     }
 
     #[test]
@@ -1189,6 +1306,12 @@ mod tests {
         });
         assert_eq!(int(&m, "_sid"), Some(0xDEAD_BEEF));
         assert_eq!(string(&m, "_srvT"), Some(SERVICE_TV_REMOTE));
+        // A boolean in the content of the start.
+        assert_eq!(m.field("_btHP"), Some(&Value::Bool(false)));
+        assert_eq!(
+            m.content().and_then(Value::as_dict).map(<[_]>::len),
+            Some(3)
+        );
         assert_eq!(session_start_response(&m).unwrap(), 0xDEAD_BEEF);
         let sid = combined_session_id(1, 2);
         assert_eq!(sid, 0x1_0000_0002);
@@ -1196,6 +1319,13 @@ mod tests {
             session_id: u64::MAX,
         });
         assert_eq!(m.field("_sid").and_then(Value::as_u64), Some(u64::MAX));
+        // An integer in the content of the stop, and no service type.
+        assert_eq!(m.field("_btHP"), Some(&Value::Int(0)));
+        assert_eq!(m.field("_srvT"), None);
+        assert_eq!(
+            m.content().and_then(Value::as_dict).map(<[_]>::len),
+            Some(2)
+        );
         assert!(session_start_response(&m).is_err());
     }
 
@@ -1273,7 +1403,7 @@ mod tests {
                 name: "Netflix".into()
             }
         );
-        assert_eq!(apps_response(&roundtrip(&TouchStop)).unwrap(), []);
+        assert_eq!(apps_response(&roundtrip(&TouchStop { id: 3 })).unwrap(), []);
     }
 
     #[test]
@@ -1522,6 +1652,48 @@ mod tests {
         roundtrip(&TextInputStop);
     }
 
+    #[test]
+    fn touch_id() {
+        let m = roundtrip(&TouchStop { id: 42 });
+        assert_eq!(int(&m, "_i"), Some(42));
+        assert_eq!(
+            m.content().and_then(Value::as_dict).map(<[_]>::len),
+            Some(1)
+        );
+        // The touch id is in the content, not in the message identifier.
+        let answer = |content: Option<fn(&mut Encoder<'_>)>| {
+            let mut raw = Vec::new();
+            Encoder::new(&mut raw).dict(2 + usize::from(content.is_some()), |e| {
+                e.str("_x").int(7);
+                e.str("_t").int(3);
+                if let Some(content) = content {
+                    e.str("_c");
+                    content(e);
+                }
+            });
+            Message::decode(&raw).unwrap().into_owned()
+        };
+        let with_id = answer(Some(|e| {
+            e.dict(1, |e| {
+                e.str("_i").int(-5);
+            });
+        }));
+        assert_eq!(touch_start_response(&with_id), Some(-5));
+        assert_eq!(touch_start_response(&answer(Some(empty))), None);
+        let text_id = answer(Some(|e| {
+            e.dict(1, |e| {
+                e.str("_i").str("5");
+            });
+        }));
+        assert_eq!(touch_start_response(&text_id), None);
+        assert_eq!(touch_start_response(&answer(None)), None);
+        // A request with `_i` as its identifier has no touch id.
+        assert_eq!(
+            touch_start_response(&roundtrip(&TouchStart::default())),
+            None
+        );
+    }
+
     fn event(id: &str, content: impl FnOnce(&mut Encoder<'_>)) -> Vec<u8> {
         let mut out = Vec::new();
         Encoder::new(&mut out).dict(3, |e| {
@@ -1591,28 +1763,6 @@ mod tests {
         let raw = event("_siriEndpoint", empty);
         assert_eq!(Event::parse(&Message::decode(&raw).unwrap()), None);
         let mut raw = Vec::new();
-        encode(&SiriEndpointReply, 9, &mut raw);
-        let reply = Message::decode(&raw).unwrap();
-        assert_eq!(reply.kind(), Some(MessageType::Response));
-        assert_eq!((reply.xid(), reply.id()), (Some(9), None));
-        // The error of a request without a handler.
-        assert_eq!(reply.value().get("_rT"), Some(&Value::Int(0)));
-        assert_eq!(reply.value().get("_ec"), Some(&Value::Int(58_822)));
-        assert_eq!(
-            reply.value().get("_ed"),
-            Some(&Value::Str("RPErrorDomain".into()))
-        );
-        assert_eq!(reply.value().get("_em"), None);
-        assert_eq!(reply.content().and_then(Value::as_dict), Some(&[][..]));
-        assert_eq!(
-            reply.error(),
-            Some(Error::Device {
-                code: 58_822,
-                domain: "RPErrorDomain".into(),
-                message: String::new(),
-            })
-        );
-        let mut raw = Vec::new();
         Encoder::new(&mut raw).dict(4, |e| {
             e.str("_i").str("_siriEndpoint");
             e.str("_x").int(5);
@@ -1637,7 +1787,35 @@ mod tests {
         let raw = event("other", empty);
         assert_eq!(Event::parse(&Message::decode(&raw).unwrap()), None);
         // Requests are not events.
-        assert_eq!(Event::parse(&roundtrip(&TouchStop)), None);
+        assert_eq!(Event::parse(&roundtrip(&TouchStop { id: 3 })), None);
+    }
+
+    #[test]
+    fn no_handler_reply() {
+        let mut raw = Vec::new();
+        encode(&NoHandlerReply, 9, &mut raw);
+        let reply = Message::decode(&raw).unwrap();
+        assert_eq!(reply.kind(), Some(MessageType::Response));
+        assert_eq!((reply.xid(), reply.id()), (Some(9), None));
+        // The error of a request without a handler.
+        assert_eq!(reply.value().get("_rT"), Some(&Value::Int(0)));
+        assert_eq!(reply.value().get("_ec"), Some(&Value::Int(58_822)));
+        assert_eq!(
+            reply.value().get("_ed"),
+            Some(&Value::Str("RPErrorDomain".into()))
+        );
+        assert_eq!(reply.value().get("_em"), None);
+        assert_eq!(reply.value().get("_i"), None);
+        assert_eq!(reply.value().get("_btHP"), None);
+        assert_eq!(reply.content().and_then(Value::as_dict), Some(&[][..]));
+        assert_eq!(
+            reply.error(),
+            Some(Error::Device {
+                code: 58_822,
+                domain: "RPErrorDomain".into(),
+                message: String::new(),
+            })
+        );
     }
 
     #[test]
@@ -1660,7 +1838,7 @@ mod tests {
             }
         );
         assert!(m.value().get("_ec").is_some());
-        assert!(roundtrip(&TouchStop).into_result().is_ok());
+        assert!(roundtrip(&TouchStop { id: 3 }).into_result().is_ok());
         assert!(matches!(
             Message::decode(&[0x09]),
             Err(Error::InvalidField("_i"))

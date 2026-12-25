@@ -462,16 +462,17 @@ mod mrp_device {
                 let (mrp_log, comp_log, tv) = connect(|_| {}).await;
                 let requests = mrp_log.lock().unwrap().item_requests;
                 let fetches = comp_log.lock().unwrap().now_playing_fetches;
-                assert_eq!(comp_log.lock().unwrap().interests, 1);
+                assert_eq!(comp_log.lock().unwrap().interests, 6);
                 tv.refresh().await.unwrap();
-                assert_eq!(comp_log.lock().unwrap().interests, 2);
+                assert_eq!(comp_log.lock().unwrap().interests, 7);
                 assert_eq!(comp_log.lock().unwrap().now_playing_fetches, fetches + 1);
                 assert_eq!(mrp_log.lock().unwrap().item_requests, requests + 1);
                 tv.companion().unwrap().close().await.unwrap();
                 let err = tv.refresh().await.unwrap_err();
                 assert!(matches!(err, ratv::Error::Closed), "{err}");
                 assert_eq!(mrp_log.lock().unwrap().item_requests, requests + 2);
-                assert_eq!(comp_log.lock().unwrap().interests, 2);
+                // With the four `_interest` events of the close.
+                assert_eq!(comp_log.lock().unwrap().interests, 11);
                 assert_eq!(comp_log.lock().unwrap().now_playing_fetches, fetches + 1);
                 tv.close().await.unwrap();
                 assert_graceful(&mrp_log, &comp_log).await;
@@ -480,11 +481,11 @@ mod mrp_device {
                 let (mrp_log, comp_log, tv) = connect(|_| {}).await;
                 let requests = mrp_log.lock().unwrap().item_requests;
                 let fetches = comp_log.lock().unwrap().now_playing_fetches;
-                assert_eq!(comp_log.lock().unwrap().interests, 1);
+                assert_eq!(comp_log.lock().unwrap().interests, 6);
                 tv.mrp().unwrap().close().await.unwrap();
                 let err = tv.refresh().await.unwrap_err();
                 assert!(matches!(err, ratv::Error::Closed), "{err}");
-                assert_eq!(comp_log.lock().unwrap().interests, 2);
+                assert_eq!(comp_log.lock().unwrap().interests, 7);
                 assert_eq!(comp_log.lock().unwrap().now_playing_fetches, fetches + 1);
                 assert_eq!(mrp_log.lock().unwrap().item_requests, requests);
                 tv.close().await.unwrap();

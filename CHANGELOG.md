@@ -273,6 +273,33 @@ First release, version 0.1.0.
   `Endpoints::new`; a struct literal does not compile. A `match` on `Siri`
   needs a wildcard arm.
 - An empty frame on an encrypted Companion connection is accepted.
+- The Companion connect sends its start messages in the order of the
+  iPhone remote: `_systemInfo`, `_sessionStart`, `TVRCSessionStart`, then
+  each event registration next to its fetch. `_touchStart` and `_tiStart`
+  follow the `TVRCSessionStart` answer, an error answer, or the end of the
+  connect step limit. One limit holds for all start requests.
+- The Companion connect registers each event with its own `_interest`
+  event, with one name. It registers `SiriStatus` too. It does not
+  register `_siriEndpoint`, as the iPhone remote does not;
+  `Event::SiriEndpoint` comes when the device sends the request.
+- The Companion transaction id starts at a random 32-bit value and skips
+  0. The own session id in `_sessionStart` comes from one counter of the
+  process that starts at 1 and skips 0; each connect try that gets past
+  pair verify takes the next one.
+- A Companion request of the device that the library does not know gets
+  the error answer of a request without a handler, as the iPhone remote
+  sends it. This answer is dropped when the send queue is full; the answer
+  to `_siriEndpoint` is not.
+- Companion `close` sends the close messages of the iPhone remote before
+  `_sessionStop`: `TVRCSessionStop`, one `_interest` event each that
+  removes `SupportedActions`, `NowPlayingInfo`, `SiriStatus` and `_iMC`,
+  `_tiStop` when the text session is started, and `_touchStop` with the
+  touch id of the connect, when the connect got one. It waits at most 2 s
+  for their answers, within `timeout`. The drop of the last clone and a
+  connect that fails after the session started send the same messages
+  without a wait. `_sessionStop` has no `_srvT` and has `_btHP` 0. The
+  close messages are sent once for a connection, also when `close` is
+  called twice.
 
 **Errors**
 
@@ -321,6 +348,20 @@ First release, version 0.1.0.
 
 - **BREAKING** (`ratv-companion`): `message::SiriAudio` has the public
   field `gain`, the level of the event, sent as a 32-bit float.
+- **BREAKING** (`ratv-companion`): `message::SiriEndpointReply` is
+  `message::NoHandlerReply`. It answers every request of the device that
+  has no handler.
+- **BREAKING** (`ratv-companion`): `message::TouchStop` has the field `id`,
+  the touch id of the `_touchStart` answer, sent in `_i`.
+- `ratv_companion::message::encode` writes `_btHP` false for a request, as
+  the iPhone remote does. Events and responses get none.
+- `ratv_companion::message`: `TvRemoteSessionStop` (`TVRCSessionStop`) and
+  the reader `touch_start_response`, which gives the touch id of a
+  `_touchStart` answer.
+- `ratv_companion::message::SystemInfo` writes `_sv` "715.2", `_clSrv`
+  "com.apple.tvremoteservices", and `_idsID` as text when the id is valid
+  UTF-8, else as data. `SessionStart` writes `_btHP` false in its content.
+  `SessionStop` writes `_sid` and `_btHP` 0, and no `_srvT`.
 - `ratv_companion::message::encode` writes no `_i` for a response, as the
   responses of the device have none.
 - `ratv_companion::message`: `HidClick` (a `_hidC` click, `_hBtS` 0),

@@ -146,6 +146,199 @@ struct Log {
     invalid_payload: Option<String>,
     /// How the client closed its sessions.
     closes: ClientCloses,
+    /// What the device read from the client.
+    seen: Seen,
+    /// How the device answers `TVRCSessionStart`.
+    tv_remote_start: Answer,
+    /// How the device answers `_touchStart`.
+    touch_start: TouchStartAnswer,
+    /// How the device answers `_tiStart`. A test can change it after the
+    /// connect. `Answer::Accept` and `Answer::Held` use `text_data` and
+    /// `no_text_field` as they are when the request comes.
+    text_start: Answer,
+    /// Answers `_sessionStart` with the no-handler error.
+    fail_session_start: bool,
+    /// With `fail_system_info`: the error answer to `_systemInfo` is sent
+    /// only after the device answered `_tiStart`, also when that answer was
+    /// held. No error answer is sent while `_tiStart` has no answer.
+    late_system_info_error: bool,
+    /// Answers none of `TVRCSessionStop`, `_tiStop`, `_touchStop` and
+    /// `_sessionStop`, also not the `_tiStop` before a text call.
+    silent_close: bool,
+    /// Closes the connection when it gets `TVRCSessionStop`, without an
+    /// answer. This close of the device is not counted in `closes`.
+    close_on_tv_remote_stop: bool,
+    /// Answers that the device holds, with their session (see
+    /// [`Seen::connections`]), in the order of their requests. Dropped when
+    /// the session ends. See [`Log::release`].
+    held: Vec<(usize, Held, Vec<u8>)>,
+    /// Held answers that the test released. A release for an answer that
+    /// is not held yet waits for it.
+    released: Vec<Held>,
+    /// Requests that the device sends at once, in this order, on an open
+    /// session. Taken when sent.
+    device_requests: Vec<DeviceRequest>,
+}
+
+/// Names that an `_interest` event of the client can have, see [`interest`].
+const REGISTERED_EVENTS: [&str; 6] = [
+    "_iMC",
+    "SiriStatus",
+    "TVSystemStatus",
+    "SystemStatus",
+    "SupportedActions",
+    "NowPlayingInfo",
+];
+
+/// `_i` in the content of the answer to `_touchStart`: the touch id.
+const TOUCH_ID: i64 = 0x2A51;
+
+/// What the fake device read from the client, for the checks of a test.
+#[derive(Default, Debug)]
+#[allow(dead_code, reason = "each test file reads only some of these")]
+struct Seen {
+    /// Number of client sessions after pair-verify.
+    connections: usize,
+    /// Each message after pair-verify, in the order read.
+    messages: Vec<Received>,
+    /// Content of each `_systemInfo` request.
+    system_infos: Vec<Value<'static>>,
+    /// Content of each `_sessionStart` request.
+    session_starts: Vec<Value<'static>>,
+    /// Content of each `_sessionStop` request.
+    session_stops: Vec<Value<'static>>,
+    /// `_i` in the content of each `_touchStop` request, if any.
+    touch_stops: Vec<Option<Value<'static>>>,
+    /// `_x` of each response of the client, which must be the no-handler
+    /// answer to a request of the device.
+    no_handler_replies: Vec<i64>,
+}
+
+#[allow(dead_code, reason = "each test file reads only some of these")]
+impl Seen {
+    /// [`Received::label`] of each message, in the order read.
+    fn labels(&self) -> Vec<String> {
+        self.messages.iter().map(Received::label).collect()
+    }
+}
+
+/// A message that the fake device read from the client.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code, reason = "each test file reads only some of these")]
+struct Received {
+    /// The session, see [`Seen::connections`].
+    connection: usize,
+    /// `_i`. Empty for a message without one, as a response.
+    id: String,
+    /// `_t`.
+    kind: Option<MessageType>,
+    /// `_x`.
+    xid: Option<i64>,
+    /// `_btHP` of the message, not of its content.
+    bt_hp: Option<Value<'static>>,
+    /// Names in `_regEvents` of an `_interest` event. `None` without the
+    /// key or for another message.
+    register: Option<Vec<String>>,
+    /// Names in `_deregEvents` of an `_interest` event, as for `register`.
+    deregister: Option<Vec<String>>,
+}
+
+impl Received {
+    /// The identifier, `response` for a message without one. An `_interest`
+    /// event adds each registered name with `+` and each removed name with
+    /// `-`, for example `_interest +_iMC`.
+    fn label(&self) -> String {
+        let mut label = if self.id.is_empty() {
+            "response".to_owned()
+        } else {
+            self.id.clone()
+        };
+        let names = [("+", &self.register), ("-", &self.deregister)];
+        for (sign, names) in names {
+            for name in names.iter().flatten() {
+                label.push(' ');
+                label.push_str(sign);
+                label.push_str(name);
+            }
+        }
+        label
+    }
+}
+
+/// Answer of the fake device to a request of the start.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum Answer {
+    /// The answer of a device that knows the request.
+    #[default]
+    Accept,
+    /// The no-handler error.
+    Refuse,
+    /// No answer.
+    Silent,
+    /// The answer is held until the test releases it, see [`Log::release`].
+    Held,
+}
+
+/// Answer of the fake device to `_touchStart`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum TouchStartAnswer {
+    /// `_i` [`TOUCH_ID`] in the content.
+    #[default]
+    Id,
+    /// An empty content.
+    NoId,
+    /// No answer.
+    Silent,
+    /// The answer with the id is held until the test releases it, see
+    /// [`Log::release`].
+    Held,
+}
+
+/// An answer that the fake device can hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum Held {
+    /// The answer to `TVRCSessionStart`.
+    TvRemote,
+    /// The answer to `_touchStart`.
+    Touch,
+    /// The answer to `_tiStart`.
+    Text,
+}
+
+/// A request that the fake device sends on its own: `_t` 2, `_btHP` false
+/// and an empty content, as a real device sends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+struct DeviceRequest {
+    /// `_i`.
+    id: &'static str,
+    /// `_x`. `None` leaves it out; a value above `u32::MAX` does not fit
+    /// in a transaction id. Use an `_x` other than 2, which
+    /// [`SIRI_ENDPOINT`] uses.
+    xid: Option<i64>,
+}
+
+#[allow(dead_code, reason = "each test file uses only some of these")]
+impl Log {
+    /// Makes the device send the held answer of `which` now, or right
+    /// after it holds one.
+    fn release(&mut self, which: Held) {
+        self.released.push(which);
+    }
+
+    /// Whether a device request waits, or a released answer is held for
+    /// the session `connection`.
+    fn has_work(&self, connection: usize) -> bool {
+        !self.device_requests.is_empty()
+            || self.released.iter().any(|w| {
+                self.held
+                    .iter()
+                    .any(|(c, h, _)| *c == connection && h == w)
+            })
+    }
 }
 
 /// Answer of the fake device to `FetchSiriStatus`.
@@ -190,15 +383,26 @@ fn int_key<'v>(v: &'v Value<'_>, key: i64) -> Option<&'v Value<'v>> {
 }
 
 /// The `_siriEndpoint` request that the device sends when it stops listening.
-fn siri_endpoint_request() -> Vec<u8> {
-    let mut ev = Vec::new();
-    Encoder::new(&mut ev).dict(4, |e| {
-        e.str("_i").str("_siriEndpoint");
-        e.str("_x").int(2);
-        e.str("_t").int(MessageType::Request as i64);
-        e.str("_c").dict(0, |_| {});
-    });
-    ev
+const SIRI_ENDPOINT: DeviceRequest = DeviceRequest {
+    id: "_siriEndpoint",
+    xid: Some(2),
+};
+
+impl DeviceRequest {
+    /// The request on the wire.
+    fn encode(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(4 + usize::from(self.xid.is_some()), |e| {
+            e.str("_i").str(self.id);
+            if let Some(xid) = self.xid {
+                e.str("_x").int(xid);
+            }
+            e.str("_t").int(MessageType::Request as i64);
+            e.str("_c").dict(0, |_| {});
+            e.str("_btHP").bool(false);
+        });
+        out
+    }
 }
 
 /// Checks a `_siA` event and returns its packet sizes, like `3+2`, and its
@@ -349,14 +553,28 @@ async fn pair_setup_steps(
     (server.controller().cloned(), frames)
 }
 
-fn response(xid: u32, id: &str, content: impl FnOnce(&mut Encoder<'_>)) -> Vec<u8> {
+/// A response. It has no `_i`, as a response of a real device.
+fn response(xid: u32, content: impl FnOnce(&mut Encoder<'_>)) -> Vec<u8> {
     let mut out = Vec::new();
-    Encoder::new(&mut out).dict(4, |e| {
-        e.str("_i").str(id);
+    Encoder::new(&mut out).dict(3, |e| {
         e.str("_x").int(xid.into());
         e.str("_t").int(MessageType::Response as i64);
         e.str("_c");
         content(e);
+    });
+    out
+}
+
+/// The answer of a real device to a request that has no handler.
+fn no_handler_reply(xid: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    Encoder::new(&mut out).dict(6, |e| {
+        e.str("_x").int(xid.into());
+        e.str("_t").int(MessageType::Response as i64);
+        e.str("_rT").int(0);
+        e.str("_ec").int(58_822);
+        e.str("_ed").str("RPErrorDomain");
+        e.str("_c").dict(0, |_| {});
     });
     out
 }
@@ -414,7 +632,7 @@ fn siri_status_event(status: i64) -> Vec<u8> {
 }
 
 /// Answer to `FetchSiriStatus`, if any.
-fn siri_fetch(log: &Watched<Log>, xid: u32, id: &str) -> Option<Vec<u8>> {
+fn siri_fetch(log: &Watched<Log>, xid: u32) -> Option<Vec<u8>> {
     let (fetch, off) = {
         let mut log = log.lock().unwrap();
         log.siri_fetches += 1;
@@ -429,18 +647,18 @@ fn siri_fetch(log: &Watched<Log>, xid: u32, id: &str) -> Option<Vec<u8>> {
         });
     };
     match fetch {
-        SiriFetch::Same => Some(response(xid, id, |e| info(e, if off { 2 } else { 1 }))),
-        SiriFetch::On => Some(response(xid, id, |e| info(e, 1))),
-        SiriFetch::Off => Some(response(xid, id, |e| {
+        SiriFetch::Same => Some(response(xid, |e| info(e, if off { 2 } else { 1 }))),
+        SiriFetch::On => Some(response(xid, |e| info(e, 1))),
+        SiriFetch::Off => Some(response(xid, |e| {
             e.dict(1, |e| {
                 e.str("_siriInfo");
                 info(e, 2);
             });
         })),
-        SiriFetch::Empty => Some(response(xid, id, |e| {
+        SiriFetch::Empty => Some(response(xid, |e| {
             e.dict(0, |_| {});
         })),
-        SiriFetch::Error => Some(error_response(xid, -6714, "No request handler")),
+        SiriFetch::Error => Some(no_handler_reply(xid)),
         SiriFetch::Silent => None,
     }
 }
@@ -572,8 +790,10 @@ fn empty(e: &mut Encoder<'_>) {
     e.dict(0, |_| {});
 }
 
-/// Fake device side of a session: pair-verify, then answers requests. Counts
-/// the close of the client in [`Log::closes`].
+/// Fake device side of a session: pair-verify, then answers requests. Notes
+/// each message of the client in [`Log::seen`], and sends
+/// [`Log::device_requests`] and released held answers when the test asks for
+/// them. Counts the close of the client in [`Log::closes`].
 #[allow(clippy::too_many_lines)]
 async fn device_session(mut s: impl DeviceIo, controller: PairedController, log: Arc<Watched<Log>>) {
     let mut conn = Connection::new();
@@ -581,7 +801,12 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
         close_gracefully(s).await;
         return;
     }
-    log.lock().unwrap().closes.started = true;
+    let connection = {
+        let mut log = log.lock().unwrap();
+        log.closes.started = true;
+        log.seen.connections += 1;
+        log.seen.connections
+    };
 
     // A real device ends the session when another app is launched.
     let mut session_gone = false;
@@ -589,16 +814,52 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
     let mut text = String::from("hel");
     // tvOS 26 ignores `Fetch*` requests until a TV Remote session is started.
     let mut tv_remote = false;
-    let mut interest_seen = false;
     // `_x` of a `_siriStart` that is answered when the Siri key up arrives.
     let mut held_start = None;
-    while let Some(frame) = read_frame(&mut s, &mut conn).await {
+    // `_x` of a `_systemInfo` whose error answer is sent after the `_tiStart` answer.
+    let mut late_system_info = None;
+    // The device sent an answer to `_tiStart`.
+    let mut text_answered = false;
+    // `_x` and `_i` of each request of the device that the client did not answer yet.
+    let mut asked = Vec::new();
+    let mut device_closed = false;
+    loop {
+        let next = tokio::select! {
+            frame = read_frame(&mut s, &mut conn) => Some(frame),
+            // No limit: the fake waits for the client or for the test.
+            () = log.until(|l| l.has_work(connection)) => None,
+        };
+        let Some(frame) = next else {
+            let (requests, answers) = take_work(&log, connection);
+            for request in requests {
+                let request = ask(&mut asked, request);
+                send(&mut s, &mut conn, FrameType::E_OPACK, &request).await;
+            }
+            for (which, answer) in answers {
+                send(&mut s, &mut conn, FrameType::E_OPACK, &answer).await;
+                text_answered |= which == Held::Text;
+                if which == Held::Text
+                    && let Some(xid) = late_system_info.take()
+                {
+                    let error = no_handler_reply(xid);
+                    send(&mut s, &mut conn, FrameType::E_OPACK, &error).await;
+                }
+            }
+            continue;
+        };
+        let Some(frame) = frame else { break };
         assert_eq!(frame.ty, FrameType::E_OPACK);
         let msg = Message::decode(&frame.payload).unwrap();
-        let xid = msg.xid().unwrap();
-        // A response has no `_i`. The only response of the client is the answer to
-        // `_siriEndpoint`.
+        // A response has no `_i`. The only response of the client is the no-handler
+        // answer to a request of the device.
         let id = msg.id().unwrap_or("").to_owned();
+        assert!(
+            id.is_empty() || msg.xid().is_some(),
+            "no 32-bit _x in {msg:?}"
+        );
+        // The response is read by its raw `_x` below.
+        let xid = msg.xid().unwrap_or_default();
+        record(&log, connection, &msg, &id);
         let int = |k: &str| msg.field(k).and_then(Value::as_i64);
         let status = log.lock().unwrap().status_event.take();
         if let Some(state) = status {
@@ -624,12 +885,36 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
             log.lock().unwrap().attention_fetches += 1;
         }
         let reply = match id.as_str() {
-            "_interest" => Some(interest(&log, &msg, &mut interest_seen)),
+            "_interest" => interest(&log, &msg),
             "_systemInfo" if log.lock().unwrap().fail_system_info => {
-                Some(error_response(xid, -6714, "Not ready"))
+                if log.lock().unwrap().late_system_info_error && !text_answered {
+                    late_system_info = Some(xid);
+                    None
+                } else {
+                    Some(no_handler_reply(xid))
+                }
             }
-            "_systemInfo" => Some(system_info(&log, &msg, xid, &id)),
-            "_tiStop" | "_touchStart" => Some(response(xid, &id, empty)),
+            "_systemInfo" => Some(system_info(&log, &msg, xid)),
+            // No answer: the device closes the connection.
+            "TVRCSessionStop" if log.lock().unwrap().close_on_tv_remote_stop => {
+                device_closed = true;
+                break;
+            }
+            "_tiStop" | "_touchStop" | "TVRCSessionStop" if log.lock().unwrap().silent_close => {
+                None
+            }
+            "_tiStop" | "_touchStop" | "TVRCSessionStop" => Some(response(xid, empty)),
+            "_touchStart" => {
+                let answer = log.lock().unwrap().touch_start;
+                match answer {
+                    TouchStartAnswer::Id => Some(touch_start_reply(xid)),
+                    TouchStartAnswer::NoId => Some(response(xid, empty)),
+                    TouchStartAnswer::Silent => None,
+                    TouchStartAnswer::Held => {
+                        hold(&log, connection, Held::Touch, touch_start_reply(xid))
+                    }
+                }
+            }
             "_hidT" => {
                 let touch = (
                     int("_cx").unwrap(),
@@ -639,7 +924,10 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                 log.lock().unwrap().touches.push(touch);
                 None
             }
-            "_sessionStart" => Some(response(xid, &id, |e| {
+            "_sessionStart" if log.lock().unwrap().fail_session_start => {
+                Some(no_handler_reply(xid))
+            }
+            "_sessionStart" => Some(response(xid, |e| {
                 e.dict(1, |e| {
                     e.str("_sid").int(77);
                 });
@@ -649,20 +937,31 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                     msg.field("ProtocolVersionKey").and_then(Value::as_str),
                     Some("1.2")
                 );
+                // Also without an answer: the device read the request.
                 tv_remote = true;
-                Some(response(xid, &id, empty))
+                let answer = log.lock().unwrap().tv_remote_start;
+                match answer {
+                    Answer::Accept => Some(response(xid, empty)),
+                    Answer::Refuse => Some(no_handler_reply(xid)),
+                    Answer::Silent => None,
+                    Answer::Held => hold(&log, connection, Held::TvRemote, response(xid, empty)),
+                }
             }
             "FetchAttentionState" | "FetchLaunchableApplicationsEvent" | "FetchSiriStatus"
                 if !tv_remote =>
             {
                 None
             }
-            "FetchSiriStatus" => siri_fetch(&log, xid, &id),
+            "FetchSiriStatus" => siri_fetch(&log, xid),
+            "_sessionStop" if log.lock().unwrap().silent_close => {
+                log.lock().unwrap().session_stopped = true;
+                None
+            }
             "_sessionStop" if session_gone => Some(error_response(xid, 58809, "Session not found")),
             "_sessionStop" => {
                 let mut log = log.lock().unwrap();
                 log.session_stopped = true;
-                (!log.no_stop_reply).then(|| response(xid, &id, empty))
+                (!log.no_stop_reply).then(|| response(xid, empty))
             }
             "_hidC" => {
                 // The Siri key up.
@@ -672,19 +971,19 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                     let refused = error_response(start, -6705, "Siri failed");
                     send(&mut s, &mut conn, FrameType::E_OPACK, &refused).await;
                 }
-                hid_command(&mut s, &mut conn, &log, &msg, xid, &id, &mut after_reply).await
+                hid_command(&mut s, &mut conn, &log, &msg, xid, &mut after_reply).await
             }
-            "_mcc" => Some(media_control(&log, &msg, xid, &id)),
+            "_mcc" => Some(media_control(&log, &msg, xid)),
             "FetchAttentionState" if log.lock().unwrap().no_attention => None,
             "FetchAttentionState" if std::mem::take(&mut log.lock().unwrap().fail_attention) => {
-                Some(error_response(xid, -6714, "Not ready"))
+                Some(no_handler_reply(xid))
             }
             "FetchAttentionState" => {
                 let state = {
                     let mut log = log.lock().unwrap();
                     log.attention_once.take().or(log.attention).unwrap_or(3)
                 };
-                Some(response(xid, &id, |e| {
+                Some(response(xid, |e| {
                     e.dict(1, |e| {
                         e.str("state").int(state);
                     });
@@ -695,33 +994,33 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                 if !log.lock().unwrap().late_screen {
                     send(&mut s, &mut conn, FrameType::E_OPACK, &screen_event(true)).await;
                 }
-                Some(response(xid, &id, empty))
+                Some(response(xid, empty))
             }
             "FetchCurrentNowPlayingInfoEvent" if log.lock().unwrap().no_now_playing => None,
             "FetchCurrentNowPlayingInfoEvent" if log.lock().unwrap().fail_now_playing => {
-                Some(error_response(xid, -6714, "Not ready"))
+                Some(no_handler_reply(xid))
             }
             "FetchCurrentNowPlayingInfoEvent" if log.lock().unwrap().silent_now_playing => {
-                Some(response(xid, &id, empty))
+                Some(response(xid, empty))
             }
             "FetchCurrentNowPlayingInfoEvent" if log.lock().unwrap().late_now_playing => {
                 let ev = now_playing_event_with(b"not a plist");
                 send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
-                Some(response(xid, &id, empty))
+                Some(response(xid, empty))
             }
             "FetchCurrentNowPlayingInfoEvent" => {
                 let state = if log.lock().unwrap().paused { 2 } else { 1 };
                 let ev = now_playing_event("Nocturne", state);
                 send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
-                Some(response(xid, &id, empty))
+                Some(response(xid, empty))
             }
-            "FetchUserAccountsEvent" => Some(user_accounts(&mut s, &mut conn, &log, xid, &id).await),
+            "FetchUserAccountsEvent" => Some(user_accounts(&mut s, &mut conn, &log, xid).await),
             "SwitchUserAccountEvent" => {
                 let account = msg.field("SwitchAccountID").and_then(Value::as_str);
                 log.lock().unwrap().account = account.map(str::to_owned);
-                Some(response(xid, &id, empty))
+                Some(response(xid, empty))
             }
-            "FetchLaunchableApplicationsEvent" => Some(response(xid, &id, |e| {
+            "FetchLaunchableApplicationsEvent" => Some(response(xid, |e| {
                 e.dict(1, |e| {
                     e.str("com.netflix.Netflix").str("Netflix");
                 });
@@ -738,18 +1037,20 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                 } else {
                     session_gone = true;
                     log.lock().unwrap().launched.push(bundle);
-                    Some(response(xid, &id, empty))
+                    Some(response(xid, empty))
                 }
             }
-            "_tiStart" if log.lock().unwrap().no_text_field => Some(response(xid, &id, empty)),
             "_tiStart" => {
-                let data = log.lock().unwrap().text_data.clone();
-                let archive = data.unwrap_or_else(|| text_field_archive(&text));
-                Some(response(xid, &id, |e| {
-                    e.dict(1, |e| {
-                        e.str("_tiD").data(&archive);
-                    });
-                }))
+                let answer = log.lock().unwrap().text_start;
+                match answer {
+                    Answer::Accept => Some(text_start_reply(&log, xid, &text)),
+                    Answer::Refuse => Some(no_handler_reply(xid)),
+                    Answer::Silent => None,
+                    Answer::Held => {
+                        let reply = text_start_reply(&log, xid, &text);
+                        hold(&log, connection, Held::Text, reply)
+                    }
+                }
             }
             "_tiC" => {
                 assert_eq!(int("_tiV"), Some(1));
@@ -779,7 +1080,7 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                     SiriStartAnswer::Accept
                 };
                 match answer {
-                    SiriStartAnswer::Accept => Some(response(xid, &id, empty)),
+                    SiriStartAnswer::Accept => Some(response(xid, empty)),
                     SiriStartAnswer::Refuse => Some(error_response(xid, -6705, "Siri failed")),
                     SiriStartAnswer::Silent => None,
                     SiriStartAnswer::RefuseAtKeyUp => {
@@ -795,14 +1096,13 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                 let mut log = log.lock().unwrap();
                 log.siri.push(audio);
                 log.siri_levels.push(level);
-                end.then(siri_endpoint_request)
+                end.then(|| ask(&mut asked, SIRI_ENDPOINT))
             }
             "" => {
-                // The answer to `_siriEndpoint`: the error answer of a request that has no
-                // handler.
+                // The answer to a request of the device: the error answer of a request
+                // that has no handler.
                 assert_eq!(msg.kind(), Some(MessageType::Response));
                 assert_eq!(msg.value().get("_i"), None);
-                assert_eq!(xid, 2);
                 let header = |key: &str| msg.value().get(key);
                 assert_eq!(header("_rT"), Some(&Value::Int(0)));
                 assert_eq!(header("_ec"), Some(&Value::Int(58_822)));
@@ -811,42 +1111,60 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                     Some("RPErrorDomain")
                 );
                 assert_eq!(header("_em"), None);
+                assert_eq!(header("_btHP"), None);
                 let content = msg.content().and_then(Value::as_dict);
                 assert_eq!(content.map(<[_]>::len), Some(0));
-                log.lock().unwrap().siri.push("endpoint reply".into());
+                let raw = header("_x").and_then(Value::as_i64);
+                let request = asked
+                    .iter()
+                    .position(|(x, _)| Some(*x) == raw)
+                    .map(|i| asked.remove(i).1);
+                assert!(request.is_some(), "answer to no request of the device: {msg:?}");
+                let mut log = log.lock().unwrap();
+                log.seen.no_handler_replies.push(raw.unwrap());
+                if request == Some(SIRI_ENDPOINT.id) {
+                    log.siri.push("endpoint reply".into());
+                }
                 None
             }
             // Test only: the device sends `_siriEndpoint` now, as a late one
             // from an earlier session would come.
             "sendSiriEndpoint" => {
-                let ev = siri_endpoint_request();
+                let ev = ask(&mut asked, SIRI_ENDPOINT);
                 send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
-                Some(response(xid, &id, empty))
+                Some(response(xid, empty))
             }
             // Test only: the device sends `SystemStatus` with the power state
             // in `state`.
             "sendSystemStatus" => {
                 let ev = system_status_event(int("state").unwrap());
                 send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
-                Some(response(xid, &id, empty))
+                Some(response(xid, empty))
             }
             // Test only: the device sends `SiriStatus` with Siri off.
             "turnSiriOff" => {
                 let ev = siri_status_event(2);
                 send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
-                Some(response(xid, &id, empty))
+                Some(response(xid, empty))
             }
             // Test only: the device sends `MediaControlStatus` and `_iMC` with
             // flags 0, as tvOS 27 does when a player closes.
             "closePlayer" => {
                 close_player(&mut s, &mut conn).await;
-                Some(response(xid, &id, empty))
+                Some(response(xid, empty))
             }
             "silent" | "filler" => None,
             _ => panic!("unexpected request {id}"),
         };
         if let Some(reply) = reply {
             send(&mut s, &mut conn, FrameType::E_OPACK, &reply).await;
+            text_answered |= id == "_tiStart";
+            if id == "_tiStart"
+                && let Some(xid) = late_system_info.take()
+            {
+                let error = no_handler_reply(xid);
+                send(&mut s, &mut conn, FrameType::E_OPACK, &error).await;
+            }
         }
         if let Some(ev) = after_reply {
             let idle = system_status_event(4);
@@ -856,31 +1174,135 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
             send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
         }
     }
+    log.lock().unwrap().held.retain(|(c, ..)| *c != connection);
+    if device_closed {
+        close_gracefully(s).await;
+        return;
+    }
     log.lock().unwrap().client_closed = true;
     // `read_frame` gives `None` also after a read error. Then the probe fails.
     count_close(&mut s, true, &log).await;
 }
 
-/// Checks an `_interest` request and returns the `_iMC` event that answers
-/// it. `seen` tells whether the session already had one.
-fn interest(log: &Watched<Log>, msg: &Message<'_>, seen: &mut bool) -> Vec<u8> {
-    let reg = msg.field("_regEvents").and_then(Value::as_array).unwrap();
-    let has = |name: &str| reg.iter().any(|v| v.as_str() == Some(name));
-    // The first one of a session is from the connect. A later
-    // one is from a refresh.
-    if *seen {
-        assert_eq!(reg.len(), 1);
-    } else {
-        assert!(has("_siriEndpoint"));
-        *seen = true;
+/// Adds a message of the client to [`Log::seen`].
+fn record(log: &Watched<Log>, connection: usize, msg: &Message<'_>, id: &str) {
+    let owned = |v: Option<&Value<'_>>| v.map(|v| v.clone().into_owned());
+    let names = |key: &str| -> Option<Vec<String>> {
+        let names = msg.field(key)?.as_array().expect("an array of names");
+        let name = |v: &Value<'_>| v.as_str().expect("a name").to_owned();
+        Some(names.iter().map(name).collect())
+    };
+    let interest = id == "_interest";
+    let received = Received {
+        connection,
+        id: id.to_owned(),
+        kind: msg.kind(),
+        xid: msg.value().get("_x").and_then(Value::as_i64),
+        bt_hp: owned(msg.value().get("_btHP")),
+        register: if interest { names("_regEvents") } else { None },
+        deregister: if interest { names("_deregEvents") } else { None },
+    };
+    let content = || owned(msg.content()).unwrap_or(Value::Null);
+    let mut log = log.lock().unwrap();
+    let seen = &mut log.seen;
+    seen.messages.push(received);
+    match id {
+        "_systemInfo" => seen.system_infos.push(content()),
+        "_sessionStart" => seen.session_starts.push(content()),
+        "_sessionStop" => seen.session_stops.push(content()),
+        "_touchStop" => seen.touch_stops.push(owned(msg.field("_i"))),
+        _ => {}
     }
-    assert!(msg.field("_deregEvents").is_none());
+}
+
+/// Holds `answer` until the test releases it, see [`Log::release`].
+fn hold(log: &Watched<Log>, connection: usize, which: Held, answer: Vec<u8>) -> Option<Vec<u8>> {
+    log.lock().unwrap().held.push((connection, which, answer));
+    None
+}
+
+/// Takes the requests that the device sends on its own, and the held
+/// answers of the session `connection` that the test released, in the order
+/// of the releases.
+fn take_work(log: &Watched<Log>, connection: usize) -> (Vec<DeviceRequest>, Vec<(Held, Vec<u8>)>) {
+    let mut log = log.lock().unwrap();
+    let log = &mut *log;
+    let requests = std::mem::take(&mut log.device_requests);
+    let mut answers = Vec::new();
+    let held = &mut log.held;
+    log.released.retain(|which| {
+        let Some(i) = held
+            .iter()
+            .position(|(c, h, _)| *c == connection && h == which)
+        else {
+            return true;
+        };
+        let (_, which, answer) = held.remove(i);
+        answers.push((which, answer));
+        false
+    });
+    (requests, answers)
+}
+
+/// Encodes `request` and notes its `_x` in `asked`, if it has one.
+fn ask(asked: &mut Vec<(i64, &'static str)>, request: DeviceRequest) -> Vec<u8> {
+    if let Some(xid) = request.xid {
+        asked.push((xid, request.id));
+    }
+    request.encode()
+}
+
+/// Answer to `_touchStart`, with the touch id in the content.
+fn touch_start_reply(xid: u32) -> Vec<u8> {
+    response(xid, |e| {
+        e.dict(1, |e| {
+            e.str("_i").int(TOUCH_ID);
+        });
+    })
+}
+
+/// Answer to `_tiStart` from a device that knows the request.
+fn text_start_reply(log: &Watched<Log>, xid: u32, text: &str) -> Vec<u8> {
+    let (no_field, data) = {
+        let log = log.lock().unwrap();
+        (log.no_text_field, log.text_data.clone())
+    };
+    if no_field {
+        return response(xid, empty);
+    }
+    let archive = data.unwrap_or_else(|| text_field_archive(text));
+    response(xid, |e| {
+        e.dict(1, |e| {
+            e.str("_tiD").data(&archive);
+        });
+    })
+}
+
+/// Checks an `_interest` event in the form of the iPhone remote: one name
+/// from [`REGISTERED_EVENTS`] in `_regEvents` or in `_deregEvents`, not
+/// both. Returns the `_iMC` event that answers it when it registers `_iMC`.
+fn interest(log: &Watched<Log>, msg: &Message<'_>) -> Option<Vec<u8>> {
+    let names = |key: &str| msg.field(key).map(|v| v.as_array().unwrap());
+    let (reg, dereg) = (names("_regEvents"), names("_deregEvents"));
+    let has = |name: &str| reg.is_some_and(|r| r.iter().any(|v| v.as_str() == Some(name)));
     let flags = {
         let mut log = log.lock().unwrap();
         log.interests += 1;
         log.media_flags.unwrap_or(0x103)
     };
-    assert!(has("_iMC"));
+    assert!(reg.is_none() || dereg.is_none(), "{msg:?}");
+    let all: Vec<_> = reg.into_iter().chain(dereg).flatten().collect();
+    let [name] = all.as_slice() else {
+        panic!("not one name in {msg:?}");
+    };
+    let name = name.as_str();
+    assert!(
+        name.is_some_and(|n| REGISTERED_EVENTS.contains(&n)),
+        "{msg:?}"
+    );
+    if !has("_iMC") {
+        return None;
+    }
     let mut ev = Vec::new();
     Encoder::new(&mut ev).dict(4, |e| {
         e.str("_i").str("_iMC");
@@ -890,7 +1312,7 @@ fn interest(log: &Watched<Log>, msg: &Message<'_>, seen: &mut bool) -> Vec<u8> {
             e.str("_mcF").int(flags);
         });
     });
-    ev
+    Some(ev)
 }
 
 /// Sends `MediaControlStatus` and `_iMC` with flags 0.
@@ -944,12 +1366,12 @@ async fn device_pair_verify(
 }
 
 /// Answer to `_systemInfo`. Logs the IDs of the client.
-fn system_info(log: &Watched<Log>, msg: &Message<'_>, xid: u32, id: &str) -> Vec<u8> {
+fn system_info(log: &Watched<Log>, msg: &Message<'_>, xid: u32) -> Vec<u8> {
     let text = |k: &str| msg.field(k).and_then(Value::as_str).unwrap().to_owned();
     log.lock().unwrap().system_ids = Some((text("_i"), text("_pubID")));
     let status = if log.lock().unwrap().siri_off { 2 } else { 1 };
     let capability = siri_capability(status);
-    response(xid, id, |e| {
+    response(xid, |e| {
         e.dict(1, |e| {
             e.str("_siriInfo").dict(1, |e| {
                 e.str("deviceCapabilitiesV2").array(1, |e| {
@@ -969,7 +1391,6 @@ async fn hid_command(
     log: &Watched<Log>,
     msg: &Message<'_>,
     xid: u32,
-    id: &str,
     after_reply: &mut Option<Vec<u8>>,
 ) -> Option<Vec<u8>> {
     let int = |k: &str| msg.field(k).and_then(Value::as_i64);
@@ -1020,16 +1441,16 @@ async fn hid_command(
         Some(error_response(xid, -6705, "Menu failed"))
     } else {
         // Like a real device, no reply when the screensaver starts.
-        (command != 11).then(|| response(xid, id, empty))
+        (command != 11).then(|| response(xid, empty))
     }
 }
 
 /// Answer to a `_mcc` media command.
-fn media_control(log: &Watched<Log>, msg: &Message<'_>, xid: u32, id: &str) -> Vec<u8> {
+fn media_control(log: &Watched<Log>, msg: &Message<'_>, xid: u32) -> Vec<u8> {
     match msg.field("_mcc").and_then(Value::as_i64).unwrap() {
         5 => {
             let vol = log.lock().unwrap().reply_volume.unwrap_or(0.25);
-            response(xid, id, |e| {
+            response(xid, |e| {
                 e.dict(1, |e| {
                     e.str("_vol").float(vol);
                 });
@@ -1037,11 +1458,11 @@ fn media_control(log: &Watched<Log>, msg: &Message<'_>, xid: u32, id: &str) -> V
         }
         6 => {
             log.lock().unwrap().volume = msg.field("_vol").and_then(Value::as_f64);
-            response(xid, id, empty)
+            response(xid, empty)
         }
         code => {
             log.lock().unwrap().media.push(code);
-            response(xid, id, empty)
+            response(xid, empty)
         }
     }
 }
@@ -1052,7 +1473,6 @@ async fn user_accounts(
     conn: &mut Connection,
     log: &Watched<Log>,
     xid: u32,
-    id: &str,
 ) -> Vec<u8> {
     if log.lock().unwrap().late_screen {
         for guide in [true, false] {
@@ -1071,7 +1491,7 @@ async fn user_accounts(
         };
         send(s, conn, FrameType::E_OPACK, &ev).await;
     }
-    response(xid, id, |e| {
+    response(xid, |e| {
         e.dict(2, |e| {
             e.str("acc-1").str("Anna");
             e.str("acc-2").str("Ben");
