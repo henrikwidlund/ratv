@@ -116,6 +116,10 @@ name = "keys_probe"
 required-features = ["companion", "mrp", "discovery"]
 
 [[example]]
+name = "companion_touch_probe"
+required-features = ["companion", "mrp", "discovery"]
+
+[[example]]
 name = "mute_probe"
 required-features = ["companion", "mrp", "discovery"]
 
