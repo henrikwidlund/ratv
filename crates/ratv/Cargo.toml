@@ -124,6 +124,10 @@ name = "mute_probe"
 required-features = ["companion", "mrp", "discovery"]
 
 [[example]]
+name = "mrp_ios_probe"
+required-features = ["mrp", "discovery", "opus"]
+
+[[example]]
 name = "scan"
 required-features = ["discovery"]
 
