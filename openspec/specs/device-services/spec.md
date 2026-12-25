@@ -33,12 +33,12 @@ said. A wake by `play_pause` sets it to `Awake` for a time, see `playback-contro
 - **THEN** `last_power_state` returns `Screensaver`
 
 ### Requirement: Turn off records the start of the sleep
-`turn_off` SHALL press the `Sleep` key over Companion. When a Companion `press` of `Sleep` works,
-also one from `turn_off`, and no sleep start is known, the client SHALL store the time as the
-start of the sleep. An `Asleep` event SHALL also store it when no sleep start is known. An
-`Awake`, `Screensaver` or `Idle` event SHALL clear it, and so SHALL a Companion `press` of `Wake`
-that works and was sent 6 s or more after the start, also one from `turn_on`. Other key calls
-SHALL NOT change it.
+`turn_off` SHALL press the `Sleep` key over Companion. When a Companion `press` or `click` of
+`Sleep` works, also one from `turn_off`, and no sleep start is known, the client SHALL store the
+time as the sleep start. An `Asleep` event SHALL store it in the same way. An `Awake`,
+`Screensaver` or `Idle` event SHALL clear it, and so SHALL a Companion `press` or `click` of
+`Wake` that works and was sent 6 s or more after the start, also one from `turn_on`. Other key
+calls SHALL NOT change it.
 
 #### Scenario: Sleep from another remote
 - **WHEN** no sleep start is known and the device sends an `Asleep` event
@@ -63,6 +63,18 @@ SHALL NOT change it.
 #### Scenario: Wake key press too early
 - **WHEN** the caller calls `turn_off`, presses `Key::Wake` right after it, and then calls `turn_on`
 - **THEN** the `Wake` of `turn_on` is pressed about 6 s after the `turn_off`
+
+#### Scenario: Sleep key click
+- **WHEN** the caller calls `click(Key::Sleep)` over Companion and right after it calls `turn_on`
+- **THEN** the `Wake` key is pressed about 6 s after the `Sleep` click
+
+#### Scenario: Wake key click after the wait
+- **WHEN** the caller calls `turn_off`, calls `click(Key::Wake)` over Companion 7 s later, and then calls `turn_off` and `turn_on`
+- **THEN** the second `Wake` is pressed about 6 s after the second `turn_off`
+
+#### Scenario: A click that the device refuses
+- **WHEN** no sleep start is known, the device answers `click(Key::Sleep)` with an error, and the caller calls `turn_on`
+- **THEN** the `Wake` key is pressed at once
 
 ### Requirement: Turn on waits until a wake can work
 tvOS 27 ignores a wake that comes less than about 5 s after the device starts to sleep. `turn_on`
