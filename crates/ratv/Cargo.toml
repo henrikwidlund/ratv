@@ -112,6 +112,14 @@ name = "session_probe"
 required-features = ["companion", "sensitive-logs"]
 
 [[example]]
+name = "keys_probe"
+required-features = ["companion", "mrp", "discovery"]
+
+[[example]]
+name = "mute_probe"
+required-features = ["companion", "mrp", "discovery"]
+
+[[example]]
 name = "scan"
 required-features = ["discovery"]
 
