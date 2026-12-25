@@ -8,6 +8,7 @@ mod io;
 mod pairing;
 mod siri;
 
+pub use crate::touch::SwipeDirection;
 pub use crate::{ClientOptions, MacAddress, PairOptions};
 pub use client::{ButtonHold, Client};
 pub use pairing::{PinPrompt, pair, pair_stream};

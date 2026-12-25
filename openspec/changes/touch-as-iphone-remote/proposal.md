@@ -77,7 +77,9 @@ No new dependencies.
   `crates/ratv/tests/support/companion_device.rs` (the fake device also records `_ns`), the
   unit tests in the files above, and one new allocation test.
 - Examples: `crates/ratv/examples/remote.rs` (`tap` without coordinates, a command for
-  `swipe_direction`, a command for one touch event).
+  `swipe_direction`, a command for one touch event), `crates/ratv/examples/session_probe.rs`
+  (its tap step calls `tap()`), and the new guided probe
+  `crates/ratv/examples/companion_touch_probe.rs` with its entry in `crates/ratv/Cargo.toml`.
 - The fake device also gets a way to not answer `_touchStart`, if it has none yet.
 - Docs: rustdoc, `README.md`, `crates/ratv/README.md`, `docs/ARCHITECTURE.md`, `docs/mrp-virtual-touch.md` (one sentence), `CHANGELOG.md`.
 - Callers: code that uses `tap(x, y)`, `TouchPhase::Press`, `TouchPhase::Hold`,

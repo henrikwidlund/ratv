@@ -36,7 +36,7 @@ What you can do:
   one message over Companion, and as a press over MRP. `key_down` holds a
   key until its `KeyHold` is released or dropped. `app_switcher`,
   `context_menu` and `control_center` open those screens.
-- Touch: swipe and tap.
+- Touch: swipe between two points and swipe by direction. `tap` presses Select.
 - Power: wake, sleep and the power state.
 - Apps: list installed apps, launch an app, open a URL.
 - User accounts: list them and switch.
@@ -70,7 +70,7 @@ Companion or a key press.
 | seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, artwork, volume state, mute | MRP                                           |
 | now playing                                                                                               | MRP, with Companion merged in, else Companion |
 | volume                                                                                                    | MRP, else Companion                           |
-| power, apps, accounts, text input, swipe, tap                                                             | Companion                                     |
+| power, apps, accounts, text input, swipe, swipe by direction, tap                                         | Companion                                     |
 | Siri                                                                                                      | Companion, else MRP                           |
 
 Some keys work with one protocol only: `Key::TopMenu` needs MRP.

@@ -292,6 +292,113 @@ mod mrp_device {
                 assert_eq!(log.buttons, []);
             }
 
+            /// `swipe_direction` is a touch call: it ends the chain of seeks
+            /// while paused, so the next skip starts from the report. The
+            /// fake MRP device does not change its position of 100 s.
+            #[tokio::test]
+            async fn swipe_direction_ends_paused_skip_chain() {
+                use std::time::Duration;
+
+                use ratv::SwipeDirection;
+                use ratv::mrp::PlaybackState;
+
+                let device = mrp::start_device().await;
+                device.log.lock().unwrap().paused = true;
+                let comp_log = companion::Fake::new(companion::Log {
+                    paused: true,
+                    ..companion::Log::default()
+                });
+                let comp_addr = listen(mrp::controller(), comp_log.clone()).await;
+                let endpoints = Endpoints::new(
+                    Some(comp_addr),
+                    Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+                );
+                let tv = AppleTv::connect(&endpoints, &mrp::credentials(), &mrp::options())
+                    .await
+                    .unwrap();
+                let mut np = tv.now_playing();
+                let paused = np.wait_for(|n| n.state == Some(PlaybackState::Paused));
+                tokio::time::timeout(mrp::WAIT_LIMIT, paused)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                tv.skip(10.0).await.unwrap();
+                tv.skip(10.0).await.unwrap();
+                tv.swipe_direction(SwipeDirection::Left, 0.6, Duration::from_millis(16))
+                    .await
+                    .unwrap();
+                tv.skip(10.0).await.unwrap();
+                tv.close().await.unwrap();
+                assert_graceful(&device.log, &comp_log).await;
+                let seek = Command::SeekToPlaybackPosition;
+                assert_sent(&device.log, &comp_log, &[seek, seek, seek], &[], &[]);
+                assert_eq!(
+                    comp_log.lock().unwrap().touches,
+                    [(800, 500, 1), (200, 500, 2), (200, 500, 4)]
+                );
+                let log = device.log.lock().unwrap();
+                assert_eq!(log.seeks, [110.0, 120.0, 110.0]);
+                assert_eq!(log.buttons, []);
+            }
+
+            /// A handle with only MRP.
+            async fn connect_mrp_only() -> (mrp::Fake, AppleTv) {
+                let device = mrp::start_device().await;
+                let endpoints = Endpoints::new(
+                    None,
+                    Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+                );
+                let tv = AppleTv::connect(&endpoints, &mrp::credentials(), &mrp::options())
+                    .await
+                    .unwrap();
+                (device.log, tv)
+            }
+
+            /// `tap` needs Companion. On a handle with only MRP it fails,
+            /// and no Select key goes over MRP.
+            #[tokio::test]
+            async fn tap_without_companion_does_not_use_mrp() {
+                use ratv::{Error, Protocol};
+
+                let (mrp_log, tv) = connect_mrp_only().await;
+                let err = tv.tap().await.unwrap_err();
+                assert!(
+                    matches!(err, Error::NotConnected(Protocol::Companion)),
+                    "{err}"
+                );
+                tv.close().await.unwrap();
+                mrp_log.assert_closes(3).await;
+                let log = mrp_log.lock().unwrap();
+                assert_eq!(log.buttons, []);
+                assert_eq!(log.commands, []);
+            }
+
+            /// `swipe_direction` needs Companion for every distance, also
+            /// for a distance that sends nothing.
+            #[tokio::test]
+            async fn swipe_direction_without_companion_fails() {
+                use std::time::Duration;
+
+                use ratv::{Error, Protocol, SwipeDirection};
+
+                let (mrp_log, tv) = connect_mrp_only().await;
+                for distance in [0.6, 0.0] {
+                    let err = tv
+                        .swipe_direction(SwipeDirection::Left, distance, Duration::from_millis(48))
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(err, Error::NotConnected(Protocol::Companion)),
+                        "{distance}: {err}"
+                    );
+                }
+                tv.close().await.unwrap();
+                mrp_log.assert_closes(3).await;
+                let log = mrp_log.lock().unwrap();
+                assert_eq!(log.buttons, []);
+                assert_eq!(log.commands, []);
+            }
+
             /// With both protocols open, `click` goes over Companion as
             /// one `_hidC` message, and MRP gets no button event.
             #[tokio::test]

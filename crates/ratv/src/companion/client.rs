@@ -24,7 +24,8 @@ use super::io::{Step, flush, pairing_step};
 use crate::ClientOptions;
 use crate::link::{self, Batches, CloseGuard, Link, LinkTx, Queued};
 use crate::tcp::READ_CHUNK;
-use crate::{Argument, Error, log, mac, rng, tcp, touch};
+use crate::touch::{self, SwipeDirection};
+use crate::{Argument, Error, log, mac, rng, tcp};
 
 const EVENT_CAPACITY: usize = 32;
 /// Value of `Shared::now_playing_known`: no now playing data from the device yet.
@@ -55,9 +56,10 @@ const SHUTDOWN_TIMEOUT: Duration = link::CLOSE_LIMIT;
 const WAKE_AFTER_SLEEP: Duration = Duration::from_secs(6);
 /// Encoded messages that are not sent yet. Checked before each push, so the
 /// outbox can be larger than this by one message. These skip it: the button
-/// releases of `press` (also the screensaver key up), `hold` and
-/// `ButtonHold`, the finger lifts of `swipe` and `tap`, the releases from the
-/// drop guards of these and of `double_tap`, the Siri stop, the answer to
+/// releases of `press` (also the screensaver key up, and `tap`, which is a
+/// key press of Select), `hold` and `ButtonHold`, the finger lifts at the
+/// end of `swipe` and of each stroke of `swipe_direction`, the releases
+/// from the drop guards of these and of `double_tap`, the Siri stop, the answer to
 /// `_siriEndpoint`, and the close messages of `close` and of the drop of the
 /// last clone (at most 8, see [`Inner::queue_stops`]). Releases sent with
 /// the public `button` and `touch`, also the ones `double_tap` sends, do
@@ -129,8 +131,6 @@ struct Inner {
     /// Silent timeouts after which the connection is treated as dead. 0 means never.
     max_silent_timeouts: u32,
     session_id: AtomicU64,
-    /// Start of the touch session, for touch timestamps.
-    touch_base: Instant,
     /// True while a [`Siri`](super::Siri) exists.
     siri_active: AtomicBool,
     /// `_i` of the `_touchStart` answer that came before the connect
@@ -642,6 +642,7 @@ impl Client {
 
         let shared = Arc::new(Shared::default());
         let (link_tx, link) = Link::new();
+        touch::start_clock();
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (np_tx, now_playing) = watch::channel(NowPlaying::default());
         let io = (stream, conn, options.write_timeout);
@@ -659,7 +660,6 @@ impl Client {
                 silent: SilentTimeouts::default(),
                 max_silent_timeouts: options.max_silent_timeouts,
                 session_id: AtomicU64::new(0),
-                touch_base: Instant::now(),
                 siri_active: AtomicBool::new(false),
                 touch_id: OnceLock::new(),
                 text_started: AtomicBool::new(false),
@@ -1868,83 +1868,142 @@ impl Client {
         })
     }
 
-    /// Sends a touch event. `x` and `y` range from 0.0 to 1.0. Other values
-    /// are limited to this range, and NaN is 0.0.
+    /// Sends one touch event. `x` and `y` range from 0.0 to 1.0. Other values
+    /// are limited to this range, and NaN is 0.0. The position is cut to
+    /// whole units of the touch area of 1000 by 1000.
     /// The device does not answer, so `Ok` only means that the message was queued.
+    ///
+    /// The call keeps no state. A stroke is [`TouchPhase::Began`], then
+    /// [`TouchPhase::Moved`] for each move, then [`TouchPhase::Ended`]. The
+    /// caller must send the release: no other code lifts the finger of this
+    /// call. A release ([`TouchPhase::Ended`] or [`TouchPhase::Canceled`])
+    /// does not skip the outbox size limit, so it can fail with
+    /// [`Error::QueueFull`].
+    ///
+    /// Touch calls at the same time mix their events, see
+    /// [`swipe_direction`](Self::swipe_direction).
     pub async fn touch(&self, x: f64, y: f64, phase: TouchPhase) -> Result<(), Error> {
-        self.send_event(&self.touch_event(x, y, phase)).await
+        let msg = Self::touch_event(touch::units(x), touch::units(y), phase);
+        self.send_event(&msg).await
     }
 
-    fn touch_event(&self, x: f64, y: f64, phase: TouchPhase) -> Touch {
-        let area = TouchStart::default();
-        // Rounded and clamped, so the cast is exact. NaN gives 0.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let scale = |v: f64, size: f64| (v.clamp(0.0, 1.0) * size).round() as u16;
+    /// Touch event at a point in units of the touch area, with the time of
+    /// the touch clock.
+    fn touch_event(x: u16, y: u16, phase: TouchPhase) -> Touch {
         Touch {
-            timestamp_ns: u64::try_from(self.inner.touch_base.elapsed().as_nanos())
-                .unwrap_or(u64::MAX),
+            timestamp_ns: touch::clock_ns(),
             finger: 1,
-            x: scale(x, area.width),
-            y: scale(y, area.height),
+            x,
+            y,
             phase,
         }
     }
 
+    /// Queues a touch event of a swipe. Its release skips the outbox limit.
+    fn queue_touch(
+        &self,
+        x: u16,
+        y: u16,
+        phase: TouchPhase,
+    ) -> std::future::Ready<Result<(), Error>> {
+        let msg = Self::touch_event(x, y, phase);
+        std::future::ready(self.queue_event(&msg, phase == TouchPhase::Ended))
+    }
+
+    /// Lifts the finger of a swipe at a point. Skips the outbox limit.
+    fn lift_touch(&self, x: u16, y: u16) {
+        let up = Self::touch_event(x, y, TouchPhase::Ended);
+        let _ = self.queue_event(&up, true);
+    }
+
     /// Swipes from `from` to `to` in about `duration`. Coordinates range from 0.0 to 1.0.
     /// Each sent point is limited to this range, and NaN is sent as 0.0.
+    /// The finger moves every 16 ms and rests 16 ms at `to` before its
+    /// release, so it is still when it lifts.
     /// The finger is lifted also if the returned future is dropped.
-    /// The device does not answer, so `Ok` only means that the message was queued.
+    /// The device does not answer, so `Ok` only means that the touch events were queued.
     pub async fn swipe(
         &self,
         from: (f64, f64),
         to: (f64, f64),
         duration: Duration,
     ) -> Result<(), Error> {
-        let mut down = Touching {
-            client: self,
-            at: from,
-            armed: true,
-        };
-        let mut pressed = false;
-        let result = touch::swipe(from, to, duration, |x, y, phase| {
-            let phase = match phase {
-                touch::Phase::Begin => TouchPhase::Press,
-                touch::Phase::Move => TouchPhase::Hold,
-                touch::Phase::End => TouchPhase::Release,
-            };
-            let msg = self.touch_event(x, y, phase);
-            let result = self.queue_event(&msg, phase == TouchPhase::Release);
-            if result.is_ok() {
-                pressed = true;
-                // Lift where the finger is, not at the end of the swipe.
-                down.at = (x, y);
-            }
-            async move { result }
-        })
-        .await;
-        // No lift without a press.
-        down.armed = result.is_err() && pressed;
-        result
+        let send = |x, y, phase| self.queue_touch(x, y, phase);
+        let lift = |x, y| self.lift_touch(x, y);
+        touch::swipe(from, to, duration, send, lift).await
     }
 
-    /// Taps at `x`, `y` without a click. Coordinates range from 0.0 to 1.0.
-    /// Other values are limited to this range, and NaN is 0.0.
+    /// Swipes toward `direction` as the iPhone remote does: in strokes that
+    /// each start at the start point of the direction.
     /// The finger is lifted also if the returned future is dropped.
-    /// The device does not answer, so `Ok` only means that the message was queued.
-    pub async fn tap(&self, x: f64, y: f64) -> Result<(), Error> {
-        let mut down = Touching {
-            client: self,
-            at: (x, y),
-            armed: true,
-        };
-        if let Err(err) = self.touch(x, y, TouchPhase::Press).await {
-            // No lift without a press.
-            down.armed = !err.is_not_sent();
-            return Err(err);
-        }
-        tokio::time::sleep(touch::TAP_HOLD).await;
-        down.armed = false;
-        self.queue_event(&self.touch_event(x, y, TouchPhase::Release), true)
+    /// The device does not answer, so `Ok` only means that the touch events were queued.
+    ///
+    /// - Start points: (0.2, 0.5) for right, (0.8, 0.5) for left, (0.5, 0.2) for down and (0.5,
+    ///   0.8) for up. On the touch area of 1000 by 1000 units, each is 800 units from the edge that
+    ///   the finger moves to.
+    /// - `distance` is in touch areas: 1.0 is the full width or height. It is limited to 0.0 to
+    ///   8.0, and NaN counts as 0.0. A distance below 0.001 sends nothing and returns `Ok`.
+    /// - Strokes: a stroke is a press at the start point, its moves, and a release at the point of
+    ///   the last move. Each stroke covers the 800 units to the edge, and the last stroke covers
+    ///   the rest. So a distance of 8.0 is 10 strokes.
+    /// - Moves: one per 16 ms of `duration`, and at least one per stroke. The first move of a
+    ///   stroke comes 16 ms after its press, and each later move 16 ms after the move before it.
+    /// - The release has no rest: it follows the last move of the stroke with no wait, and the
+    ///   press of the next stroke follows it with no wait. [`swipe`](Self::swipe) rests 16 ms
+    ///   before its release.
+    /// - The call takes the number of moves times 16 ms. This is longer than `duration` when
+    ///   `duration` has fewer 16 ms steps than the swipe has strokes.
+    /// - Two touch calls at the same time ([`touch`](Self::touch), `swipe`, `swipe_direction`),
+    ///   also on clones, mix their events: the connection has one finger.
+    ///
+    /// ```no_run
+    /// # async fn run(client: ratv::companion::Client) -> Result<(), ratv::Error> {
+    /// use std::time::Duration;
+    ///
+    /// use ratv::companion::SwipeDirection;
+    ///
+    /// // One stroke to the left, over 0.6 of the touch area.
+    /// client
+    ///     .swipe_direction(SwipeDirection::Left, 0.6, Duration::from_millis(200))
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn swipe_direction(
+        &self,
+        direction: SwipeDirection,
+        distance: f64,
+        duration: Duration,
+    ) -> Result<(), Error> {
+        let send = |x, y, phase| self.queue_touch(x, y, phase);
+        let lift = |x, y| self.lift_touch(x, y);
+        touch::swipe_direction(direction, distance, duration, send, lift).await
+    }
+
+    /// Presses Select, as a tap on the touch area of the iPhone remote does:
+    /// a Select key down and up. Sends no touch event.
+    /// The same as [`press`](Self::press) of [`HidCommand::Select`], with
+    /// its result and errors: `Ok` means that the device answered both key
+    /// events.
+    ///
+    /// For a touch at a point, use two [`touch`](Self::touch) calls:
+    /// [`TouchPhase::Began`], then [`TouchPhase::Ended`].
+    ///
+    /// ```no_run
+    /// # async fn run(client: ratv::companion::Client) -> Result<(), ratv::Error> {
+    /// use ratv::companion::TouchPhase;
+    ///
+    /// // Select down and up.
+    /// client.tap().await?;
+    ///
+    /// // A touch at the center of the touch area.
+    /// client.touch(0.5, 0.5, TouchPhase::Began).await?;
+    /// client.touch(0.5, 0.5, TouchPhase::Ended).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn tap(&self) -> Result<(), Error> {
+        self.press(HidCommand::Select).await
     }
 
     /// Wakes the device.
@@ -2165,14 +2224,6 @@ impl Drop for CloseOnDrop<'_> {
     }
 }
 
-/// Lifts the finger at `at` when dropped while armed.
-struct Touching<'a> {
-    client: &'a Client,
-    /// The last point sent.
-    at: (f64, f64),
-    armed: bool,
-}
-
 /// True if a request from [`Client::start_request`] got no answer in time.
 const fn unanswered<T>(result: &Result<T, Error>) -> bool {
     matches!(result, Err(Error::Timeout))
@@ -2191,16 +2242,6 @@ fn log_failed(results: &[(&str, Result<Bytes, Error>)]) {
     for (id, result) in results {
         if let Err(err) = result {
             tracing::debug!(%err, "{id} failed");
-        }
-    }
-}
-
-impl Drop for Touching<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let (x, y) = self.at;
-            let up = self.client.touch_event(x, y, TouchPhase::Release);
-            let _ = self.client.queue_event(&up, true);
         }
     }
 }

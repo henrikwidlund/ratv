@@ -399,9 +399,31 @@ sends each command itself and logs it with its time):
 | `tap` on the Home Screen with an app in focus | the app opens |
 | `swipe_direction` in the four directions with distances 0.6, 0.8 and 1.6 on the Home Screen | the focus moves in that direction; the script asks for the number of steps of each run |
 | `swipe` with the four strokes of the `remote` example | the focus moves as before this change |
-| `touch` with `Began`, `Moved` and `Ended` in a row, sent with the `touch=<x>,<y>,<phase>` command of the `remote` example | the focus moves, no finger stays down |
+| `touch` with `Began`, `Moved` and `Ended` in a row, sent with `companion::Client::touch`, the call of the `touch=<x>,<y>,<phase>` command of the `remote` example | the focus moves, no finger stays down |
 
 The pull request names the Apple TV model and the tvOS version of the run.
+
+Result of the device test (2026-12-25, AppleTV18,1, tvOS 27.3, HDMI-CEC off; guided probe
+`crates/ratv/examples/companion_touch_probe.rs`; the steps are counted by eye). No part failed,
+so every part is shipped. An older tvOS version was not tested (maintainer choice).
+
+| Check | Result |
+|-------|--------|
+| `tap` on the Home Screen | the app in focus opened |
+| `swipe_direction`, distance 0.6, 200 ms, each direction, then the same distance back | 2 steps in each of the four directions; the focus came back to the start item |
+| `swipe_direction`, distance 0.8, 200 ms | 3 steps in each of the four directions; the focus came back to the start item |
+| `swipe_direction`, distance 1.6, 200 ms (two strokes) | up and down: about 8 steps; right and left: about 4 steps in one run and too fast to count in the other; the focus came back to the start item in every run |
+| `swipe` with the four strokes of the `remote` example (0.3 to 0.7), each followed by the opposite stroke | right and left: 1 step and back; down, then up: 2 steps and back; up, then down: 1 step up and 2 steps down |
+| `touch` with `Began`, six `Moved` events and `Ended` from 0.2 to 0.8, then the same back | the focus moved about one step to the right and came back; nothing stayed held |
+
+Notes on the result:
+
+- A swipe of two strokes moved the focus further than two swipes of one stroke (about 8 steps
+  for 1.6 up or down, 3 steps for 0.8). The count of a fast swipe is not exact, and a row can
+  end before the swipe does. The focus came back to the start item each time, so both
+  directions moved the same number of steps.
+- The last `swipe` run (up, then down) did not end on the start item. The probe does not show
+  whether a row above the start item existed. The other three `swipe` runs came back.
 
 Migration for callers:
 

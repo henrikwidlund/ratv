@@ -90,6 +90,27 @@ First release, version 0.1.0.
   press (down and up). As a press does, a Menu click ends a held Siri
   session, a click of Sleep or Wake sets or clears the sleep start, and a
   Screensaver click is only queued.
+- **BREAKING**: `tap` on `AppleTv` and `companion::Client` takes no
+  coordinates. It presses Select (key down and key up), as the iPhone
+  remote does for a tap, and sends no touch event. It waits for the answer
+  of the device, so `Ok` means that the device answered, and a device that
+  does not answer gives an error. For a touch at a point, call
+  `companion::Client::touch` with `TouchPhase::Began` and then with
+  `TouchPhase::Ended`.
+- **BREAKING**: `companion::TouchPhase` has Apple's names: `Began`,
+  `Moved`, `Stationary`, `Ended` and `Canceled`. The `ratv-companion`
+  entry under "Protocol crates" has the old name of each.
+- `AppleTv::swipe_direction` and `companion::Client::swipe_direction`,
+  with the new enum `SwipeDirection`: a swipe in the form of the iPhone
+  remote. Each direction has a fixed start point. The distance is in touch
+  areas (0.0 to 8.0), and a long swipe is split into strokes.
+- `swipe` sends its moves with the touch phase 2 (`Moved`), as the iPhone
+  remote does. At commit `3be1bcb` it sent them with phase 3.
+- Touch coordinates are cut toward zero, not rounded: 0.9999 is sent as
+  999 of 1000 units.
+- The time of a touch event (`_ns`) is the time since the library first
+  used its touch clock in the process. It does not start again with a new
+  connection.
 - `AppleTv::play_pause` in the screensaver, with an open Companion
   connection: sends Menu at once to wake the device and does not toggle.
   Right after the MRP connect, it then waits for the app's command list
@@ -378,6 +399,10 @@ First release, version 0.1.0.
   (18) and `Power` (19). `PageUp` and `PageDown` were 18 and 19.
   `ChannelIncrement` and `ChannelDecrement` are removed: use `PageUp` and
   `PageDown`, which have the same codes.
+- **BREAKING** (`ratv-companion`): `message::TouchPhase` has Apple's names
+  for the five touch phases: `Began` (1, was `Press`), `Moved` (2, new),
+  `Stationary` (3, was `Hold`), `Ended` (4, was `Release`) and `Canceled`
+  (5, was `Click`). The values on the wire are the same.
 - `ratv_companion::message::encode` writes `_btHP` false for a request, as
   the iPhone remote does. Events and responses get none.
 - `ratv_companion::message`: `TvRemoteSessionStop` (`TVRCSessionStop`) and

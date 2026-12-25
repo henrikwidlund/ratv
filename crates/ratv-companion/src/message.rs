@@ -843,21 +843,27 @@ impl Outgoing for TouchStop {
     }
 }
 
-/// Touch phase.
+/// Phase of a touch event (`_tPh`), with the names and values of Apple.
+/// A stroke is `Began`, then `Moved` for each move, then `Ended`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-#[allow(missing_docs)]
 pub enum TouchPhase {
-    Press = 1,
-    Hold = 3,
-    Release = 4,
-    Click = 5,
+    /// The finger touches the touch area.
+    Began = 1,
+    /// The finger moved.
+    Moved = 2,
+    /// The finger is down and did not move. The iPhone remote never sends it.
+    Stationary = 3,
+    /// The finger is lifted.
+    Ended = 4,
+    /// The touch is canceled. Apple writes `Cancelled`.
+    Canceled = 5,
 }
 
 /// A touch event. This is an event, not a request.
 #[derive(Debug, Clone, Copy)]
 pub struct Touch {
-    /// Time in nanoseconds since the touch session started.
+    /// The `_ns` value: a time in nanoseconds. The caller chooses the clock.
     pub timestamp_ns: u64,
     /// Finger index.
     pub finger: u8,
@@ -1214,7 +1220,7 @@ mod tests {
             finger: 1,
             x: 10,
             y: 20,
-            phase: TouchPhase::Press,
+            phase: TouchPhase::Began,
         });
         assert_eq!(keys(&m), ["_i", "_x", "_t", "_c"]);
         let mut raw = Vec::new();
@@ -1663,14 +1669,16 @@ mod tests {
             finger: 1,
             x: 10,
             y: 20,
-            phase: TouchPhase::Release,
+            phase: TouchPhase::Ended,
         });
         assert_eq!(int(&m, "_tPh"), Some(4));
         assert_eq!(int(&m, "_cy"), Some(20));
         for (phase, value) in [
-            (TouchPhase::Press, 1),
-            (TouchPhase::Hold, 3),
-            (TouchPhase::Click, 5),
+            (TouchPhase::Began, 1),
+            (TouchPhase::Moved, 2),
+            (TouchPhase::Stationary, 3),
+            (TouchPhase::Ended, 4),
+            (TouchPhase::Canceled, 5),
         ] {
             let m = roundtrip(&Touch {
                 timestamp_ns: 5,

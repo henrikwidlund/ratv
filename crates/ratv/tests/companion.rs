@@ -6,6 +6,7 @@
 include!("support/companion_device.rs");
 
 use ratv::Argument;
+use ratv::companion::{SwipeDirection, TouchPhase};
 
 #[tokio::test]
 async fn pairing_creates_credentials() {
@@ -227,9 +228,7 @@ async fn session_commands() {
         .swipe((0.8, 0.5), (0.2, 0.5), Duration::from_millis(48))
         .await
         .unwrap();
-    let start = Instant::now();
-    client.tap(0.25, 0.75).await.unwrap();
-    assert!(start.elapsed() >= Duration::from_millis(100));
+    client.tap().await.unwrap();
 
     match client.launch_app("missing").await.unwrap_err() {
         Error::Companion(ratv_companion::Error::Device { code, message, .. }) => {
@@ -250,22 +249,22 @@ async fn session_commands() {
     log.assert_closes(1).await;
     let log = log.lock().unwrap();
     assert_eq!(&log.hid[..4], &[(6, 1), (6, 2), (11, 1), (11, 2)]);
-    assert_eq!(log.hid.len(), 10);
+    assert_eq!(log.hid.len(), 12);
+    // The tap is Select down and up.
+    assert_eq!(&log.hid[10..], &[(6, 1), (6, 2)]);
     assert_eq!(log.volume, Some(1.0));
     assert_eq!(log.launched, ["com.netflix.Netflix", "https://example.com"]);
     assert_eq!(log.account.as_deref(), Some("acc-2"));
     // Press, three moves ending at the target, release there, on a 1000 x 1000
-    // touch area. Then a tap.
+    // touch area. The tap sends no touch event.
     assert_eq!(
         log.touches,
         [
             (800, 500, 1),
-            (600, 500, 3),
-            (400, 500, 3),
-            (200, 500, 3),
-            (200, 500, 4),
-            (250, 750, 1),
-            (250, 750, 4)
+            (600, 500, 2),
+            (400, 500, 2),
+            (200, 500, 2),
+            (200, 500, 4)
         ]
     );
     assert!(
@@ -778,14 +777,25 @@ async fn release_queued_when_outbox_full() {
     assert!(matches!(err, Error::QueueFull), "{err}");
     let err = client.press(HidCommand::Menu).await.unwrap_err();
     assert!(matches!(err, Error::QueueFull), "{err}");
-    // No lift without a touch.
-    let err = client.tap(0.5, 0.5).await.unwrap_err();
+    // A tap is a press of Select.
+    let err = client.tap().await.unwrap_err();
     assert!(matches!(err, Error::QueueFull), "{err}");
+    // No lift without a touch.
     let err = client
         .swipe((0.2, 0.5), (0.8, 0.5), Duration::from_millis(50))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::QueueFull), "{err}");
+    let err = client
+        .swipe_direction(SwipeDirection::Left, 0.6, Duration::from_millis(48))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    // A release sent with `touch` does not skip the limit.
+    for phase in [TouchPhase::Ended, TouchPhase::Canceled] {
+        let err = client.touch(0.5, 0.5, phase).await.unwrap_err();
+        assert!(matches!(err, Error::QueueFull), "{phase:?}: {err}");
+    }
     // The release request is removed, then the guard queues it again.
     let err = tokio::time::timeout(WAIT_LIMIT, hold)
         .await
@@ -1111,7 +1121,7 @@ async fn pairing_write_ends_at_the_pairing_timeout() {
 async fn nan_touch_coordinate_is_sent_as_zero() {
     let (client, log) = connect().await;
     client
-        .touch(f64::NAN, 0.5, companion::TouchPhase::Press)
+        .touch(f64::NAN, 0.5, TouchPhase::Began)
         .await
         .unwrap();
     client.close().await.unwrap();
@@ -1690,9 +1700,15 @@ async fn swipe_lifted_when_canceled() {
         .await;
     let touches = log.lock().unwrap().touches.clone();
     let phases: Vec<_> = touches.iter().map(|t| t.2).collect();
-    // Press (1), moves (3), then release (4) from the dropped future.
+    // Press (1), moves (2), then release (4) from the dropped future.
     assert_eq!(phases.first(), Some(&1), "{touches:?}");
     assert_eq!(phases.last(), Some(&4), "{touches:?}");
+    let moves = &phases[1..phases.len() - 1];
+    assert!(moves.iter().all(|&p| p == 2), "{touches:?}");
+    // The time does not go back inside a swipe.
+    let times = log.lock().unwrap().touch_times.clone();
+    assert_eq!(times.len(), touches.len());
+    assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
     // Lifted at the last point sent, not at the end of the swipe.
     let [.., last, up] = touches[..] else {
         panic!("{touches:?}");
@@ -1736,6 +1752,285 @@ async fn swipe_lifted_when_move_not_queued() {
     };
     assert_eq!((up.0, up.1), (last.0, last.1), "{touches:?}");
     drop(client);
+    log.assert_closes(1).await;
+}
+
+/// The wire values of a swipe by direction: a press at the start point of
+/// the direction, moves with `_tPh` 2 toward the edge, and a release at the
+/// point of the last move.
+#[tokio::test]
+async fn swipe_direction_wire_values() {
+    let (client, log) = connect().await;
+    client
+        .swipe_direction(SwipeDirection::Left, 0.6, Duration::from_millis(48))
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    let log = log.lock().unwrap();
+    assert_eq!(
+        log.touches,
+        [
+            (800, 500, 1),
+            (600, 500, 2),
+            (400, 500, 2),
+            (200, 500, 2),
+            (200, 500, 4)
+        ]
+    );
+    assert!(
+        log.touch_times.windows(2).all(|w| w[0] <= w[1]),
+        "{:?}",
+        log.touch_times
+    );
+}
+
+/// A swipe by direction whose future is dropped inside its second stroke
+/// lifts the finger one time, at the last point sent. The first stroke has
+/// its own release and gets no other.
+#[tokio::test]
+async fn swipe_direction_lifted_when_canceled_in_second_stroke() {
+    let (client, log) = connect().await;
+    pause_clock();
+    // 60 moves: 40 in the first stroke and 20 in the second.
+    let swipe = client.swipe_direction(SwipeDirection::Right, 1.2, Duration::from_millis(960));
+    // Drops the swipe after the device has read a move of the second stroke.
+    tokio::select! {
+        biased;
+        () = log.wait(|l| {
+            let presses = l.touches.iter().filter(|t| t.2 == 1).count();
+            presses == 2 && l.touches.last().is_some_and(|t| t.2 == 2)
+        }) => {}
+        result = swipe => panic!("swipe ended: {result:?}"),
+    }
+    log.wait(|l| l.touches.iter().filter(|t| t.2 == 4).count() == 2)
+        .await;
+    let touches = log.lock().unwrap().touches.clone();
+    let ups: Vec<_> = touches.iter().filter(|t| t.2 == 4).collect();
+    assert_eq!(ups.len(), 2, "{touches:?}");
+    // The release of the first stroke is at the edge.
+    assert_eq!(ups[0], &(1000, 500, 4), "{touches:?}");
+    // Lifted at the last point sent, not at the end of the swipe.
+    let [.., last, up] = touches[..] else {
+        panic!("{touches:?}");
+    };
+    assert_eq!((last.2, up.2), (2, 4), "{touches:?}");
+    assert_eq!((up.0, up.1), (last.0, last.1), "{touches:?}");
+    assert!(up.0 < 600, "{touches:?}");
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A swipe by direction whose move does not fit in the outbox fails with
+/// `Error::QueueFull` and still queues the release of its stroke.
+#[tokio::test]
+async fn swipe_direction_lifted_when_move_not_queued() {
+    let (client, log, blocked) = connect_gated().await;
+    // Boxed, so that its borrow of `client` ends when it is awaited.
+    let mut swipe =
+        Box::pin(client.swipe_direction(SwipeDirection::Right, 0.6, Duration::from_secs(10)));
+    // Sends the press. The swipe is not polled again here after the device
+    // has read the press.
+    tokio::select! {
+        biased;
+        () = log.wait(|l| !l.touches.is_empty()) => {}
+        result = &mut swipe => panic!("swipe ended before the press was read: {result:?}"),
+    }
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let err = tokio::time::timeout(WAIT_LIMIT, swipe)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    unblock_writes(&blocked);
+    log.wait(|l| l.touches.last().is_some_and(|t| t.2 == 4))
+        .await;
+    let touches = log.lock().unwrap().touches.clone();
+    assert_eq!(touches.first(), Some(&(200, 500, 1)), "{touches:?}");
+    assert_eq!(
+        touches.iter().filter(|t| t.2 == 4).count(),
+        1,
+        "{touches:?}"
+    );
+    let [.., last, up] = touches[..] else {
+        panic!("{touches:?}");
+    };
+    assert_eq!((up.0, up.1, up.2), (last.0, last.1, 4), "{touches:?}");
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// After `close`, a swipe by direction fails with `Error::Closed` and sends
+/// nothing. A distance of zero sends nothing and returns `Ok`.
+#[tokio::test]
+async fn swipe_direction_after_close() {
+    let (client, log) = connect().await;
+    client.close().await.unwrap();
+    let err = client
+        .swipe_direction(SwipeDirection::Left, 0.6, Duration::from_millis(48))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    client
+        .swipe_direction(SwipeDirection::Left, 0.0, Duration::from_millis(48))
+        .await
+        .unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().touches, []);
+}
+
+/// A tap is Select down and up, and no touch event.
+#[tokio::test]
+async fn tap_presses_select() {
+    let (client, log) = connect().await;
+    client.tap().await.unwrap();
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    let log = log.lock().unwrap();
+    assert_eq!(log.hid, [(6, 1), (6, 2)]);
+    assert_eq!(log.touches, []);
+}
+
+/// On a device that answers no `_hidC` request, `tap` does not return `Ok`:
+/// it fails as `press` of Select does.
+#[tokio::test]
+async fn tap_without_answers() {
+    let log = Log {
+        silent_keys: vec![(6, 1), (6, 2)],
+        ..Log::default()
+    };
+    let (client, log) = connect_short(log, 0).await;
+    pause_clock();
+    let tap = tokio::time::timeout(WAIT_LIMIT, client.tap())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(tap, Error::NoAnswer("_hidC")), "{tap}");
+    let press = tokio::time::timeout(WAIT_LIMIT, client.press(HidCommand::Select))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(press, Error::NoAnswer("_hidC")), "{press}");
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(log.hid, [(6, 1), (6, 2), (6, 1), (6, 2)]);
+        assert_eq!(log.touches, []);
+    }
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// `touch` sends one event for each call and waits for no answer. The
+/// phases have the wire values of Apple.
+#[tokio::test]
+async fn touch_sends_each_phase() {
+    let (client, log) = connect().await;
+    client.touch(0.5, 0.5, TouchPhase::Began).await.unwrap();
+    client.touch(0.5, 0.5, TouchPhase::Ended).await.unwrap();
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().touches, [(500, 500, 1), (500, 500, 4)]);
+    client.touch(0.5, 0.5, TouchPhase::Canceled).await.unwrap();
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().touches[2], (500, 500, 5));
+}
+
+/// Touch coordinates are limited to the touch area and cut toward zero.
+#[tokio::test]
+async fn touch_coordinates_are_cut() {
+    let (client, log) = connect().await;
+    client
+        .touch(1.5, f64::NAN, TouchPhase::Began)
+        .await
+        .unwrap();
+    client
+        .touch(0.9999, 0.0006, TouchPhase::Ended)
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().touches, [(1000, 0, 1), (999, 0, 4)]);
+}
+
+/// A touch event is sent also when the device did not answer `_touchStart`.
+#[tokio::test]
+async fn touch_is_sent_without_touch_start_answer() {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(Log {
+        touch_start: TouchStartAnswer::Silent,
+        ..Log::default()
+    });
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    // The connect waits for the `_touchStart` answer up to its step limit.
+    pause_clock();
+    let opts = step_options();
+    let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+    let client = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .unwrap();
+    client.touch(0.5, 0.5, TouchPhase::Began).await.unwrap();
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().touches, [(500, 500, 1)]);
+}
+
+/// The `_ns` of a touch event does not start again with a new connection.
+#[tokio::test]
+async fn touch_time_does_not_start_again_with_a_connection() {
+    let (first, first_log) = connect().await;
+    // Own limit: a short real wait. With a clock that starts at each
+    // connect, the event of the second connection gets a smaller `_ns`.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    first.touch(0.5, 0.5, TouchPhase::Began).await.unwrap();
+    let (second, second_log) = connect().await;
+    second.touch(0.5, 0.5, TouchPhase::Began).await.unwrap();
+    first.close().await.unwrap();
+    second.close().await.unwrap();
+    first_log.assert_closes(1).await;
+    second_log.assert_closes(1).await;
+    let first = first_log.lock().unwrap().touch_times.clone();
+    let second = second_log.lock().unwrap().touch_times.clone();
+    assert_eq!((first.len(), second.len()), (1, 1));
+    assert!(second[0] >= first[0], "{first:?} {second:?}");
+}
+
+/// After the first event, a `touch` call allocates nothing. The counter is
+/// per thread.
+#[tokio::test]
+async fn touch_allocations() {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use allocation_counter::measure;
+
+    let (client, log) = connect().await;
+    // The first event sizes the buffers.
+    client.touch(0.0, 0.5, TouchPhase::Began).await.unwrap();
+    log.wait(|l| l.touches.len() == 1).await;
+    let mut time = log.lock().unwrap().touch_times[0];
+    for (events, x) in (2..).zip([100, 200, 300, 400]) {
+        let info = measure(|| {
+            let touch = pin!(client.touch(f64::from(x) / 1000.0, 0.5, TouchPhase::Moved));
+            // The event is only queued: nothing waits.
+            let poll = touch.poll(&mut Context::from_waker(Waker::noop()));
+            assert!(matches!(poll, Poll::Ready(Ok(()))));
+        });
+        // The device got the event of this call.
+        log.wait(|l| l.touches.len() == events).await;
+        let (touch, sent) = {
+            let log = log.lock().unwrap();
+            (log.touches[events - 1], log.touch_times[events - 1])
+        };
+        assert_eq!(touch, (i64::from(x), 500, 2));
+        assert!(sent >= time, "{sent} < {time}");
+        time = sent;
+        assert_eq!(info.count_total, 0, "touch allocated {info:?}");
+    }
+    client.touch(0.4, 0.5, TouchPhase::Ended).await.unwrap();
+    client.close().await.unwrap();
     log.assert_closes(1).await;
 }
 
@@ -1838,14 +2133,8 @@ async fn start_messages_follow_iphone_order() {
 async fn requests_carry_bt_hp() {
     let (client, log) = connect().await;
     client.press(HidCommand::Select).await.unwrap();
-    client
-        .touch(0.5, 0.5, companion::TouchPhase::Press)
-        .await
-        .unwrap();
-    client
-        .touch(0.5, 0.5, companion::TouchPhase::Release)
-        .await
-        .unwrap();
+    client.touch(0.5, 0.5, TouchPhase::Began).await.unwrap();
+    client.touch(0.5, 0.5, TouchPhase::Ended).await.unwrap();
     settle(&client).await;
     {
         let l = log.lock().unwrap();

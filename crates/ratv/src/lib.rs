@@ -87,6 +87,8 @@ pub use mac::MacAddress;
 pub use options::{ClientOptions, PairOptions};
 #[cfg(all(feature = "companion", feature = "mrp"))]
 pub use siri::Siri;
+#[cfg(feature = "companion")]
+pub use touch::SwipeDirection;
 
 /// Time after which a unit test that waits for something that must come
 /// fails. Long, so that slow machines pass too. A wait that works ends when

@@ -12,12 +12,14 @@
 //! `text` (print the focused text field), `text=<text>`, `append=<text>`, `clear_text`,
 //! `swipe_up`, `swipe_down`, `swipe_left`, `swipe_right`, `progress`,
 //! `volume` (print volume and mute), `watch_volume`, `mute`, `unmute`, `page_up`, `page_down`,
-//! `mute_key`, `power_key`, `screensaver`, `siri`, `tap=<x>,<y>` (0.0 to 1.0),
+//! `mute_key`, `power_key`, `screensaver`, `siri`, `tap`,
 //! `speed=<rate>`, `rate=<rating>`, `like`, `unlike`, `dislike`, `undislike`, `accounts`,
 //! `account=<id>`, `app_switcher`, `context_menu`, `double_tap=<key>` (key name from this list, for
 //! example `home`), `hold=<key>,<s>` (hold a key for some seconds),
 //! `key=<key>,<s>` (key down, wait some seconds, key up, with separate events),
 //! `swipe=<x1>,<y1>,<x2>,<y2>,<ms>` (0.0 to 1.0, duration in ms),
+//! `swipe_dir=<up|down|left|right>,<distance>,<ms>` (distance in touch areas, 0.0 to 8.0),
+//! `touch=<x>,<y>,<began|moved|stationary|ended|canceled>` (one touch event, 0.0 to 1.0),
 //! `ff=<s>` and `rw=<s>` (fast forward or rewind for some seconds),
 //! `ff_companion=<s>`, `rw_companion=<s>`, `ff_mrp=<s>`, `rw_mrp=<s>` (the same with one protocol
 //! only), `shuffle`, `repeat` (next mode), `shuffle=<off|songs|albums>`, `repeat=<off|one|all>`,
@@ -43,10 +45,10 @@ mod wav;
 
 use std::time::{Duration, SystemTime};
 
-use ratv::companion::MediaControl;
+use ratv::companion::{MediaControl, TouchPhase};
 use ratv::discovery::{Device, ScanOptions, scan};
 use ratv::mrp::{self, RepeatMode, ShuffleMode};
-use ratv::{AppleTv, ClientOptions, Endpoints, Key};
+use ratv::{AppleTv, ClientOptions, Endpoints, Key, SwipeDirection};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -313,9 +315,12 @@ async fn run_input_value(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std:
         scrub_mrp(tv, false, time).await?;
     } else if let Some(v) = value("double_tap=") {
         tv.double_tap(key(v).ok_or("unknown key")?).await?;
-    } else if let Some(v) = value("tap=") {
-        let (x, y) = v.split_once(',').ok_or("expected tap=<x>,<y>")?;
-        tv.tap(x.parse()?, y.parse()?).await?;
+    } else if command == "tap" {
+        tv.tap().await?;
+    } else if let Some(v) = value("swipe_dir=") {
+        swipe_direction(tv, v).await?;
+    } else if let Some(v) = value("touch=") {
+        touch(tv, v).await?;
     } else if let Some(v) = value("text=") {
         tv.set_text(v).await?;
     } else if let Some(v) = value("append=") {
@@ -615,6 +620,45 @@ async fn swipe(tv: &AppleTv, v: &str) -> Result<(), Box<dyn std::error::Error>> 
     };
     let time = Duration::try_from_secs_f64(ms / 1000.0)?;
     tv.swipe((x1, y1), (x2, y2), time).await?;
+    Ok(())
+}
+
+async fn swipe_direction(tv: &AppleTv, v: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let expected = "expected swipe_dir=<direction>,<distance>,<ms>";
+    let mut parts = v.split(',');
+    let direction = match parts.next() {
+        Some("up") => SwipeDirection::Up,
+        Some("down") => SwipeDirection::Down,
+        Some("left") => SwipeDirection::Left,
+        Some("right") => SwipeDirection::Right,
+        _ => return Err(expected.into()),
+    };
+    let n: Vec<f64> = parts.map(str::parse).collect::<Result<_, _>>()?;
+    let [distance, ms] = n[..] else {
+        return Err(expected.into());
+    };
+    let time = Duration::try_from_secs_f64(ms / 1000.0)?;
+    tv.swipe_direction(direction, distance, time).await?;
+    Ok(())
+}
+
+/// Sends one touch event over Companion.
+async fn touch(tv: &AppleTv, v: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let expected = "expected touch=<x>,<y>,<phase>";
+    let mut parts = v.splitn(3, ',');
+    let (Some(x), Some(y), Some(phase)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(expected.into());
+    };
+    let phase = match phase {
+        "began" => TouchPhase::Began,
+        "moved" => TouchPhase::Moved,
+        "stationary" => TouchPhase::Stationary,
+        "ended" => TouchPhase::Ended,
+        "canceled" => TouchPhase::Canceled,
+        _ => return Err(expected.into()),
+    };
+    let client = tv.companion().ok_or("needs Companion")?;
+    client.touch(x.parse()?, y.parse()?, phase).await?;
     Ok(())
 }
 

@@ -66,9 +66,10 @@ in the README.
 - The outbox has a limit of 1 MiB. Above it, calls fail with
   `Error::QueueFull`. These messages skip the limit (releases sent with
   `button` or `touch` do not):
-  - the releases that `press`, `hold`, `ButtonHold`, `KeyHold`, `swipe`
-    and `tap` send, also when the call fails or its future is dropped (MRP
-    `double_tap` uses `press`). A Companion `press` queues its up event
+  - the releases that `press`, `hold`, `ButtonHold`, `KeyHold`, `tap`,
+    `swipe` and each stroke of `swipe_direction` send, also when the call
+    fails or its future is dropped (MRP `double_tap` uses `press`, and
+    `tap` is a `press` of Select). A Companion `press` queues its up event
     together with its down event, both or neither: the limit is checked
     for the down event, and the up event skips it.
   - the release that Companion `double_tap` sends when it fails or its

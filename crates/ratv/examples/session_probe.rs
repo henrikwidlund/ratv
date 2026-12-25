@@ -620,7 +620,7 @@ impl Probe {
         self.record(Duration::from_secs(2)).await;
         self.answer("Did Menu go back? Type y or n, then press Enter.")
             .await;
-        self.before("swipe right, then left, then tap (touch)")
+        self.before("swipe right, then left (touch), then tap (Select)")
             .await;
         self.cmd(
             "swipe from (0.2, 0.5) to (0.8, 0.5) in 400 ms",
@@ -634,7 +634,7 @@ impl Probe {
         )
         .await;
         tokio::time::sleep(Duration::from_secs(1)).await;
-        self.cmd("tap at (0.5, 0.5)", client.tap(0.5, 0.5)).await;
+        self.cmd("tap (Select down and up)", client.tap()).await;
         self.record(Duration::from_secs(1)).await;
         self.answer(
             "Did the focus move right, then left? Type y or n (and what you saw), then press \

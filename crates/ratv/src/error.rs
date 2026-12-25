@@ -587,9 +587,12 @@ impl Error {
     /// calls, which restart the text session before they fail with
     /// [`Error::NoTextField`].
     ///
-    /// If the press of `press`, `hold`, `button_down`, `key_down`, Siri, or
-    /// Companion `tap` and `swipe` was not sent, the release is not sent
-    /// either. The Companion release of `press`, `hold`, `ButtonHold`,
+    /// If the press of `press`, `hold`, `button_down`, `key_down` or Siri
+    /// was not sent, the release is not sent either. `tap` is a key press
+    /// of Select, so this holds for it too. For touch, the release is the
+    /// finger lift of Companion `swipe` and of each stroke of
+    /// `swipe_direction`: it is not sent when the press of that swipe or
+    /// stroke was not sent. The Companion release of `press`, `hold`, `ButtonHold`,
     /// `KeyHold` and `Siri::finish` that fails with [`Error::SendTimeout`] is
     /// still sent later, without a time limit, unless the connection closes
     /// first. So the device does not keep the button or Siri held. The

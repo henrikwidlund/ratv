@@ -83,10 +83,11 @@ assert_eq!(t.event.unwrap().phase, Some(TouchPhase::Moved as i32));
 ## `crates/ratv/src/mrp.rs`
 
 Also needs: `TouchPhase` added to `pub use ratv_mrp::{...}` and `touch` added to
-`use crate::{...}` in this file. In `crates/ratv/src/lib.rs`, change the gate of `mod touch`
-from `cfg(feature = "companion")` to `cfg(any(feature = "companion", feature = "mrp"))`.
-`touch::TAP_HOLD` is then not used without `companion`; gate it with
-`cfg(feature = "companion")`.
+`use crate::{...}` in this file. `crates/ratv/src/touch.rs` uses `TouchPhase` of
+`ratv-companion`, so MRP touch needs the `companion` feature too: keep the gate of `mod touch`
+and gate the MRP `swipe` with `cfg(feature = "companion")`. The MRP client also needs a
+`lift_touch(x, y)` function that queues an `Ended` event at the point without a wait; it is not
+in this file.
 
 ```rust
 /// Size of the virtual touch area.
@@ -112,15 +113,24 @@ const TOUCH_SIZE: f64 = 1000.0;
         to: (f64, f64),
         duration: Duration,
     ) -> Result<(), Error> {
-        touch::swipe(from, to, duration, |x, y, phase| {
+        // `touch::swipe` gives each point in units of the touch area, and the
+        // phase as the `TouchPhase` of `ratv-companion`.
+        let at = |v: u16| f64::from(v) / TOUCH_SIZE;
+        let send = |x: u16, y: u16, phase| {
+            use ratv_companion::message::TouchPhase as Sent;
             let phase = match phase {
-                touch::Phase::Begin => TouchPhase::Began,
-                touch::Phase::Move => TouchPhase::Moved,
-                touch::Phase::End => TouchPhase::Ended,
+                Sent::Began => TouchPhase::Began,
+                Sent::Moved => TouchPhase::Moved,
+                Sent::Stationary => TouchPhase::Stationary,
+                Sent::Ended => TouchPhase::Ended,
+                Sent::Canceled => TouchPhase::Cancelled,
             };
-            self.touch(x, y, phase)
-        })
-        .await
+            self.touch(at(x), at(y), phase)
+        };
+        // `lift` cannot wait. `lift_touch` must queue an `Ended` event at the
+        // point, as `lift_touch` of the Companion client does.
+        let lift = |x: u16, y: u16| self.lift_touch(at(x), at(y));
+        touch::swipe(from, to, duration, send, lift).await
     }
 
     async fn touch_device(&self) -> Result<u64, Error> {

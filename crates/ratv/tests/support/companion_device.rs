@@ -48,6 +48,8 @@ struct Log {
     client_closed: bool,
     /// `_hidT` events as (x, y, phase).
     touches: Vec<(i64, i64, i64)>,
+    /// `_ns` of each `_hidT` event, in the order of `touches`.
+    touch_times: Vec<i64>,
     /// Siri messages in order: `click`, `down` and `up` for a Siri key
     /// message with `_hBtS` 0, 1 and 2, `start`, `stop`, or the packet sizes
     /// of an audio event. Also `menu` for a Menu key press and `menu click`
@@ -942,7 +944,11 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                     int("_cy").unwrap(),
                     int("_tPh").unwrap(),
                 );
-                log.lock().unwrap().touches.push(touch);
+                let time = int("_ns").unwrap();
+                let mut log = log.lock().unwrap();
+                log.touches.push(touch);
+                log.touch_times.push(time);
+                drop(log);
                 None
             }
             "_sessionStart" if log.lock().unwrap().fail_session_start => {

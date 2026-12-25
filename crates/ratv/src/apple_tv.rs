@@ -12,6 +12,7 @@ use tracing::Instrument;
 
 use crate::companion::{
     self, Account, App, AttentionState, ButtonState, HidCommand, MediaControl, MediaControlFlags,
+    SwipeDirection,
 };
 use crate::mrp::{
     self, Artwork, Button, ChapterJump, Command, LanguageOption, NowPlaying, PlaybackState,
@@ -407,7 +408,7 @@ impl Scrubs {
 /// | seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, artwork, volume state, mute | MRP |
 /// | now playing | MRP, with Companion merged in, else Companion |
 /// | volume | MRP, else Companion |
-/// | power, apps, accounts, text input, swipe, tap | Companion |
+/// | power, apps, accounts, text input, swipe, swipe by direction, tap | Companion |
 /// | Siri | Companion, else MRP |
 ///
 /// Clones share the connections. If one protocol closes, calls that the
@@ -1832,8 +1833,10 @@ impl AppleTv {
 
     /// Swipes from `from` to `to` in about `duration`. Coordinates range from 0.0 to 1.0.
     /// Each sent point is limited to this range, and NaN is sent as 0.0.
+    /// The finger moves every 16 ms and rests 16 ms at `to` before its
+    /// release, so it is still when it lifts.
     /// Needs Companion.
-    /// The device does not answer, so `Ok` only means that the message was queued.
+    /// The device does not answer, so `Ok` only means that the touch events were queued.
     pub async fn swipe(
         &self,
         from: (f64, f64),
@@ -1844,12 +1847,85 @@ impl AppleTv {
         self.need_companion()?.swipe(from, to, duration).await
     }
 
-    /// Taps at `x`, `y` without a click. Coordinates range from 0.0 to 1.0.
-    /// Other values are limited to this range, and NaN is 0.0. Needs Companion.
-    /// The device does not answer, so `Ok` only means that the message was queued.
-    pub async fn tap(&self, x: f64, y: f64) -> Result<(), Error> {
+    /// Swipes toward `direction` as the iPhone remote does: in strokes that
+    /// each start at the start point of the direction.
+    /// Needs Companion, for every distance: without it the call fails with
+    /// [`Error::NotConnected`], also for a distance that sends nothing.
+    /// The device does not answer, so `Ok` only means that the touch events were queued.
+    ///
+    /// - Start points: (0.2, 0.5) for right, (0.8, 0.5) for left, (0.5, 0.2) for down and (0.5,
+    ///   0.8) for up. On the touch area of 1000 by 1000 units, each is 800 units from the edge that
+    ///   the finger moves to.
+    /// - `distance` is in touch areas: 1.0 is the full width or height. It is limited to 0.0 to
+    ///   8.0, and NaN counts as 0.0. A distance below 0.001 sends nothing and returns `Ok`.
+    /// - Strokes: a stroke is a press at the start point, its moves, and a release at the point of
+    ///   the last move. Each stroke covers the 800 units to the edge, and the last stroke covers
+    ///   the rest. So a distance of 8.0 is 10 strokes.
+    /// - Moves: one per 16 ms of `duration`, and at least one per stroke. The first move of a
+    ///   stroke comes 16 ms after its press, and each later move 16 ms after the move before it.
+    /// - The release has no rest: it follows the last move of the stroke with no wait, and the
+    ///   press of the next stroke follows it with no wait. [`swipe`](Self::swipe) rests 16 ms
+    ///   before its release.
+    /// - The call takes the number of moves times 16 ms. This is longer than `duration` when
+    ///   `duration` has fewer 16 ms steps than the swipe has strokes.
+    /// - Two touch calls at the same time (`swipe`, `swipe_direction`,
+    ///   [`companion::Client::touch`]), also on clones, mix their events: the connection has one
+    ///   finger.
+    ///
+    /// ```no_run
+    /// # async fn run(tv: ratv::AppleTv) -> Result<(), ratv::Error> {
+    /// use std::time::Duration;
+    ///
+    /// use ratv::SwipeDirection;
+    ///
+    /// // One stroke to the left, over 0.6 of the touch area.
+    /// tv.swipe_direction(SwipeDirection::Left, 0.6, Duration::from_millis(200))
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn swipe_direction(
+        &self,
+        direction: SwipeDirection,
+        distance: f64,
+        duration: Duration,
+    ) -> Result<(), Error> {
         self.paused.end();
-        self.need_companion()?.tap(x, y).await
+        self.need_companion()?
+            .swipe_direction(direction, distance, duration)
+            .await
+    }
+
+    /// Presses Select over Companion, as a tap on the touch area of the
+    /// iPhone remote does: a Select key down and up. Sends no touch event.
+    /// Needs Companion. It does not fall back to MRP: use
+    /// [`press`](Self::press) with `Key::Select` for that.
+    /// `Ok` means that the device answered both key events. The result and
+    /// the errors are the ones of
+    /// [`companion::Client::press`](crate::companion::Client::press).
+    ///
+    /// For a touch at a point, use two [`companion::Client::touch`] calls:
+    /// [`TouchPhase::Began`](companion::TouchPhase::Began), then
+    /// [`TouchPhase::Ended`](companion::TouchPhase::Ended).
+    ///
+    /// ```no_run
+    /// # async fn run(tv: ratv::AppleTv) -> Result<(), ratv::Error> {
+    /// use ratv::companion::TouchPhase;
+    ///
+    /// // Select down and up.
+    /// tv.tap().await?;
+    ///
+    /// // A touch at the center of the touch area.
+    /// if let Some(client) = tv.companion() {
+    ///     client.touch(0.5, 0.5, TouchPhase::Began).await?;
+    ///     client.touch(0.5, 0.5, TouchPhase::Ended).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn tap(&self) -> Result<(), Error> {
+        self.paused.end();
+        self.need_companion()?.tap().await
     }
 
     /// Text before the cursor of the focused text field. Needs Companion.
