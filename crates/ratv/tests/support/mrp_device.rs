@@ -35,6 +35,37 @@ const PIN: &str = "0428";
 struct Log {
     /// `deviceID` and `macAddress` of each event SETUP.
     device_ids: Vec<(String, String)>,
+    /// The device info of the connect.
+    device_info: Option<proto::DeviceInfoMessage>,
+    /// The updates request of the connect.
+    updates: Option<proto::ClientUpdatesConfigMessage>,
+    /// Type and identifiers of each message on the data stream, in the
+    /// order they came.
+    headers: Vec<Sent>,
+    /// Each command with its options and its player path. Same order as
+    /// `commands`.
+    command_messages: Vec<proto::SendCommandMessage>,
+    /// Identifier and message of each queue request.
+    queue_requests: Vec<(Option<String>, proto::PlaybackQueueRequestMessage)>,
+    /// Each `SET_CONNECTION_STATE` message.
+    connection_states: Vec<ConnectionState>,
+    /// Each set volume message.
+    volume_messages: Vec<proto::SetVolumeMessage>,
+    /// Each mute message.
+    mute_messages: Vec<proto::SetVolumeMutedMessage>,
+    /// Name in the device info. `None` gives "Fake TV".
+    name: Option<String>,
+    /// The state at connect names no player.
+    no_player: bool,
+    /// How set volume and mute messages are answered.
+    volume_answer: VolumeAnswer,
+    /// Answers carry the identifier of the request in lower case.
+    lower_case_ids: bool,
+    /// The answers to the next two `GetVolumeMessage` requests are sent in
+    /// the other order, after the second request.
+    swap_answers: bool,
+    /// The first answer, kept for `swap_answers`.
+    held_answer: Option<Vec<u8>>,
     buttons: Vec<(u32, u32, bool)>,
     commands: Vec<i32>,
     /// Positions of seek commands.
@@ -142,10 +173,54 @@ fn mrp<P: Payload>(payload: &P, id: Option<&str>, error_code: i32) -> Vec<u8> {
         ..Default::default()
     };
     let mut buf = BytesMut::new();
-    ratv_mrp::encode(payload, None, &mut buf);
+    ratv_mrp::encode(payload, ratv_mrp::Header::default(), &mut buf);
     // Adds the payload field to `pm`.
     pm.merge_length_delimited(&buf[..]).unwrap();
     pm.encode_length_delimited_to_vec()
+}
+
+/// Type and identifiers of a message that the fake device got.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Sent {
+    kind: i32,
+    identifier: Option<String>,
+    unique_identifier: Option<String>,
+}
+
+/// A `SET_CONNECTION_STATE` message that the fake device got.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ConnectionState {
+    identifier: Option<String>,
+    unique_identifier: Option<String>,
+    /// The encoded message, with all its fields.
+    payload: Vec<u8>,
+    /// The fake handled TEARDOWN before it read this message.
+    after_teardown: bool,
+}
+
+/// How the fake device answers a set volume or mute message.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum VolumeAnswer {
+    /// No answer.
+    #[default]
+    None,
+    /// An answer without an error.
+    Success,
+    /// An answer with this error code.
+    Error(i32),
+}
+
+impl VolumeAnswer {
+    /// The answer to a request with the identifier `id`: an empty message
+    /// of the type `P`.
+    fn encode<P: Payload>(self, id: Option<&str>) -> Option<Vec<u8>> {
+        let code = match self {
+            Self::None => return None,
+            Self::Success => 0,
+            Self::Error(code) => code,
+        };
+        Some(mrp(&P::default(), id, code))
+    }
 }
 
 /// Where the fake device leaves out the current item.
@@ -303,6 +378,10 @@ async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
                 }
             }
             ("TEARDOWN", _) => {
+                // The client writes its last data stream messages before
+                // TEARDOWN. This lets the data stream task log them first.
+                // A message written right after TEARDOWN is not told apart.
+                tokio::task::yield_now().await;
                 log.lock().unwrap().teardown = true;
                 reply(&mut s, &mut ch, &req, b"").await;
             }
@@ -436,10 +515,30 @@ fn handle_frames(ds: &mut DataStream, log: &Arc<Watched<Log>>, fault: Fault) -> 
 }
 
 fn handle(env: &Envelope, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
-    let id = env.identifier();
+    let lower = {
+        let mut l = log.lock().unwrap();
+        l.headers.push(Sent {
+            kind: env.kind(),
+            identifier: env.identifier().map(str::to_owned),
+            unique_identifier: env.unique_identifier().map(str::to_owned),
+        });
+        l.lower_case_ids
+    };
+    // An answer carries the identifier of its request.
+    let lower = if lower {
+        env.identifier().map(str::to_lowercase)
+    } else {
+        None
+    };
+    let id = lower.as_deref().or_else(|| env.identifier());
     if env.is::<proto::DeviceInfoMessage>() {
+        let name = {
+            let mut l = log.lock().unwrap();
+            l.device_info = Some(env.payload().unwrap());
+            l.name.clone().unwrap_or_else(|| "Fake TV".into())
+        };
         let info = proto::DeviceInfoMessage {
-            name: "Fake TV".into(),
+            name,
             device_uid: Some("UID-1".into()),
             ..Default::default()
         };
@@ -457,15 +556,32 @@ fn handle(env: &Envelope, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
         out.extend(mrp(&devices, None, 0));
         return Some(out);
     }
+    if env.is::<proto::SetConnectionStateMessage>() {
+        let mut l = log.lock().unwrap();
+        let after_teardown = l.teardown;
+        l.connection_states.push(ConnectionState {
+            identifier: env.identifier().map(str::to_owned),
+            unique_identifier: env.unique_identifier().map(str::to_owned),
+            payload: env.payload_bytes().map_or_default(|b| b.to_vec()),
+            after_teardown,
+        });
+        return None;
+    }
     if env.is::<proto::ClientUpdatesConfigMessage>() {
-        let l = log.lock().unwrap();
+        let mut l = log.lock().unwrap();
+        l.updates = Some(env.payload().unwrap());
         let (no_item, late_commands) = (l.no_item != NoItem::None, l.late_commands);
         let (idle, paused, reply) = (l.idle, l.paused, !l.no_updates_reply);
+        let no_player = l.no_player;
         drop(l);
+        let mut path = music_path();
+        if no_player {
+            path.player = None;
+        }
         let mut out = if idle {
             Vec::new()
         } else {
-            initial_state(no_item, late_commands, paused)
+            initial_state(path, no_item, late_commands, paused)
         };
         // The reply comes after the state, like on a real device.
         if reply {
@@ -485,53 +601,62 @@ fn handle(env: &Envelope, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
         return command_reply(env, id, log);
     }
     if env.is::<proto::PlaybackQueueRequestMessage>() {
-        let r: proto::PlaybackQueueRequestMessage = env.payload().unwrap();
-        let mut l = log.lock().unwrap();
-        if r.length == Some(1) && r.artwork_width.is_none() {
-            l.item_requests += 1;
-        }
-        if l.no_queue_answer {
-            return None;
-        }
-        if l.fail_queue {
-            return Some(mrp(&proto::SetStateMessage::default(), id, 1));
-        }
-        let artwork = r.return_content_item_assets_in_user_completion == Some(true);
-        if l.no_item == NoItem::Reply && !artwork {
-            let state = proto::SetStateMessage {
-                playback_queue: Some(proto::PlaybackQueue::default()),
-                ..Default::default()
-            };
-            return Some(mrp(&state, id, 0));
-        }
-        drop(l);
-        // Only artwork requests get an image, like on a real device.
-        #[allow(clippy::cast_possible_truncation)]
-        let item = if artwork {
-            proto::ContentItem {
-                identifier: Some("video-1".into()),
-                artwork_data: Some(bytes::Bytes::from_static(b"\x89PNG")),
-                artwork_data_width: r.artwork_width.map(|w| w as i32),
-                metadata: Some(proto::ContentItemMetadata {
-                    artwork_mime_type: Some("image/png".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }
-        } else {
-            video_item()
-        };
+        return queue_reply(env, id, log);
+    }
+    handle_voice(env, id, log).or_else(|| handle_volume(env, id, log))
+}
+
+/// Answer to a `PlaybackQueueRequestMessage`.
+fn queue_reply(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
+    let r: proto::PlaybackQueueRequestMessage = env.payload().unwrap();
+    let mut l = log.lock().unwrap();
+    l.queue_requests
+        .push((env.identifier().map(str::to_owned), r.clone()));
+    if r.length == Some(1) && r.artwork_width.is_none() {
+        l.item_requests += 1;
+    }
+    if l.no_queue_answer {
+        return None;
+    }
+    if l.fail_queue {
+        return Some(mrp(&proto::SetStateMessage::default(), id, 1));
+    }
+    // Every queue request asks for the assets, so the image size tells
+    // an image request.
+    let artwork = r.artwork_width.is_some();
+    if l.no_item == NoItem::Reply && !artwork {
         let state = proto::SetStateMessage {
-            playback_queue: Some(proto::PlaybackQueue {
-                location: Some(0),
-                content_items: vec![item],
-                ..Default::default()
-            }),
+            playback_queue: Some(proto::PlaybackQueue::default()),
             ..Default::default()
         };
         return Some(mrp(&state, id, 0));
     }
-    handle_voice(env, id, log).or_else(|| handle_volume(env, id, log))
+    drop(l);
+    // Only artwork requests get an image, like on a real device.
+    #[allow(clippy::cast_possible_truncation)]
+    let item = if artwork {
+        proto::ContentItem {
+            identifier: Some("video-1".into()),
+            artwork_data: Some(bytes::Bytes::from_static(b"\x89PNG")),
+            artwork_data_width: r.artwork_width.map(|w| w as i32),
+            metadata: Some(proto::ContentItemMetadata {
+                artwork_mime_type: Some("image/png".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    } else {
+        video_item()
+    };
+    let state = proto::SetStateMessage {
+        playback_queue: Some(proto::PlaybackQueue {
+            location: Some(0),
+            content_items: vec![item],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    Some(mrp(&state, id, 0))
 }
 
 /// Answer to a `SendCommandMessage`.
@@ -540,6 +665,7 @@ fn command_reply(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> O
     let cmd = c.command?;
     let mut l = log.lock().unwrap();
     l.commands.push(cmd);
+    l.command_messages.push(c.clone());
     if let Some(o) = c.options {
         l.seeks.extend(o.playback_position);
         l.language_options.extend(o.language_option);
@@ -581,36 +707,44 @@ fn command_reply(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> O
     Some(mrp(&result, id, 0))
 }
 
-/// State message with only the command list of the app.
+/// State message with only the command list of the app. It names the
+/// player of [`music_path`], which is the active player unless `no_player`
+/// is set.
 fn commands_state() -> Vec<u8> {
     let state = proto::SetStateMessage {
-        player_path: Some(proto::PlayerPath {
-            client: Some(music_client()),
-            ..Default::default()
-        }),
+        player_path: Some(music_path()),
         supported_commands: Some(supported_commands()),
         ..Default::default()
     };
     mrp(&state, None, 0)
 }
 
-/// Now playing client and state, sent after `CLIENT_UPDATES_CONFIG`.
+/// Now playing client, now playing player and state of `path`, sent after
+/// `CLIENT_UPDATES_CONFIG`.
 /// With `no_item`, a paused state without an item. With `late_commands`,
 /// without the command list. With `paused`, the item is paused at 100 s.
-fn initial_state(no_item: bool, late_commands: bool, paused: bool) -> Vec<u8> {
-    let client = music_client();
+/// When `path` has no player, no now playing player message is sent.
+fn initial_state(
+    path: proto::PlayerPath,
+    no_item: bool,
+    late_commands: bool,
+    paused: bool,
+) -> Vec<u8> {
     let mut out = mrp(
         &proto::SetNowPlayingClientMessage {
-            client: Some(client.clone()),
+            client: path.client.clone(),
         },
         None,
         0,
     );
+    if path.player.is_some() {
+        let player = proto::SetNowPlayingPlayerMessage {
+            player_path: Some(path.clone()),
+        };
+        out.extend(mrp(&player, None, 0));
+    }
     let state = proto::SetStateMessage {
-        player_path: Some(proto::PlayerPath {
-            client: Some(client),
-            ..Default::default()
-        }),
+        player_path: Some(path),
         playback_state: Some(if paused {
             PlaybackState::Paused
         } else {
@@ -645,12 +779,74 @@ fn initial_state(no_item: bool, late_commands: bool, paused: bool) -> Vec<u8> {
     out
 }
 
+/// Client message of the app at connect. `now_playing_visibility` is a
+/// field that a player path from the client must not carry.
 fn music_client() -> proto::NowPlayingClient {
     proto::NowPlayingClient {
+        process_identifier: Some(42),
         bundle_identifier: Some("com.apple.TVMusic".into()),
+        process_user_identifier: Some(501),
+        now_playing_visibility: Some(1),
         display_name: Some("Music".into()),
         ..Default::default()
     }
+}
+
+/// Player message of the named player of the app at connect.
+fn music_player() -> proto::NowPlayingPlayer {
+    proto::NowPlayingPlayer {
+        identifier: Some("player-1".into()),
+        display_name: Some("Player".into()),
+        ..Default::default()
+    }
+}
+
+/// Path of the app at connect and its named player.
+fn music_path() -> proto::PlayerPath {
+    proto::PlayerPath {
+        client: Some(music_client()),
+        player: Some(music_player()),
+        ..Default::default()
+    }
+}
+
+/// Client message of the app of [`second_app`].
+fn video_client() -> proto::NowPlayingClient {
+    proto::NowPlayingClient {
+        process_identifier: Some(77),
+        bundle_identifier: Some("com.example.Video".into()),
+        display_name: Some("Video".into()),
+        ..Default::default()
+    }
+}
+
+/// Messages that name a second app as the active app: its client message,
+/// and its state with a playing item and no named player. Send them after
+/// the connect, with `push` or `push_now`.
+fn second_app() -> Vec<u8> {
+    let client = video_client();
+    let mut out = mrp(
+        &proto::SetNowPlayingClientMessage {
+            client: Some(client.clone()),
+        },
+        None,
+        0,
+    );
+    let state = proto::SetStateMessage {
+        player_path: Some(proto::PlayerPath {
+            client: Some(client),
+            ..Default::default()
+        }),
+        playback_state: Some(PlaybackState::Playing as i32),
+        playback_queue: Some(proto::PlaybackQueue {
+            location: Some(0),
+            content_items: vec![video_item()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    out.extend(mrp(&state, None, 0));
+    out
 }
 
 /// Commands of the app. These are not listed, so `AppleTv` uses another way:
@@ -751,21 +947,24 @@ fn handle_voice(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> Op
 fn handle_volume(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> Option<Vec<u8>> {
     if env.is::<proto::SetVolumeMessage>() {
         let v: proto::SetVolumeMessage = env.payload().unwrap();
-        log.lock()
-            .unwrap()
-            .volume_uids
-            .extend(v.output_device_uid.clone());
+        let mut l = log.lock().unwrap();
+        l.volume_uids.extend(v.output_device_uid.clone());
+        l.volume_messages.push(v.clone());
+        let answer = l.volume_answer.encode::<proto::SetVolumeMessage>(id);
         if v.output_device_uid.as_deref() == Some("UID-1") {
-            log.lock().unwrap().volume = v.volume;
-            return None;
+            l.volume = v.volume;
+            return answer;
         }
+        drop(l);
         // Another output device: report its new volume.
         let changed = proto::VolumeDidChangeMessage {
             volume: v.volume,
             output_device_uid: v.output_device_uid,
             ..Default::default()
         };
-        return Some(mrp(&changed, None, 0));
+        let mut out = mrp(&changed, None, 0);
+        out.extend(answer.unwrap_or_default());
+        return Some(out);
     }
     if env.is::<proto::ModifyOutputContextRequestMessage>() {
         // The device reports the new group in a device info update.
@@ -795,14 +994,26 @@ fn handle_volume(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> O
         } else {
             0.45
         };
-        log.lock()
-            .unwrap()
-            .volume_queries
-            .push(("level", r.output_device_uid.unwrap_or_default()));
         let result = proto::GetVolumeResultMessage {
             volume: Some(volume),
         };
-        return Some(mrp(&result, id, 0));
+        let answer = mrp(&result, id, 0);
+        let mut l = log.lock().unwrap();
+        l.volume_queries
+            .push(("level", r.output_device_uid.unwrap_or_default()));
+        if !l.swap_answers {
+            return Some(answer);
+        }
+        // The first answer waits for the second request and is sent after
+        // the answer to it.
+        let Some(first) = l.held_answer.take() else {
+            l.held_answer = Some(answer);
+            return None;
+        };
+        l.swap_answers = false;
+        let mut out = answer;
+        out.extend(first);
+        return Some(out);
     }
     if env.is::<proto::GetVolumeMutedMessage>() {
         let r: proto::GetVolumeMutedMessage = env.payload().unwrap();
@@ -826,15 +1037,18 @@ fn handle_volume(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> O
     }
     if env.is::<proto::SetVolumeMutedMessage>() {
         let m: proto::SetVolumeMutedMessage = env.payload().unwrap();
-        log.lock()
-            .unwrap()
-            .volume_uids
-            .extend(m.output_device_uid.clone());
+        let mut l = log.lock().unwrap();
+        l.volume_uids.extend(m.output_device_uid.clone());
+        l.mute_messages.push(m.clone());
+        let answer = l.volume_answer.encode::<proto::SetVolumeMutedMessage>(id);
+        drop(l);
         let changed = proto::VolumeMutedDidChangeMessage {
             is_muted: m.is_muted,
             output_device_uid: m.output_device_uid,
         };
-        return Some(mrp(&changed, None, 0));
+        let mut out = mrp(&changed, None, 0);
+        out.extend(answer.unwrap_or_default());
+        return Some(out);
     }
     None
 }

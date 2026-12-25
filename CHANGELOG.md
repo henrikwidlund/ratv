@@ -361,6 +361,34 @@ First release, version 0.1.0.
   `mrp::ErrorCodes` names the codes, for example
   `CouldNotFindNowPlayingClient` from `artwork` when no app plays.
 
+**MRP as iOS**
+
+- MRP follows the media remote service of iOS (`mediaremoted`, read from
+  the code of iOS 27.3.1). The README lists the differences that stay.
+  - The device info of the client has the values that iOS sends: the
+    bundle id `com.apple.mediaremoted`, no bundle version, 139 as the
+    last supported message type, no `supportsExtendedMotion`, shared
+    queue version 3, and the system apps `com.apple.Music`, `com.apple.podcasts` and `com.apple.iBooks`.
+  - The updates request asks for no artwork updates and no keyboard
+    updates. `NowPlaying::artwork_id` and `artwork` work as they did. A
+    receiver of `mrp::Client::messages` can get fewer messages: the
+    device may stop sending artwork and keyboard messages.
+  - Each sent message has a new UUID as unique identifier. The request
+    identifier of a request is a new UUID, not a counter. Answers match
+    in upper and lower case.
+  - A command (`command`, `seek` and the other playback calls) has a new
+    UUID as `commandID`, `sendOptions` 0 and, if an app is active, the
+    player path of the active player. `mrp::Client::request` and `send`
+    send a message as given.
+  - The queue requests of `refresh`, `artwork` and the client itself have
+    field 13, a new UUID as `requestID` and, if an app is active, the
+    player path.
+  - `mrp::Client::set_volume`, `set_muted` and `set_output_volume` send
+    with a request identifier. They do not wait for an answer; an answer
+    goes to `messages`.
+  - `close` and the drop of the last clone send the connection state
+    `Disconnected` after the rest of the outbox and before TEARDOWN.
+
 **Own messages**
 
 - Own messages: `companion::Client::request` and `send_event` take any
@@ -421,6 +449,18 @@ First release, version 0.1.0.
   `SystemTime` and Apple time (seconds since 2001-01-01). `ratv_mrp` gives
   both under the same names.
 - `ratv_mrp::Error` implements `Clone`, `PartialEq` and `Eq`.
+- **BREAKING** (`ratv-mrp`): `encode`, `try_encode` and `encode_type` take
+  a `Header` (the request identifier and the unique identifier) in place
+  of an optional identifier. `Header::default()` writes neither.
+- `ratv_mrp`: `UuidText` writes 16 bytes as UUID text without an
+  allocation, and `Envelope::identifier_uuid` reads a request identifier
+  in that form. `PlayerPathBytes` is the encoded player path of an
+  `ActivePlayer` (`NowPlayingState::active_player`, with
+  `active_player_version` to see a change), at most `MAX_PLAYER_PATH_LEN`
+  bytes. `try_encode_with_path` appends it to a `PathPayload` (a command
+  or a queue request). `messages::resolve_command` adds the command
+  options and `messages::disconnected` builds the `Disconnected` state.
+  The queue request builders set field 13.
 - `ratv_mrp::try_encode` is `encode` with a size limit: over the limit it
   writes nothing and returns the length.
 - Limits for data from the device:

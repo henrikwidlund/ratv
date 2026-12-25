@@ -7,15 +7,28 @@ use std::hint::black_box;
 
 use allocation_counter::measure;
 use bytes::{Bytes, BytesMut};
+use prost::Message as _;
 use ratv_mrp::proto::{
     Command, CommandInfo, ContentItem, ContentItemMetadata, DeviceInfoMessage, LanguageOption,
-    NowPlayingClient, NowPlayingInfo, PlaybackQueue, PlayerPath, SetNowPlayingClientMessage,
+    NowPlayingClient, NowPlayingInfo, NowPlayingPlayer, Origin, PlaybackQueue, PlayerPath,
+    ProtocolMessage, SendCommandMessage, SetNowPlayingClientMessage, SetNowPlayingPlayerMessage,
     SetStateMessage, SupportedCommands, UpdateContentItemMessage, VolumeControlAvailabilityMessage,
     VolumeDidChangeMessage,
 };
 use ratv_mrp::{
-    Envelope, NowPlaying, NowPlayingState, Payload, PlaybackState, SubtitleState, VolumeState,
-    encode, frames, position, try_encode,
+    Envelope, Header, NowPlaying, NowPlayingState, Payload, PlaybackState, PlayerPathBytes,
+    SubtitleState, UuidText, VolumeState, encode, frames, position, try_encode,
+    try_encode_with_path,
+};
+
+const ID_BYTES: [u8; 16] = [0x1A; 16];
+const ID_TEXT: &str = "1A1A1A1A-1A1A-1A1A-1A1A-1A1A1A1A1A1A";
+const UNIQUE_TEXT: &str = "2B2B2B2B-2B2B-2B2B-2B2B-2B2B2B2B2B2B";
+
+/// A header with both fields, as each request has.
+const BOTH: Header<'static> = Header {
+    identifier: Some(ID_TEXT),
+    unique_identifier: Some(UNIQUE_TEXT),
 };
 
 fn set_state() -> SetStateMessage {
@@ -31,8 +44,19 @@ fn set_state() -> SetStateMessage {
 
 fn env<P: Payload>(msg: &P) -> Envelope {
     let mut out = BytesMut::new();
-    encode(msg, None, &mut out);
+    encode(msg, Header::default(), &mut out);
     frames(out.freeze()).next().unwrap().unwrap()
+}
+
+/// `msg` as a full message with the header fields of [`BOTH`].
+fn reference(msg: &SetStateMessage) -> ProtocolMessage {
+    ProtocolMessage {
+        r#type: Some(SetStateMessage::TYPE),
+        identifier: Some(ID_TEXT.into()),
+        unique_identifier: Some(UNIQUE_TEXT.into()),
+        set_state_message: Some(msg.clone()),
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -40,47 +64,59 @@ fn encode_into_used_buffer() {
     let msg = set_state();
     let mut out = BytesMut::new();
     // The first call sizes `out`.
-    encode(&msg, None, &mut out);
-    let bytes = out.clone();
+    encode(&msg, BOTH, &mut out);
     out.clear();
-    let info = measure(|| encode(black_box(&msg), None, &mut out));
+    let info = measure(|| encode(black_box(&msg), black_box(BOTH), &mut out));
     assert_eq!(info.count_total, 0, "encode allocated {info:?}");
-    assert_eq!(out, bytes);
+    let decoded = ProtocolMessage::decode_length_delimited(&out[..]).unwrap();
+    assert_eq!(decoded, reference(&msg));
 }
 
 #[test]
 fn try_encode_into_used_buffer() {
     let msg = set_state();
     let mut out = BytesMut::new();
-    try_encode(&msg, None, usize::MAX, &mut out).unwrap();
+    try_encode(&msg, BOTH, usize::MAX, &mut out).unwrap();
     let len = out.len();
     // Room for a second copy, so the measured call does not grow `out`.
     out.reserve(len);
     let info = measure(|| {
-        try_encode(black_box(&msg), None, len, &mut out).unwrap();
+        try_encode(black_box(&msg), black_box(BOTH), len, &mut out).unwrap();
     });
     assert_eq!(info.count_total, 0, "try_encode allocated {info:?}");
+    // The measured call wrote the same bytes after the first copy.
     assert_eq!(out.len(), 2 * len);
+    assert_eq!(&out[len..], &out[..len]);
+    let decoded = ProtocolMessage::decode_length_delimited(&out[len..]).unwrap();
+    assert_eq!(decoded, reference(&msg));
+}
+
+#[test]
+fn uuid_text() {
+    let mut text = None;
+    let info = measure(|| text = Some(UuidText::new(black_box(ID_BYTES))));
+    assert_eq!(info.count_total, 0, "UuidText allocated {info:?}");
+    assert_eq!(text.unwrap().as_str(), ID_TEXT);
 }
 
 #[test]
 fn frame_split() {
     let mut out = BytesMut::new();
-    encode(&set_state(), None, &mut out);
-    encode(&set_state(), Some("id"), &mut out);
+    encode(&set_state(), Header::default(), &mut out);
+    encode(&set_state(), BOTH, &mut out);
     let bytes = out.freeze();
     // The first clone moves the buffer to shared storage.
     drop(bytes.clone());
-    // Whether each frame has the identifier `id`. Room for more frames than
+    // The UUID of the identifier of each frame. Room for more frames than
     // expected, so a push in the measured call does not allocate.
-    let mut with_id = Vec::with_capacity(4);
+    let mut ids = Vec::with_capacity(4);
     let info = measure(|| {
         for env in frames(black_box(bytes.clone())) {
-            with_id.push(env.unwrap().identifier() == Some("id"));
+            ids.push(env.unwrap().identifier_uuid());
         }
     });
     assert_eq!(info.count_total, 0, "frame split allocated {info:?}");
-    assert_eq!(with_id, [false, true]);
+    assert_eq!(ids, [None, Some(ID_BYTES)]);
 }
 
 #[test]
@@ -180,6 +216,122 @@ fn now_playing_state_update() {
     let np = np.unwrap();
     assert_eq!(np.title.as_deref(), Some("Song"));
     assert_eq!(np.supported_rates, [-8.0, 8.0]);
+}
+
+/// A client and a player with more fields than the state reads, and the
+/// state after the device named them as the active player.
+fn active_state() -> (NowPlayingClient, NowPlayingPlayer, NowPlayingState) {
+    let client = NowPlayingClient {
+        process_identifier: Some(42),
+        bundle_identifier: Some("com.apple.TVMusic".into()),
+        display_name: Some("Music".into()),
+        icon_url: Some("https://example.com/icon.png".into()),
+        ..Default::default()
+    };
+    let player = NowPlayingPlayer {
+        identifier: Some("player-1".into()),
+        display_name: Some("Player".into()),
+        ..Default::default()
+    };
+    let mut state = NowPlayingState::new();
+    state
+        .apply(&env(&SetNowPlayingClientMessage {
+            client: Some(client.clone()),
+        }))
+        .unwrap();
+    state
+        .apply(&env(&SetNowPlayingPlayerMessage {
+            player_path: Some(PlayerPath {
+                client: Some(client.clone()),
+                player: Some(player.clone()),
+                ..Default::default()
+            }),
+        }))
+        .unwrap();
+    (client, player, state)
+}
+
+#[test]
+fn state_update_with_kept_client_and_player() {
+    let (client, player, mut state) = active_state();
+    let update = env(&SetStateMessage {
+        player_path: Some(PlayerPath {
+            client: Some(client.clone()),
+            player: Some(player.clone()),
+            ..Default::default()
+        }),
+        playback_state: Some(1),
+        ..Default::default()
+    });
+    let version = state.active_player_version();
+    assert_eq!(state.now_playing().state, None);
+    // The first decode moves the buffer to shared storage.
+    drop(update.payload::<SetStateMessage>());
+    let mut decoded = None;
+    let decode = measure(|| decoded = Some(update.payload::<SetStateMessage>().unwrap()));
+    // The bundle id, the display name and the icon URL of the client, and
+    // the identifier and the display name of the player.
+    assert_eq!(decode.count_total, 5, "decode allocated {decode:?}");
+    assert_eq!(decoded.and_then(|d| d.playback_state), Some(1));
+    let apply = measure(|| {
+        black_box(state.apply(black_box(&update)).unwrap());
+    });
+    // The merge of a client and a player that are kept adds nothing.
+    assert_eq!(
+        apply.count_total, decode.count_total,
+        "state update allocated {apply:?}"
+    );
+    assert_eq!(state.now_playing().state, Some(PlaybackState::Playing));
+    let active = state.active_player().unwrap();
+    assert_eq!(active.client, &client);
+    assert_eq!(active.player, Some(&player));
+    assert_eq!(state.active_player_version(), version);
+}
+
+#[test]
+fn encode_with_path_into_used_buffer() {
+    let (client, player, state) = active_state();
+    let path = PlayerPathBytes::new("TV", 0x4142_4344, state.active_player().unwrap()).unwrap();
+    // A clone shares the bytes.
+    let mut copy = None;
+    let cloned = measure(|| copy = Some(black_box(path.clone())));
+    assert_eq!(cloned.count_total, 0, "clone allocated {cloned:?}");
+    assert_eq!(copy.as_ref(), Some(&path));
+    let play = SendCommandMessage {
+        command: Some(Command::Play as i32),
+        ..Default::default()
+    };
+    let mut out = BytesMut::new();
+    // The first call sizes `out`.
+    try_encode_with_path(&play, BOTH, Some(&path), usize::MAX, &mut out).unwrap();
+    out.clear();
+    let info = measure(|| {
+        try_encode_with_path(
+            black_box(&play),
+            BOTH,
+            Some(black_box(&path)),
+            usize::MAX,
+            &mut out,
+        )
+        .unwrap();
+    });
+    assert_eq!(info.count_total, 0, "encode with path allocated {info:?}");
+    let sent = frames(out.freeze()).next().unwrap().unwrap();
+    assert_eq!(sent.identifier_uuid(), Some(ID_BYTES));
+    let expected = SendCommandMessage {
+        player_path: Some(PlayerPath {
+            origin: Some(Origin {
+                r#type: Some(2),
+                display_name: Some("TV".into()),
+                identifier: Some(0x4142_4344),
+                ..Default::default()
+            }),
+            client: Some(client),
+            player: Some(player),
+        }),
+        ..play
+    };
+    assert_eq!(sent.payload::<SendCommandMessage>().unwrap(), expected);
 }
 
 #[test]

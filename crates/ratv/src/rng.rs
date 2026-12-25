@@ -30,10 +30,36 @@ pub(crate) fn uuid() -> String {
     uuid_string(bytes())
 }
 
-/// Formats bytes as a UUID v4 in upper case. Sets the version and variant bits.
-pub(crate) fn uuid_string(mut b: [u8; 16]) -> String {
+/// Sets the version 4 and variant bits of a UUID.
+const fn set_uuid_bits(b: &mut [u8; 16]) {
     b[6] = (b[6] & 0x0F) | 0x40;
     b[8] = (b[8] & 0x3F) | 0x80;
+}
+
+/// Random UUID v4 as bytes. Does not allocate.
+#[cfg(feature = "mrp")]
+pub(crate) fn uuid_bytes() -> [u8; 16] {
+    let mut b = bytes();
+    set_uuid_bits(&mut b);
+    b
+}
+
+/// Characters of [`origin_identifier`].
+#[cfg(feature = "mrp")]
+const ORIGIN_CHARS: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// Identifier of the origin in an MRP player path: four random characters
+/// of `A` to `Z`, `a` to `z` and `0` to `9`, packed into 32 bits with the
+/// first character in the highest byte. Above 0.
+#[cfg(feature = "mrp")]
+pub(crate) fn origin_identifier() -> i32 {
+    let chars = bytes::<4>().map(|b| ORIGIN_CHARS[usize::from(b) % ORIGIN_CHARS.len()]);
+    i32::from_be_bytes(chars)
+}
+
+/// Formats bytes as a UUID v4 in upper case. Sets the version and variant bits.
+pub(crate) fn uuid_string(mut b: [u8; 16]) -> String {
+    set_uuid_bits(&mut b);
     let mut s = String::with_capacity(36);
     for (i, byte) in b.iter().enumerate() {
         if matches!(i, 4 | 6 | 8 | 10) {
@@ -83,6 +109,35 @@ mod tests {
         assert_eq!(&u[14..15], "4");
         assert_eq!(u.matches('-').count(), 4);
         assert_ne!(uuid(), u);
+    }
+
+    #[cfg(feature = "mrp")]
+    #[test]
+    fn uuid_bytes_are_version_4_and_differ() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10_000 {
+            let b = uuid_bytes();
+            assert_eq!(b[6] & 0xF0, 0x40);
+            assert_eq!(b[8] & 0xC0, 0x80);
+            assert!(seen.insert(b));
+        }
+    }
+
+    #[cfg(feature = "mrp")]
+    #[test]
+    fn origin_identifier_is_four_characters() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let id = origin_identifier();
+            assert!(id > 0);
+            assert!(
+                id.to_be_bytes().iter().all(u8::is_ascii_alphanumeric),
+                "{id:#x}"
+            );
+            seen.insert(id);
+        }
+        // Random: 1000 values of 62^4 are not all the same.
+        assert!(seen.len() > 900);
     }
 
     #[test]

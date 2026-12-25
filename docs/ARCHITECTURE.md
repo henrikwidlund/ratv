@@ -63,6 +63,8 @@ in the README.
 - A call puts its encoded message in the outbox of the client and wakes the
   task. The task sends the outbox and gives each reply to the call that
   waits for it. Replies match by `xid` (Companion) or by identifier (MRP).
+  An MRP request identifier is a random UUID. Each MRP message also has
+  its own UUID as unique identifier.
 - The outbox has a limit of 1 MiB. Above it, calls fail with
   `Error::QueueFull`. These messages skip the limit (releases sent with
   `button` or `touch` do not):
@@ -136,7 +138,12 @@ stateDiagram-v2
   `DEVICE_INFO` and its answer. Then the task starts and sends the start
   messages (connection state, client updates, keyboard session, volume
   queries). The connect
-  does not wait for their answers.
+  does not wait for their answers. The device info has the values that
+  `mediaremoted` of iOS sends.
+- The MRP task keeps the encoded player path of the active player for
+  commands and queue requests. It builds the path at connect and once per
+  read, before it sends the now playing value, and only when the active
+  player changed. Its lock and the outbox lock are never held together.
 - Each connect step has the time limit `ClientOptions::connect_timeout`
   (default: `timeout`). With `ClientOptions::stall_timeout` below that limit,
   the first try uses the stall limit. If a step stalls, the connect starts
@@ -177,14 +184,15 @@ stateDiagram-v2
   future queues the rest at once, `_sessionStop` last. Then the task sends
   the rest of the outbox and does a clean close (at most 1 s). Then
   `close` returns.
-- `close` on MRP sends the rest of the outbox, then TEARDOWN. Then it does
+- `close` on MRP sends the rest of the outbox, then the connection state
+  `Disconnected`, then TEARDOWN. Then it does
   a clean close of the control, event and data connections at the same
   time. TEARDOWN and the close take at most 1 s.
 - In both `close` calls, each write of the outbox takes at most
   `write_timeout`. A write that already runs ends first.
 - When a task ends with an error, it first sets the reason, so `closed`
   returns at once. Then it does a clean close (at most 1 s). MRP sends no
-  TEARDOWN here.
+  `Disconnected` state and no TEARDOWN here.
 - When the last clone of a client is dropped, the task closes as for
   `close`, in the background, while the runtime runs. It queues the same
   Companion close messages in the same order, `_sessionStop` last, and does

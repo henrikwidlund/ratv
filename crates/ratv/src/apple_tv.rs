@@ -1703,7 +1703,8 @@ impl AppleTv {
     /// Sets the volume, 0.0 to 1.0. Fails with [`Error::VolumeNotAvailable`] if MRP
     /// reports that the device cannot change it. NaN gives
     /// [`Error::InvalidArgument`]; other values are limited to 0.0 to 1.0.
-    /// Over MRP the device does not answer, so `Ok` only means that the message was queued.
+    /// Over MRP the call does not wait for an answer, so `Ok` only means that the message
+    /// was queued.
     pub async fn set_volume(&self, volume: f32) -> Result<(), Error> {
         crate::volume_level(volume)?;
         self.check_volume().await?;
@@ -1753,7 +1754,7 @@ impl AppleTv {
 
     /// Mutes or unmutes the device. Needs MRP. Fails with [`Error::VolumeNotAvailable`]
     /// if the device cannot change the volume.
-    /// The device does not answer, so `Ok` only means that the message was queued.
+    /// The call does not wait for an answer, so `Ok` only means that the message was queued.
     pub async fn set_muted(&self, muted: bool) -> Result<(), Error> {
         self.check_volume().await?;
         self.need_mrp()?.set_muted(muted).await

@@ -808,8 +808,8 @@ Two capabilities are shared with them, with other requirements:
   and `captions-toggle` adds requirements. This change only adds requirements, with other
   titles.
 
-The first task checks the modified titles against the living specs again, because those
-changes are archived first.
+The first task checks the modified titles against the living specs at the start and again
+right before the commit, because some of those changes are not archived yet.
 
 ## Migration Plan
 
@@ -949,6 +949,32 @@ What a drop leaves:
   dropped row (ADR 0019, ADR 0046).
 
 The pull request names the Apple TV model and the tvOS version.
+
+### Device check results
+
+Device: Apple TV 4K (AppleTV18,1) with tvOS 27.3 (the build was not noted). HDMI-CEC was off
+on the device. The apps were the TV app, Music and HBO Max. Both runs used an idle time of
+60 s in step 1, as the maintainer decided. With the change, the two long connections of the
+run stayed open for 6 and 7 minutes while calls were made.
+
+No step that passes in the baseline fails with the change. No row group was dropped.
+
+| Step | Baseline | Change |
+|------|----------|--------|
+| 1 Connect | first value after about 0.2 s; no close | first value after about 0.1 s; no close. The device answers `GET_VOLUME_MUTED` (the baseline run got no answer to it) |
+| 2 Now playing | item, image and queue answer in Music and HBO Max; pause and play act | the same, also in the TV app. `artwork` returns the image, and the device still sends `UPDATE_CONTENT_ITEM_ARTWORK` |
+| 3 Paused app in the background | the paused item is in the first value | the same |
+| 4 Commands | TV app: pause, play, seek, skip, rate and languages act; next and previous get no answer. Music: pause, play, skip act | TV app: the same results. Music: pause, play, next, previous, seek, skip, shuffle, repeat and the queue item act. HBO Max: pause, play, seek and skip act; next and previous fail with status 404, as next does in the baseline |
+| 5 Volume | no change of the volume, no mute, no answer of the device | no change of the volume and no mute. The device answers each `SET_VOLUME` and `SET_VOLUME_MUTED` with a message of the generic type and the error code 37 (volume control needs a picked or remote controllable endpoint) |
+| 6 Siri | answers with `push_pcm`; no note for `send` | answers with `send` and with `push_pcm` |
+| 7 Keyboard | `GET_KEYBOARD_SESSION` is answered; no keyboard message while letters are typed with the remote | the same |
+| 8 Close | five closes and connects and one drop; each connect gets its first value | the same |
+| 9 Sizes | largest message 152 730 bytes | largest message 147 992 bytes; the queue answers have the same sizes for the same items |
+
+Not tested: 10 minutes without a call with the change; a second tvOS version; the baseline for commands in an app of another company and
+for now playing in the TV app (the baseline run had other apps in front in those parts); the
+volume and mute calls with HDMI-CEC on; whether the device uses the player path, the
+`commandID` or the `Disconnected` state (the results are the same with and without them).
 
 ## Open Questions
 

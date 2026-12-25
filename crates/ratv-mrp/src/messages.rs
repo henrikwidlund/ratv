@@ -2,7 +2,10 @@
 //!
 //! Connection setup order: [`device_info`] (request), [`connected`],
 //! [`client_updates_config`], then `GET_KEYBOARD_SESSION_MESSAGE` with
-//! [`encode_type`](crate::encode_type).
+//! [`encode_type`](crate::encode_type). Before the connection closes:
+//! [`disconnected`].
+//!
+//! The values follow `mediaremoted`, the MRP client of iOS.
 
 use std::sync::LazyLock;
 
@@ -31,6 +34,9 @@ pub struct ClientInfo<'a> {
 }
 
 /// First message of a connection. The device answers with its own device info.
+///
+/// Names the client as `mediaremoted` of iOS does. It has no application
+/// bundle version.
 #[must_use]
 pub fn device_info(client: &ClientInfo<'_>) -> DeviceInfoMessage {
     DeviceInfoMessage {
@@ -38,19 +44,19 @@ pub fn device_info(client: &ClientInfo<'_>) -> DeviceInfoMessage {
         name: client.name.to_owned(),
         localized_model_name: Some("iPhone".to_owned()),
         system_build_version: Some(client.system_build_version.to_owned()),
-        application_bundle_identifier: Some("com.apple.TVRemote".to_owned()),
-        application_bundle_version: Some("344.28".to_owned()),
+        application_bundle_identifier: Some("com.apple.mediaremoted".to_owned()),
         protocol_version: Some(1),
-        last_supported_message_type: Some(108),
+        last_supported_message_type: Some(139),
         supports_system_pairing: Some(true),
         allows_pairing: Some(true),
-        system_media_application: Some("com.apple.TVMusic".to_owned()),
+        system_media_application: Some("com.apple.Music".to_owned()),
         supports_acl: Some(true),
         supports_shared_queue: Some(true),
-        supports_extended_motion: Some(true),
-        shared_queue_version: Some(2),
+        shared_queue_version: Some(3),
         device_class: Some(proto::device_class::Enum::IPhone as i32),
         logical_device_count: Some(1),
+        system_podcast_application: Some("com.apple.podcasts".to_owned()),
+        system_books_application: Some("com.apple.iBooks".to_owned()),
         ..Default::default()
     }
 }
@@ -63,14 +69,24 @@ pub const fn connected() -> SetConnectionStateMessage {
     }
 }
 
-/// Subscribes to now playing, artwork, volume, keyboard and output device updates.
+/// Tells the device that the client leaves. Send it before the connection
+/// closes.
+#[must_use]
+pub const fn disconnected() -> SetConnectionStateMessage {
+    SetConnectionStateMessage {
+        state: Some(proto::set_connection_state_message::ConnectionState::Disconnected as i32),
+    }
+}
+
+/// Subscribes to now playing, volume and output device updates. Does not
+/// ask for artwork or keyboard updates.
 #[must_use]
 pub const fn client_updates_config() -> ClientUpdatesConfigMessage {
     ClientUpdatesConfigMessage {
         now_playing_updates: Some(true),
-        artwork_updates: Some(true),
+        artwork_updates: Some(false),
         volume_updates: Some(true),
-        keyboard_updates: Some(true),
+        keyboard_updates: Some(false),
         output_device_updates: Some(true),
         system_endpoint_updates: Some(false),
         subscribed_player_paths: Vec::new(),
@@ -81,6 +97,20 @@ pub const fn client_updates_config() -> ClientUpdatesConfigMessage {
 #[must_use]
 pub const fn command(command: Command) -> SendCommandMessage {
     command_with(command, None)
+}
+
+/// Adds the options `commandID` and `sendOptions` 0 where they are not set,
+/// as the sender of a command does on iOS. Keeps every other option.
+///
+/// `command_id` is a new UUID in upper case for each command, see
+/// [`UuidText`](crate::UuidText).
+pub fn resolve_command(msg: &mut SendCommandMessage, command_id: &str) {
+    let options = msg.options.get_or_insert_default();
+    if options.command_id.is_none() {
+        options.command_id = Some(command_id.to_owned());
+    }
+    // 0 is the value `None`. It is sent as a field.
+    options.send_options.get_or_insert(0);
 }
 
 const fn command_with(command: Command, options: Option<CommandOptions>) -> SendCommandMessage {
@@ -393,6 +423,8 @@ pub fn text_input(text: &str, action: proto::action_type::Enum) -> TextInputMess
 }
 
 /// Requests metadata and artwork of the current item.
+///
+/// iOS also sets `request_id` to a new UUID in upper case; the caller sets it.
 #[must_use]
 pub fn playback_queue_request(
     artwork_width: f64,
@@ -483,18 +515,23 @@ pub fn voice_input(packet: Bytes, start: u32) -> SendVoiceInputMessage {
 
 /// Requests the current item with its metadata. No artwork. See
 /// [`NowPlayingState::player_without_item`](crate::NowPlayingState::player_without_item).
+///
+/// iOS also sets `request_id` to a new UUID in upper case; the caller sets it.
 #[must_use]
 pub fn playback_queue_item() -> PlaybackQueueRequestMessage {
     PlaybackQueueRequestMessage {
         location: Some(0),
         length: Some(1),
         include_metadata: Some(true),
+        return_content_item_assets_in_user_completion: Some(true),
         ..Default::default()
     }
 }
 
 /// Requests the current item and up to `length - 1` next items, with
 /// language options, chapters and description. No artwork.
+///
+/// iOS also sets `request_id` to a new UUID in upper case; the caller sets it.
 #[must_use]
 pub fn playback_queue_details(length: i32) -> PlaybackQueueRequestMessage {
     PlaybackQueueRequestMessage {
@@ -504,6 +541,7 @@ pub fn playback_queue_details(length: i32) -> PlaybackQueueRequestMessage {
         include_sections: Some(true),
         include_info: Some(true),
         include_language_options: Some(true),
+        return_content_item_assets_in_user_completion: Some(true),
         ..Default::default()
     }
 }
@@ -513,21 +551,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builders() {
+    fn connect_messages() {
         let info = device_info(&ClientInfo {
             unique_identifier: "id",
             name: "ratv",
             system_build_version: "18M60",
         });
-        assert_eq!(info.name, "ratv");
-        assert_eq!(info.device_class, Some(1));
+        // Each field that is set. Field 6 (bundle version) and field 15
+        // (extended motion) are not.
+        let expected = DeviceInfoMessage {
+            unique_identifier: Some("id".into()),
+            name: "ratv".into(),
+            localized_model_name: Some("iPhone".into()),
+            system_build_version: Some("18M60".into()),
+            application_bundle_identifier: Some("com.apple.mediaremoted".into()),
+            protocol_version: Some(1),
+            last_supported_message_type: Some(139),
+            supports_system_pairing: Some(true),
+            allows_pairing: Some(true),
+            system_media_application: Some("com.apple.Music".into()),
+            supports_acl: Some(true),
+            supports_shared_queue: Some(true),
+            shared_queue_version: Some(3),
+            device_class: Some(1),
+            logical_device_count: Some(1),
+            system_podcast_application: Some("com.apple.podcasts".into()),
+            system_books_application: Some("com.apple.iBooks".into()),
+            ..Default::default()
+        };
+        assert_eq!(info, expected);
+        assert_eq!(info.application_bundle_version, None);
+        assert_eq!(info.supports_extended_motion, None);
         assert_eq!(connected().state, Some(2));
-        assert_eq!(client_updates_config().system_endpoint_updates, Some(false));
-        assert_eq!(command(Command::Play).command, Some(1));
+        assert_eq!(disconnected(), SetConnectionStateMessage { state: Some(3) });
+        assert_eq!(
+            client_updates_config(),
+            ClientUpdatesConfigMessage {
+                now_playing_updates: Some(true),
+                artwork_updates: Some(false),
+                volume_updates: Some(true),
+                keyboard_updates: Some(false),
+                output_device_updates: Some(true),
+                system_endpoint_updates: Some(false),
+                subscribed_player_paths: Vec::new(),
+            }
+        );
+    }
 
+    #[test]
+    fn queue_requests() {
         let q = playback_queue_item();
         assert_eq!((q.length, q.include_metadata), (Some(1), Some(true)));
         assert_eq!(q.artwork_width, None);
+        // Field 13 is set. The builders set no request id, player path,
+        // caching policy, label or legacy flag.
+        for q in [
+            playback_queue_item(),
+            playback_queue_details(10),
+            playback_queue_request(400.0, 400.0),
+        ] {
+            assert_eq!(q.return_content_item_assets_in_user_completion, Some(true));
+            assert_eq!(q.request_id, None);
+            assert_eq!(q.player_path, None);
+            assert_eq!(q.caching_policy, None);
+            assert_eq!(q.label, None);
+            assert_eq!(q.is_legacy_now_playing_info_request, None);
+        }
+    }
+
+    #[test]
+    fn builders() {
+        assert_eq!(command(Command::Play).command, Some(1));
 
         let r = playback_rate(1.5);
         assert_eq!(r.command, Some(Command::ChangePlaybackRate as i32));
@@ -619,6 +713,56 @@ mod tests {
         let play = play_queue_offset(2);
         assert_eq!(play.command, Some(Command::PlayItemInPlaybackQueue as i32));
         assert_eq!(play.options.unwrap().playback_queue_offset, Some(2));
+    }
+
+    #[test]
+    fn resolve_command_adds_the_options() {
+        const ID: &str = "01234567-89AB-CDEF-FEDC-BA9876543210";
+        // Field 17 of the options with the value 0: key 0x88 0x01, value 0.
+        const SEND_OPTIONS_ZERO: [u8; 3] = [0x88, 0x01, 0x00];
+
+        let mut play = command(Command::Play);
+        assert_eq!(play.options, None);
+        resolve_command(&mut play, ID);
+        assert_eq!(
+            play.options,
+            Some(CommandOptions {
+                command_id: Some(ID.into()),
+                send_options: Some(0),
+                ..Default::default()
+            })
+        );
+        assert_eq!(play.command, Some(Command::Play as i32));
+        assert_eq!(play.player_path, None);
+        // The value 0 is written as a field.
+        let options = play.options.as_ref().unwrap().encode_to_vec();
+        assert!(
+            options
+                .windows(SEND_OPTIONS_ZERO.len())
+                .any(|w| w == SEND_OPTIONS_ZERO)
+        );
+        let decoded = CommandOptions::decode(&options[..]).unwrap();
+        assert_eq!(decoded.send_options, Some(0));
+
+        let mut seek = seek(30.0);
+        resolve_command(&mut seek, ID);
+        let options = seek.options.unwrap();
+        assert_eq!(options.playback_position, Some(30.0));
+        assert_eq!(options.command_id.as_deref(), Some(ID));
+        assert_eq!(options.send_options, Some(0));
+        assert_eq!(options.sender_id, None);
+
+        let mut own = command_with(
+            Command::Pause,
+            Some(CommandOptions {
+                command_id: Some("mine".into()),
+                send_options: Some(1),
+                ..Default::default()
+            }),
+        );
+        let before = own.clone();
+        resolve_command(&mut own, ID);
+        assert_eq!(own, before);
     }
 
     #[test]

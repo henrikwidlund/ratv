@@ -403,6 +403,13 @@ async fn closed_by_device() {
     client.close().await.unwrap();
     // Control and events. The device closed the data connection first.
     device.log.assert_closes(2).await;
+    // Only the `Connected` state of the connect: a connection that ends
+    // with an error sends no `Disconnected` state.
+    let states = device.log.lock().unwrap().connection_states.clone();
+    let [connected] = &states[..] else {
+        panic!("{states:?}");
+    };
+    assert_eq!(connected.payload, CONNECTED);
 }
 
 #[tokio::test]
@@ -430,6 +437,14 @@ async fn closed_without_feedback_answer() {
     tokio::time::resume();
     device.log.wait(|l| l.feedback >= 4).await;
     device.log.assert_closes(3).await;
+    // The data connection stayed open, so the device logged each message.
+    // Only the `Connected` state of the connect: a connection that ends
+    // with an error sends no `Disconnected` state.
+    let states = device.log.lock().unwrap().connection_states.clone();
+    let [connected] = &states[..] else {
+        panic!("{states:?}");
+    };
+    assert_eq!(connected.payload, CONNECTED);
 }
 
 #[tokio::test]
@@ -819,7 +834,19 @@ async fn apple_tv_siri_send_allocations() {
     siri.finish().await.unwrap();
     tv.close().await.unwrap();
     device.log.assert_closes(3).await;
-    assert_eq!(device.log.lock().unwrap().voice.len(), 50);
+    let log = device.log.lock().unwrap();
+    assert_eq!(log.voice.len(), 50);
+    // Each packet, also each measured one, has its own unique identifier
+    // and no request identifier.
+    let voice = headers_of::<proto::SendVoiceInputMessage>(&log);
+    assert_eq!(voice.len(), 50);
+    assert!(voice.iter().all(|sent| sent.identifier.is_none()));
+    let unique: std::collections::HashSet<&str> = voice
+        .iter()
+        .map(|sent| sent.unique_identifier.as_deref().unwrap())
+        .collect();
+    assert_eq!(unique.len(), 50);
+    assert!(unique.iter().all(|id| is_upper_uuid(id)), "{unique:?}");
 }
 
 #[cfg(feature = "companion")]
@@ -1087,15 +1114,15 @@ async fn paused_item_requested_once() {
     // Subscribed after connect. This works because `#[tokio::test]` runs on
     // one thread, so the task has not read the reply yet.
     let mut messages = client.messages();
-    // Waits for the reply.
-    tokio::time::timeout(WAIT_LIMIT, async {
-        while messages
-            .recv()
-            .await
-            .unwrap()
-            .identifier()
-            .is_none_or(|id| id != "item")
-        {}
+    // Waits for the reply. The item request is the only queue request: the
+    // player has no item, so no details are asked.
+    let reply = tokio::time::timeout(WAIT_LIMIT, async {
+        loop {
+            let env = messages.recv().await.unwrap();
+            if env.is::<proto::SetStateMessage>() && env.identifier().is_some() {
+                break env;
+            }
+        }
     })
     .await
     .unwrap();
@@ -1104,7 +1131,13 @@ async fn paused_item_requested_once() {
     client.command(Command::Play).await.unwrap();
     client.close().await.unwrap();
     device.log.assert_closes(3).await;
-    assert_eq!(device.log.lock().unwrap().item_requests, 1);
+    let log = device.log.lock().unwrap();
+    assert_eq!(log.item_requests, 1);
+    let [(id, _)] = &log.queue_requests[..] else {
+        panic!("{:?}", log.queue_requests);
+    };
+    assert!(is_upper_uuid(id.as_deref().unwrap()), "{id:?}");
+    assert_eq!(reply.identifier(), id.as_deref());
     assert_eq!(client.now_playing().borrow().title, None);
 }
 
@@ -1251,7 +1284,7 @@ async fn missing_item_requested_again() {
     };
     // The same player loses its item.
     let lost = proto::SetStateMessage {
-        player_path: player_path("com.apple.TVMusic"),
+        player_path: Some(music_path()),
         playback_queue: Some(proto::PlaybackQueue::default()),
         ..Default::default()
     };
@@ -2840,4 +2873,1068 @@ async fn paused_skips_can_be_turned_off() {
         assert_eq!(log.commands, [Command::SkipBackward as i32]);
         assert!(log.seeks.is_empty(), "{:?}", log.seeks);
     }
+}
+
+/// Payload of a `SET_CONNECTION_STATE` message with the state `Connected`
+/// (2) and no other field.
+const CONNECTED: [u8; 2] = [0x08, 0x02];
+
+/// Payload of a `SET_CONNECTION_STATE` message with the state
+/// `Disconnected` (3) and no other field.
+const DISCONNECTED: [u8; 2] = [0x08, 0x03];
+
+/// True if `text` is a UUID as iOS writes it: 36 characters, with hex
+/// digits in upper case and a hyphen at 8, 13, 18 and 23.
+fn is_upper_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'A'..=b'F').contains(&b),
+        })
+}
+
+/// Type and identifiers of each message of type `P` that the fake device
+/// got.
+fn headers_of<P: Payload>(log: &Log) -> Vec<Sent> {
+    let sent = log.headers.iter().filter(|sent| sent.kind == P::TYPE);
+    sent.cloned().collect()
+}
+
+/// Fails unless `sent` has a request identifier and a unique identifier
+/// that are different UUIDs in upper case.
+fn assert_request_header(sent: &Sent) {
+    let id = sent.identifier.as_deref().unwrap();
+    let unique = sent.unique_identifier.as_deref().unwrap();
+    assert!(is_upper_uuid(id), "{sent:?}");
+    assert!(is_upper_uuid(unique), "{sent:?}");
+    assert_ne!(id, unique);
+}
+
+/// Waits until the now playing value names the app `bundle`. The player
+/// path of that value is stored by then.
+async fn wait_app(client: &Client, bundle: &str) {
+    let mut np = client.now_playing();
+    let app = np.wait_for(|n| n.app.as_deref() == Some(bundle));
+    tokio::time::timeout(WAIT_LIMIT, app)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// The client message of [`music_client`] as a player path carries it:
+/// without `now_playing_visibility`.
+fn kept_music_client() -> proto::NowPlayingClient {
+    proto::NowPlayingClient {
+        now_playing_visibility: None,
+        ..music_client()
+    }
+}
+
+/// Fails unless `origin` is the origin of a player path: type 2
+/// (`Custom`), the name of the fake device, an identifier above 0, and no
+/// other field. Returns the identifier.
+fn assert_origin(origin: Option<&proto::Origin>) -> i32 {
+    let origin = origin.unwrap();
+    let identifier = origin.identifier.unwrap();
+    assert!(identifier > 0, "{origin:?}");
+    let expected = proto::Origin {
+        r#type: Some(2),
+        display_name: Some("Fake TV".into()),
+        identifier: Some(identifier),
+        ..Default::default()
+    };
+    assert_eq!(*origin, expected);
+    identifier
+}
+
+/// Fails unless `path` names the app that the fake device sends at connect
+/// and its named player. Returns the identifier of the origin.
+fn assert_music_path(path: Option<&proto::PlayerPath>) -> i32 {
+    let path = path.unwrap();
+    assert_eq!(path.client, Some(kept_music_client()));
+    assert_eq!(path.player, Some(music_player()));
+    assert_origin(path.origin.as_ref())
+}
+
+/// Fails unless `request` has the fields of each queue request: field 13
+/// true and a `requestID`, and no caching policy (15), label (16) or legacy
+/// flag (17).
+fn assert_queue_request_fields(request: &proto::PlaybackQueueRequestMessage) {
+    assert_eq!(
+        request.return_content_item_assets_in_user_completion,
+        Some(true)
+    );
+    let request_id = request.request_id.as_deref().unwrap();
+    assert!(is_upper_uuid(request_id), "{request_id}");
+    assert_eq!(request.caching_policy, None);
+    assert_eq!(request.label, None);
+    assert_eq!(request.is_legacy_now_playing_info_request, None);
+}
+
+/// Each message of a connect, a button press, a command and a `send` has
+/// its own unique identifier. A request also has a request identifier. A
+/// button event and a message sent with `send` have none.
+#[tokio::test]
+async fn messages_carry_uuid_identifiers() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    client.press(Button::Select).await.unwrap();
+    client.command(Command::Play).await.unwrap();
+    // An own message. The fake device does not answer it.
+    let own = proto::GetStateMessage::default();
+    client.send(&own).await.unwrap();
+    client.close().await.unwrap();
+    // The device counts each close after the end of its stream, so it has
+    // handled all messages.
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for sent in &log.headers {
+        let unique = sent.unique_identifier.as_deref().unwrap();
+        assert!(is_upper_uuid(unique), "{sent:?}");
+        assert!(seen.insert(unique), "{sent:?}");
+        if let Some(id) = sent.identifier.as_deref() {
+            assert!(is_upper_uuid(id), "{sent:?}");
+            assert!(seen.insert(id), "{sent:?}");
+        }
+    }
+    // The requests of the connect, the queue request for the details of
+    // the item and the command.
+    let keyboard = proto::protocol_message::Type::GetKeyboardSessionMessage as i32;
+    let keyboard = log.headers.iter().filter(|sent| sent.kind == keyboard);
+    let requests = [
+        headers_of::<proto::DeviceInfoMessage>(&log),
+        headers_of::<proto::ClientUpdatesConfigMessage>(&log),
+        keyboard.cloned().collect(),
+        headers_of::<proto::GetVolumeMessage>(&log),
+        headers_of::<proto::GetVolumeMutedMessage>(&log),
+        headers_of::<proto::GetVolumeControlCapabilitiesMessage>(&log),
+        headers_of::<proto::PlaybackQueueRequestMessage>(&log),
+        headers_of::<proto::SendCommandMessage>(&log),
+    ];
+    for sent in &requests {
+        let [sent] = &sent[..] else {
+            panic!("{sent:?}");
+        };
+        assert_request_header(sent);
+    }
+    // `Connected` and `Disconnected`, the button down and up, and the own
+    // message.
+    let no_answer = [
+        (headers_of::<proto::SetConnectionStateMessage>(&log), 2),
+        (headers_of::<proto::SendButtonEventMessage>(&log), 2),
+        (headers_of::<proto::GetStateMessage>(&log), 1),
+    ];
+    for (sent, count) in &no_answer {
+        assert_eq!(sent.len(), *count, "{sent:?}");
+        assert!(sent.iter().all(|s| s.identifier.is_none()), "{sent:?}");
+    }
+    let messages = requests.iter().map(Vec::len).sum::<usize>() + 5;
+    assert_eq!(log.headers.len(), messages, "{:?}", log.headers);
+}
+
+/// Two requests at the same time have different identifiers. Each gets its
+/// own answer, also when the device answers the second request first.
+#[tokio::test]
+async fn requests_answered_in_other_order() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    // The device has answered the volume query of the connect.
+    let mut volume = client.volume();
+    let ready = volume.wait_for(|v| v.level.is_some());
+    tokio::time::timeout(WAIT_LIMIT, ready)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(volume);
+    let mut messages = client.messages();
+    device.log.lock().unwrap().swap_answers = true;
+    // `biased` polls the first request first, and its first poll queues it.
+    let (own, other) = tokio::join!(
+        biased;
+        own_message::volume(&client, "UID-1"),
+        own_message::volume(&client, "HP-1"),
+    );
+    assert_eq!((own, other), (Some(0.3), Some(0.45)));
+
+    // The answers as the client got them: identifier and volume.
+    let mut answers = Vec::new();
+    tokio::time::timeout(WAIT_LIMIT, async {
+        while answers.len() < 2 {
+            let env = messages.recv().await.unwrap();
+            if env.is::<proto::GetVolumeResultMessage>() {
+                let reply: proto::GetVolumeResultMessage = env.payload().unwrap();
+                answers.push((env.identifier().map(str::to_owned), reply.volume));
+            }
+        }
+    })
+    .await
+    .unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    // The query of the connect, then the two requests.
+    let queries = headers_of::<proto::GetVolumeMessage>(&log);
+    let [_, first, second] = &queries[..] else {
+        panic!("{queries:?}");
+    };
+    assert_request_header(first);
+    assert_request_header(second);
+    assert_ne!(first.identifier, second.identifier);
+    assert_eq!(
+        answers,
+        [
+            (second.identifier.clone(), Some(0.45)),
+            (first.identifier.clone(), Some(0.3))
+        ]
+    );
+}
+
+/// An answer that carries the identifier of the request in lower case is
+/// the answer to that request.
+#[tokio::test]
+async fn lower_case_answer_is_matched() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    device.log.lock().unwrap().lower_case_ids = true;
+    let request = own_message::get_volume("UID-1");
+    let env = client.request(&request).await.unwrap();
+    let reply: proto::GetVolumeResultMessage = env.payload().unwrap();
+    assert_eq!(reply.volume, Some(0.3));
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    let sent = headers_of::<proto::GetVolumeMessage>(&log).pop().unwrap();
+    let id = sent.identifier.unwrap();
+    assert!(is_upper_uuid(&id), "{id}");
+    assert_eq!(env.identifier(), Some(id.to_lowercase().as_str()));
+}
+
+/// A message with an identifier that is not a UUID is no answer to a
+/// waiting request. The receivers of `messages` get it.
+#[tokio::test]
+async fn identifier_that_is_no_uuid_reaches_no_request() {
+    let device = start_device().await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let mut options = options();
+    options.connect_timeout = Some(WAIT_LIMIT);
+    // Short, so the request without an answer ends soon.
+    options.timeout = Duration::from_millis(300);
+    let client = Client::connect(addr, &credentials(), &options)
+        .await
+        .unwrap();
+    device.log.lock().unwrap().no_queue_answer = true;
+    let mut messages = client.messages();
+    // `biased` polls the request first, and its first poll queues it. So
+    // the request waits when the message with the identifier "7" comes.
+    let request = client.refresh();
+    let message = async {
+        let out = mrp(&proto::SendCommandResultMessage::default(), Some("7"), 0);
+        device.log.lock().unwrap().push_now = Some(out);
+        tokio::time::timeout(WAIT_LIMIT, async {
+            loop {
+                let env = messages.recv().await.unwrap();
+                if env.identifier() == Some("7") {
+                    break env;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let (result, env) = tokio::join!(biased; request, message);
+    let err = result.unwrap_err();
+    assert!(matches!(err, Error::NoAnswer(_)), "{err}");
+    assert!(env.is::<proto::SendCommandResultMessage>());
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
+/// A command carries a new `commandID`, the `sendOptions` field with the
+/// value 0 and the options of its value, and no `senderID`.
+#[tokio::test]
+async fn command_carries_command_id_and_send_options() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    client.command(Command::Play).await.unwrap();
+    client.command(Command::Play).await.unwrap();
+    client.seek(30.0).await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    assert_eq!(
+        log.commands,
+        [
+            Command::Play as i32,
+            Command::Play as i32,
+            Command::SeekToPlaybackPosition as i32
+        ]
+    );
+    let options = log.command_messages.iter().map(|c| c.options.clone());
+    let options: Vec<proto::CommandOptions> = options.map(Option::unwrap).collect();
+    for o in &options {
+        let command_id = o.command_id.as_deref().unwrap();
+        assert!(is_upper_uuid(command_id), "{command_id}");
+        // The field is sent, with the value 0.
+        assert_eq!(o.send_options, Some(0));
+        assert_eq!(o.sender_id, None);
+    }
+    assert_ne!(options[0].command_id, options[1].command_id);
+    assert_ne!(options[1].command_id, options[2].command_id);
+    // No other option is set, apart from the position of the seek.
+    let rest = |o: &proto::CommandOptions| proto::CommandOptions {
+        command_id: None,
+        send_options: None,
+        ..o.clone()
+    };
+    assert_eq!(rest(&options[0]), proto::CommandOptions::default());
+    let position = proto::CommandOptions {
+        playback_position: Some(30.0),
+        ..Default::default()
+    };
+    assert_eq!(rest(&options[2]), position);
+}
+
+/// With an active app, a command carries the player path: the origin with
+/// the name of the device, the client and the player as the device named
+/// them. The origin identifier is the same for the connection.
+#[tokio::test]
+async fn command_names_the_active_player() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    wait_app(&client, "com.apple.TVMusic").await;
+    client.command(Command::Play).await.unwrap();
+    client.command(Command::Pause).await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let [play, pause] = &log.command_messages[..] else {
+        panic!("{:?}", log.command_messages);
+    };
+    let identifier = assert_music_path(play.player_path.as_ref());
+    assert_eq!(assert_music_path(pause.player_path.as_ref()), identifier);
+}
+
+/// Without an active app, a command has no player path. It still has its
+/// options.
+#[tokio::test]
+async fn command_without_app_has_no_player_path() {
+    let device = start_device().await;
+    device.log.lock().unwrap().idle = true;
+    let client = connect_to(&device).await;
+    client.command(Command::Play).await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let [play] = &log.command_messages[..] else {
+        panic!("{:?}", log.command_messages);
+    };
+    assert_eq!(play.command, Some(Command::Play as i32));
+    assert_eq!(play.player_path, None);
+    assert_eq!(play.options.as_ref().unwrap().send_options, Some(0));
+}
+
+/// When the device named an app and sent its state without a player, the
+/// player path has an origin and a client, and no player part.
+#[tokio::test]
+async fn command_without_named_player_has_no_player_part() {
+    let device = start_device().await;
+    device.log.lock().unwrap().no_player = true;
+    let client = connect_to(&device).await;
+    wait_app(&client, "com.apple.TVMusic").await;
+    client.command(Command::Pause).await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let path = log.command_messages[0].player_path.as_ref().unwrap();
+    assert_origin(path.origin.as_ref());
+    assert_eq!(path.client, Some(kept_music_client()));
+    assert_eq!(path.player, None);
+}
+
+/// After the device names another app and the now playing value shows it,
+/// the next command carries the client of that app, with the same origin.
+#[tokio::test]
+async fn command_names_the_new_app() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    wait_app(&client, "com.apple.TVMusic").await;
+    client.command(Command::Play).await.unwrap();
+    push(&client, &device.log, second_app()).await;
+    wait_app(&client, "com.example.Video").await;
+    client.command(Command::Play).await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let [first, second] = &log.command_messages[..] else {
+        panic!("{:?}", log.command_messages);
+    };
+    let identifier = assert_music_path(first.player_path.as_ref());
+    let path = second.player_path.as_ref().unwrap();
+    assert_eq!(assert_origin(path.origin.as_ref()), identifier);
+    assert_eq!(path.client, Some(video_client()));
+    // The device named no player of the new app.
+    assert_eq!(path.player, None);
+}
+
+/// After a second device info with another name, the origin of the player
+/// path still has the name of the device info of the connect.
+#[tokio::test]
+async fn origin_keeps_name_of_first_device_info() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    wait_app(&client, "com.apple.TVMusic").await;
+    let mut messages = client.messages();
+    let info = proto::DeviceInfoMessage {
+        name: "Other TV".into(),
+        device_uid: Some("UID-1".into()),
+        ..Default::default()
+    };
+    push_device_info(&client, &device.log, &mut messages, &info).await;
+    // A new active app, so the client builds a new path.
+    push(&client, &device.log, second_app()).await;
+    wait_app(&client, "com.example.Video").await;
+    client.command(Command::Play).await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let path = log.command_messages[0].player_path.as_ref().unwrap();
+    assert_eq!(path.client, Some(video_client()));
+    // Checks the name "Fake TV" of the origin.
+    assert_origin(path.origin.as_ref());
+}
+
+/// A device name of 13 000 bytes makes the player path longer than its
+/// limit. With an active app, a command and the queue requests then carry
+/// no player path.
+#[tokio::test]
+async fn long_device_name_gives_no_player_path() {
+    let device = start_device().await;
+    device.log.lock().unwrap().name = Some("n".repeat(13_000));
+    let client = connect_to(&device).await;
+    assert_eq!(client.device_info().name.len(), 13_000);
+    wait_app(&client, "com.apple.TVMusic").await;
+    client.command(Command::Pause).await.unwrap();
+    client.refresh().await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let [pause] = &log.command_messages[..] else {
+        panic!("{:?}", log.command_messages);
+    };
+    assert_eq!(pause.command, Some(Command::Pause as i32));
+    assert_eq!(pause.player_path, None);
+    // The details request of the task, then the item request of `refresh`.
+    let [(_, details), (_, item)] = &log.queue_requests[..] else {
+        panic!("{:?}", log.queue_requests);
+    };
+    assert_eq!(details.include_sections, Some(true));
+    assert_eq!(details.player_path, None);
+    assert_eq!((item.length, item.include_sections), (Some(1), None));
+    assert_queue_request_fields(item);
+    assert_eq!(item.player_path, None);
+}
+
+/// A command message that the caller sends with `request` or `send` is sent
+/// as given: without options and without a player path, also with an active
+/// app.
+#[tokio::test]
+async fn own_command_message_is_sent_as_given() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    wait_app(&client, "com.apple.TVMusic").await;
+    let msg = proto::SendCommandMessage {
+        command: Some(Command::Play as i32),
+        options: None,
+        player_path: None,
+    };
+    client.request(&msg).await.unwrap();
+    client.send(&msg).await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    assert_eq!(
+        device.log.lock().unwrap().command_messages,
+        [msg.clone(), msg]
+    );
+}
+
+/// A command on a closed connection fails with `Closed` and sends nothing.
+#[tokio::test]
+async fn command_on_closed_connection_sends_nothing() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    let err = client.command(Command::Play).await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    assert!(err.is_not_sent());
+    let log = device.log.lock().unwrap();
+    assert_eq!(log.commands, []);
+    assert_eq!(headers_of::<proto::SendCommandMessage>(&log), []);
+}
+
+/// The item request for a paused app in the background carries the request
+/// fields and the player path of that app. Its answer fills the now playing
+/// value.
+#[tokio::test]
+async fn item_request_names_the_paused_app() {
+    let device = start_device().await;
+    device.log.lock().unwrap().no_item = NoItem::State;
+    let client = connect_to(&device).await;
+    let mut np = client.now_playing();
+    let item = np.wait_for(|n| n.duration.is_some() && n.chapters.len() == 4);
+    tokio::time::timeout(WAIT_LIMIT, item)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(np.borrow().state, Some(PlaybackState::Paused));
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let items = log.queue_requests.iter();
+    let items: Vec<_> = items.filter(|(_, r)| r.length == Some(1)).collect();
+    let [(id, item)] = &items[..] else {
+        panic!("{:?}", log.queue_requests);
+    };
+    assert_eq!(item.artwork_width, None);
+    assert_queue_request_fields(item);
+    assert_music_path(item.player_path.as_ref());
+    // The `requestID` is not the request identifier of the message.
+    assert!(is_upper_uuid(id.as_deref().unwrap()), "{id:?}");
+    assert_ne!(*id, item.request_id);
+}
+
+/// The details request after an item change carries the request fields and
+/// the player path.
+#[tokio::test]
+async fn details_request_carries_request_fields() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    let details = |l: &Log| {
+        let details = l.queue_requests.iter();
+        let details = details.filter(|(_, r)| r.include_sections == Some(true));
+        details.map(|(_, r)| r.clone()).collect::<Vec<_>>()
+    };
+    // The details of the item at connect.
+    device.log.wait(|l| details(l).len() == 1).await;
+    // The answers would bring the item of the connect back.
+    device.log.lock().unwrap().no_queue_answer = true;
+    let item = proto::ContentItem {
+        identifier: Some("video-2".into()),
+        ..Default::default()
+    };
+    let state = proto::SetStateMessage {
+        player_path: Some(music_path()),
+        playback_queue: Some(proto::PlaybackQueue {
+            location: Some(0),
+            content_items: vec![item],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    push(&client, &device.log, mrp(&state, None, 0)).await;
+    device.log.wait(|l| details(l).len() == 2).await;
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let details = details(&device.log.lock().unwrap());
+    for request in &details {
+        assert_eq!(request.length, Some(10));
+        assert_queue_request_fields(request);
+        assert_music_path(request.player_path.as_ref());
+    }
+    assert_ne!(details[0].request_id, details[1].request_id);
+}
+
+/// The image request of `artwork` carries the request fields, the player
+/// path and the image size.
+#[tokio::test]
+async fn artwork_request_carries_request_fields() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    wait_app(&client, "com.apple.TVMusic").await;
+    let art = client.artwork(300, 0).await.unwrap().unwrap();
+    assert_eq!(art.width, Some(300));
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let images = log.queue_requests.iter();
+    let images: Vec<_> = images.filter(|(_, r)| r.artwork_width.is_some()).collect();
+    let [(_, image)] = &images[..] else {
+        panic!("{:?}", log.queue_requests);
+    };
+    // The height -1 keeps the aspect ratio.
+    assert_eq!(
+        (image.artwork_width, image.artwork_height),
+        (Some(300.0), Some(-1.0))
+    );
+    assert_queue_request_fields(image);
+    assert_music_path(image.player_path.as_ref());
+}
+
+/// Each `refresh` sends an item request with a new `requestID`, the request
+/// fields and the player path.
+#[tokio::test]
+async fn refresh_requests_have_new_request_ids() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    wait_app(&client, "com.apple.TVMusic").await;
+    client.refresh().await.unwrap();
+    client.refresh().await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let items = log.queue_requests.iter();
+    let items: Vec<_> = items.filter(|(_, r)| r.length == Some(1)).collect();
+    let [(_, first), (_, second)] = &items[..] else {
+        panic!("{:?}", log.queue_requests);
+    };
+    for item in [first, second] {
+        assert_queue_request_fields(item);
+        assert_music_path(item.player_path.as_ref());
+    }
+    assert_ne!(first.request_id, second.request_id);
+}
+
+/// Without an active app, the item request of `refresh` has a `requestID`
+/// and no player path.
+#[tokio::test]
+async fn refresh_without_app_has_no_player_path() {
+    let device = start_device().await;
+    device.log.lock().unwrap().idle = true;
+    let client = connect_to(&device).await;
+    client.refresh().await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let [(_, item)] = &log.queue_requests[..] else {
+        panic!("{:?}", log.queue_requests);
+    };
+    assert_eq!(item.length, Some(1));
+    assert_queue_request_fields(item);
+    assert_eq!(item.player_path, None);
+}
+
+/// The set volume and mute messages carry a request identifier and no
+/// `details`.
+#[tokio::test]
+async fn volume_messages_carry_identifiers() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    client.set_volume(0.4).await.unwrap();
+    client.set_muted(true).await.unwrap();
+    client.set_output_volume("HP-1", 0.6).await.unwrap();
+    client.close().await.unwrap();
+    // The device counts each close after the end of its stream, so it has
+    // handled the three messages.
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let volume = headers_of::<proto::SetVolumeMessage>(&log);
+    let mute = headers_of::<proto::SetVolumeMutedMessage>(&log);
+    assert_eq!((volume.len(), mute.len()), (2, 1));
+    for sent in volume.iter().chain(&mute) {
+        assert_request_header(sent);
+    }
+    let set_volume = |volume, uid: &str| proto::SetVolumeMessage {
+        volume: Some(volume),
+        output_device_uid: Some(uid.into()),
+        details: None,
+    };
+    assert_eq!(
+        log.volume_messages,
+        [set_volume(0.4, "UID-1"), set_volume(0.6, "HP-1")]
+    );
+    let muted = proto::SetVolumeMutedMessage {
+        is_muted: Some(true),
+        output_device_uid: Some("UID-1".into()),
+        details: None,
+    };
+    assert_eq!(log.mute_messages, [muted]);
+}
+
+/// Waits for the next message of type `P` that `messages` gets.
+async fn next_message<P: Payload>(
+    messages: &mut tokio::sync::broadcast::Receiver<Envelope>,
+) -> Envelope {
+    tokio::time::timeout(WAIT_LIMIT, async {
+        loop {
+            let env = messages.recv().await.unwrap();
+            if env.is::<P>() {
+                break env;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// `set_volume` does not wait for the answer of the device. The answer
+/// goes to the receivers of `messages`.
+#[tokio::test]
+async fn volume_answer_goes_to_messages() {
+    let device = start_device().await;
+    device.log.lock().unwrap().volume_answer = VolumeAnswer::Success;
+    let client = connect_to(&device).await;
+    let mut messages = client.messages();
+    client.set_volume(0.4).await.unwrap();
+    // The call has returned. The device sends only the answer with this
+    // type.
+    let answer = next_message::<proto::SetVolumeMessage>(&mut messages).await;
+    assert_eq!(answer.error_code(), 0);
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    let sent = headers_of::<proto::SetVolumeMessage>(&log);
+    let [sent] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_request_header(sent);
+    assert_eq!(answer.identifier(), sent.identifier.as_deref());
+}
+
+/// An error answer to `set_output_volume` is not returned by the call and
+/// does not close the connection.
+#[tokio::test]
+async fn volume_error_answer_keeps_connection() {
+    let device = start_device().await;
+    device.log.lock().unwrap().volume_answer = VolumeAnswer::Error(6);
+    let client = connect_to(&device).await;
+    let mut messages = client.messages();
+    client.set_output_volume("HP-1", 0.4).await.unwrap();
+    let answer = next_message::<proto::SetVolumeMessage>(&mut messages).await;
+    assert_eq!(answer.error_code(), 6);
+    assert!(client.is_connected());
+    // A later request gets its answer.
+    assert_eq!(own_message::volume(&client, "UID-1").await, Some(0.3));
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    let sent = headers_of::<proto::SetVolumeMessage>(&log);
+    let [sent] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(answer.identifier(), sent.identifier.as_deref());
+}
+
+/// When the device does not answer a mute or set volume message, the call
+/// returns `Ok` at once, and a later request works. On a closed connection
+/// the calls fail with `Closed`.
+#[tokio::test]
+async fn volume_calls_do_not_wait_for_an_answer() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    // Own limit: polls the call once. It does not wait for an answer.
+    let muted = tokio::time::timeout(Duration::ZERO, client.set_muted(true)).await;
+    assert!(matches!(muted, Ok(Ok(()))), "{muted:?}");
+    // Own limit: polls the call once. It does not wait for an answer.
+    let set = tokio::time::timeout(Duration::ZERO, client.set_volume(0.4)).await;
+    assert!(matches!(set, Ok(Ok(()))), "{set:?}");
+    assert_eq!(own_message::volume(&client, "UID-1").await, Some(0.3));
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    {
+        let log = device.log.lock().unwrap();
+        assert_eq!(log.mute_messages.len(), 1);
+        assert_eq!(log.volume, Some(0.4));
+    }
+    for result in [
+        client.set_volume(0.5).await,
+        client.set_muted(false).await,
+        client.set_output_volume("HP-1", 0.5).await,
+    ] {
+        let err = result.unwrap_err();
+        assert!(matches!(err, Error::Closed), "{err}");
+    }
+}
+
+/// Fails unless the fake device got the `Disconnected` state one time, as
+/// its last message on the data stream and before TEARDOWN: with a unique
+/// identifier, no request identifier, the state 3 and no other field.
+fn assert_disconnected_before_teardown(log: &Log) {
+    assert!(log.teardown);
+    let [connected, disconnected] = &log.connection_states[..] else {
+        panic!("{:?}", log.connection_states);
+    };
+    assert_eq!(connected.payload, CONNECTED);
+    assert_eq!(disconnected.payload, DISCONNECTED);
+    assert!(!disconnected.after_teardown);
+    assert_eq!(disconnected.identifier, None);
+    let unique = disconnected.unique_identifier.as_deref().unwrap();
+    assert!(is_upper_uuid(unique), "{unique}");
+    let last = log.headers.last().unwrap();
+    assert_eq!(last.kind, proto::SetConnectionStateMessage::TYPE);
+    assert_eq!(last.unique_identifier, disconnected.unique_identifier);
+}
+
+/// `close` after a button press: the device gets the button events, then
+/// the `Disconnected` state, then TEARDOWN, and the three connections
+/// close.
+#[tokio::test]
+async fn close_sends_disconnected_before_teardown() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    client.press(Button::Select).await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    // Before the `Disconnected` state, which is the last message.
+    assert_eq!(log.buttons, [(1, 0x89, true), (1, 0x89, false)]);
+    assert_disconnected_before_teardown(&log);
+}
+
+/// The drop of the last clone sends the `Disconnected` state and then
+/// TEARDOWN, as `close` does.
+#[tokio::test]
+async fn drop_sends_disconnected_before_teardown() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    let clone = client.clone();
+    drop(client);
+    clone.press(Button::Select).await.unwrap();
+    drop(clone);
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    assert_eq!(log.buttons, [(1, 0x89, true), (1, 0x89, false)]);
+    assert_disconnected_before_teardown(&log);
+}
+
+/// `close` on two clones at the same time sends the `Disconnected` state
+/// one time.
+#[tokio::test]
+async fn close_on_two_clones_sends_disconnected_once() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    let clone = client.clone();
+    let (first, second) = tokio::join!(client.close(), clone.close());
+    first.unwrap();
+    second.unwrap();
+    device.log.assert_closes(3).await;
+    assert_disconnected_before_teardown(&device.log.lock().unwrap());
+}
+
+/// `close` with a device that does not read returns after the limit of
+/// TEARDOWN and the close. The `Disconnected` state adds no wait.
+#[tokio::test]
+async fn close_returns_when_device_does_not_read() {
+    let device = start_device().await;
+    let log = &device.log;
+    let client = connect_to(&device).await;
+    log.lock().unwrap().stop_reading = true;
+    // The last message that the device reads.
+    client.command(Command::Play).await.unwrap();
+    client.press(Button::Menu).await.unwrap();
+    // Own limit: the close takes about 1 s, the limit of TEARDOWN and the
+    // close, because the device does not close its data connection. This
+    // limit is well above that, and below the write limit of 10 s.
+    let closed = tokio::time::timeout(Duration::from_secs(5), client.close()).await;
+    closed.unwrap().unwrap();
+    assert!(!client.is_connected());
+    // The client closed the data connection at its limit, before the
+    // device closed it. So the device sees no graceful close of it.
+    log.allow_plain_close();
+    log.lock().unwrap().stop_reading = false;
+    log.wait(|l| l.closes.graceful + l.closes.plain >= 3).await;
+    let log = log.lock().unwrap();
+    // Control and events, then data.
+    assert_eq!((log.closes.graceful, log.closes.plain), (2, 1));
+    assert!(log.teardown);
+    // The `Disconnected` state was written with the rest of the outbox.
+    assert_eq!(log.buttons, [(1, 0x86, true), (1, 0x86, false)]);
+    let [_, disconnected] = &log.connection_states[..] else {
+        panic!("{:?}", log.connection_states);
+    };
+    assert_eq!(disconnected.payload, DISCONNECTED);
+}
+
+/// The device info of the connect names the client as iOS does, without an
+/// application bundle version (field 6) and `supportsExtendedMotion`
+/// (field 15). The updates request does not ask for artwork or keyboard
+/// updates, and `GET_KEYBOARD_SESSION` is still sent.
+#[tokio::test]
+async fn connect_sends_device_info_and_updates_request() {
+    let device = start_device().await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let mut options = options();
+    options.unique_identifier = Some("UNIQUE-1".into());
+    let client = Client::connect(addr, &credentials(), &options)
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let info = log.device_info.as_ref().unwrap();
+    assert_eq!(info.application_bundle_version, None);
+    assert_eq!(info.supports_extended_motion, None);
+    let expected = proto::DeviceInfoMessage {
+        unique_identifier: Some("UNIQUE-1".into()),
+        name: options.name.clone(),
+        localized_model_name: Some("iPhone".into()),
+        system_build_version: Some(options.os_build.clone()),
+        application_bundle_identifier: Some("com.apple.mediaremoted".into()),
+        protocol_version: Some(1),
+        last_supported_message_type: Some(139),
+        supports_system_pairing: Some(true),
+        allows_pairing: Some(true),
+        system_media_application: Some("com.apple.Music".into()),
+        supports_acl: Some(true),
+        supports_shared_queue: Some(true),
+        shared_queue_version: Some(3),
+        device_class: Some(proto::device_class::Enum::IPhone as i32),
+        logical_device_count: Some(1),
+        system_podcast_application: Some("com.apple.podcasts".into()),
+        system_books_application: Some("com.apple.iBooks".into()),
+        ..Default::default()
+    };
+    assert_eq!(*info, expected);
+    let updates = proto::ClientUpdatesConfigMessage {
+        now_playing_updates: Some(true),
+        artwork_updates: Some(false),
+        volume_updates: Some(true),
+        keyboard_updates: Some(false),
+        output_device_updates: Some(true),
+        system_endpoint_updates: Some(false),
+        subscribed_player_paths: Vec::new(),
+    };
+    assert_eq!(log.updates, Some(updates));
+    let keyboard = proto::protocol_message::Type::GetKeyboardSessionMessage as i32;
+    let keyboard = log.headers.iter().filter(|sent| sent.kind == keyboard);
+    let keyboard: Vec<&Sent> = keyboard.collect();
+    let [keyboard] = &keyboard[..] else {
+        panic!("{keyboard:?}");
+    };
+    assert_request_header(keyboard);
+}
+
+/// Without artwork updates, an item with an image id still sets
+/// `artwork_id`, and `artwork` returns the image.
+#[tokio::test]
+async fn artwork_id_and_image_without_artwork_updates() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    wait_app(&client, "com.apple.TVMusic").await;
+    assert_eq!(client.now_playing().borrow().artwork_id, None);
+    // The answer to the details request would bring the item of the connect
+    // back, which has no image id.
+    device.log.lock().unwrap().no_queue_answer = true;
+    let item = proto::ContentItem {
+        identifier: Some("video-2".into()),
+        metadata: Some(proto::ContentItemMetadata {
+            artwork_available: Some(true),
+            artwork_identifier: Some("art-1".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let state = proto::SetStateMessage {
+        player_path: Some(music_path()),
+        playback_queue: Some(proto::PlaybackQueue {
+            location: Some(0),
+            content_items: vec![item],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    push(&client, &device.log, mrp(&state, None, 0)).await;
+    let mut np = client.now_playing();
+    let image_id = np.wait_for(|n| n.artwork_id.as_deref() == Some("art-1"));
+    tokio::time::timeout(WAIT_LIMIT, image_id)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(np);
+    device.log.lock().unwrap().no_queue_answer = false;
+    let art = client.artwork(300, 0).await.unwrap().unwrap();
+    assert_eq!(&art.data[..], b"\x89PNG");
+    assert_eq!(art.mime_type.as_deref(), Some("image/png"));
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    let updates = device.log.lock().unwrap().updates.clone().unwrap();
+    assert_eq!(updates.artwork_updates, Some(false));
+}
+
+/// A command allocates the same with and without an active app: the player
+/// path is appended from kept bytes, so it adds no allocation. The counter
+/// is per thread, and it counts only while the command is polled.
+#[tokio::test]
+async fn command_allocations() {
+    use std::future::poll_fn;
+    use std::pin::pin;
+    use std::task::Poll;
+
+    use allocation_counter::measure;
+
+    /// Most allocations of one command: its `commandID` and the channel
+    /// for its answer.
+    const MAX: u64 = 2;
+
+    // Sends `Play` on a new connection, with an active app unless `idle`.
+    // Returns the allocations of the call and the player path that the
+    // device got.
+    let play = async |idle: bool| {
+        let device = start_device().await;
+        device.log.lock().unwrap().idle = idle;
+        let client = connect_to(&device).await;
+        if !idle {
+            wait_app(&client, "com.apple.TVMusic").await;
+        }
+        // The first commands size the outbox and the list of waiting
+        // requests.
+        for _ in 0..3 {
+            client.command(Command::Play).await.unwrap();
+        }
+        let before = device.log.lock().unwrap().command_messages.clone();
+        assert_eq!(before.len(), 3);
+
+        let mut allocations = 0;
+        {
+            let mut command = pin!(client.command(Command::Play));
+            let polled = poll_fn(|cx| {
+                let mut poll = Poll::Pending;
+                let info = measure(|| poll = command.as_mut().poll(cx));
+                allocations += info.count_total;
+                poll
+            });
+            tokio::time::timeout(WAIT_LIMIT, polled)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // The device got one more `Play`, with its own `commandID`.
+        let mut after = device.log.lock().unwrap().command_messages.clone();
+        assert_eq!(after.len(), 4);
+        let sent = after.pop().unwrap();
+        assert_eq!(sent.command, Some(Command::Play as i32));
+        let command_id = |c: &proto::SendCommandMessage| {
+            let options = c.options.as_ref().unwrap();
+            options.command_id.clone().unwrap()
+        };
+        assert!(before.iter().all(|c| command_id(c) != command_id(&sent)));
+        client.close().await.unwrap();
+        device.log.assert_closes(3).await;
+        (allocations, sent.player_path)
+    };
+
+    let (with_app, path) = play(false).await;
+    assert_music_path(path.as_ref());
+    let (without_app, path) = play(true).await;
+    assert_eq!(path, None);
+    assert!(
+        with_app <= MAX && without_app <= MAX,
+        "allocations: {with_app} with an app, {without_app} without"
+    );
+    assert_eq!(with_app, without_app);
 }

@@ -6,8 +6,12 @@
 //!
 //! - [`Envelope`] reads the header fields and keeps the payload encoded.
 //! - [`encode`] writes a length-prefixed message; [`try_encode`] does the same with a size limit.
+//!   [`Header`] gives the request identifier and the unique identifier; [`UuidText`] formats them
+//!   as iOS does.
 //! - [`messages`] builds the messages a remote control sends.
-//! - [`NowPlayingState`] tracks now playing data.
+//! - [`NowPlayingState`] tracks now playing data and the active player.
+//! - [`PlayerPathBytes`] is the encoded path of the active player; [`try_encode_with_path`] appends
+//!   it to a command or a queue request.
 //! - [`artwork`] reads the image of the current item.
 //! - `VoiceEncoder` (feature `opus`) encodes PCM for voice input.
 //! - [`Fields`] shows encoded fields as text, for logs.
@@ -41,13 +45,16 @@ pub mod proto {
 
 pub use artwork::{Artwork, artwork};
 pub use dump::Fields;
-pub use envelope::{Envelope, Frames, encode, encode_type, frames, try_encode};
+pub use envelope::{
+    Envelope, Frames, Header, MAX_PLAYER_PATH_LEN, PathPayload, PlayerPathBytes, UuidText, encode,
+    encode_type, frames, try_encode, try_encode_with_path,
+};
 pub use error::Error;
 pub use player::{
-    Chapter, ChapterJump, DEFAULT_PLAYER, LanguageType, MediaSubType, MediaType, NowPlaying,
-    NowPlayingState, PlaybackState, PlayerRef, QueueItem, SubtitleState, chapter_index, four_cc,
-    language_index, listed, next_chapter_jump, next_chapter_start, position, previous_chapter_jump,
-    previous_chapter_start, same_rate, skip_interval, subtitle_state,
+    ActivePlayer, Chapter, ChapterJump, DEFAULT_PLAYER, LanguageType, MediaSubType, MediaType,
+    NowPlaying, NowPlayingState, PlaybackState, PlayerRef, QueueItem, SubtitleState, chapter_index,
+    four_cc, language_index, listed, next_chapter_jump, next_chapter_start, position,
+    previous_chapter_jump, previous_chapter_start, same_rate, skip_interval, subtitle_state,
 };
 pub use ratv_codec::time::{cocoa_time, system_time};
 #[cfg(feature = "opus")]

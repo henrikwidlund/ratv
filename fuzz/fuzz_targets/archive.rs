@@ -17,7 +17,7 @@ use ratv_mrp::{NowPlayingState, Payload, frames};
 /// Applies `payload` to `state` as one MRP message.
 fn apply<P: Payload>(state: &mut NowPlayingState, payload: &P) {
     let mut out = BytesMut::new();
-    ratv_mrp::encode(payload, None, &mut out);
+    ratv_mrp::encode(payload, ratv_mrp::Header::default(), &mut out);
     for env in frames(out.freeze()) {
         state.apply(&env.unwrap()).unwrap();
     }

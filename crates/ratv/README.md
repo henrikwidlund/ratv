@@ -443,7 +443,10 @@ level `ERROR`. See
   `ptt_flags`) and over MRP. The arrows and Select with `press`, 20 times
   each, with no lost key. `click` of Select, Home, the left arrow and
   PlayPause over Companion, and of `Key::TopMenu` over MRP. `Key::Mute`
-  over Companion and over MRP. `control_center`.
+  over Companion and over MRP. `control_center`. MRP with the messages of
+  the media remote service of iOS: connect, now playing and the commands
+  in the TV app, Music and HBO Max, a paused app in the background, Siri
+  with `send` and with `push_pcm`, close and connect again.
 
 ## Not tested
 
@@ -475,6 +478,26 @@ level `ERROR`. See
 - `AppleTv::play_pause` in the screensaver: while the TV app plays an
   advertisement before a show, the device sends no now playing data, so
   the call only wakes the device and does not resume playback.
+- MRP follows the media remote service of iOS (`mediaremoted`): the
+  device info, the updates request, the identifiers of each message, the
+  options and the player path of a command, the fields of a queue request
+  and the `Disconnected` state at close. The iOS side is known from a read
+  of the code of iOS 27.3.1, not from a capture. The differences that stay:
+  - Fields that iOS sends and ratv does not: `senderID` of a command, the
+    `details` of a volume or mute message, the `label` of a queue request,
+    and the visibility field of the client in a player path.
+  - The client and the player of a player path are the messages that the
+    device sent. ratv merges them: a later message replaces only the
+    fields that it carries. A merged message of more than 4096 bytes is
+    cut to the bundle id and the display name (client) or to the
+    identifier (player).
+  - Messages that only ratv sends: the voice input messages of Siri,
+    `GET_KEYBOARD_SESSION`, `GET_VOLUME_MUTED`, and `GET_VOLUME` and the
+    volume capability query at connect and after a change of the output
+    device.
+  - Values that rest on an assumed code path of iOS: `sendOptions` 0, the
+    origin identifier of a device that is not a companion (four random
+    characters), and a queue request without a caching policy.
 
 ## Notes about apps
 

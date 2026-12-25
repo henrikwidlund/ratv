@@ -16,6 +16,10 @@ use crate::{Envelope, Error};
 /// Player used when a message has no player.
 pub const DEFAULT_PLAYER: &str = "MediaRemote-DefaultPlayer";
 
+/// Largest kept client or player message, in bytes after encoding. A larger
+/// one is cut, see [`NowPlayingState::active_player`].
+const MAX_KEPT_LEN: usize = 4096;
+
 /// Playback state.
 pub type PlaybackState = proto::playback_state::Enum;
 
@@ -93,6 +97,17 @@ pub struct PlayerRef<'a> {
     pub bundle_id: &'a str,
     /// Player id.
     pub player_id: &'a str,
+}
+
+/// The active player of the active app, as the device named it.
+/// Only [`NowPlayingState::active_player`] makes this value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct ActivePlayer<'a> {
+    /// Client message of the app.
+    pub client: &'a NowPlayingClient,
+    /// Player message. `None` if the device named no player.
+    pub player: Option<&'a NowPlayingPlayer>,
 }
 
 /// An item in the playback queue.
@@ -801,9 +816,123 @@ pub const fn same_rate(a: f32, b: f32) -> bool {
     (a - b).abs() < 0.01
 }
 
+/// Replaces `kept` by `new` if `new` is set and differs. True if replaced.
+fn merge<T: Clone + PartialEq>(kept: &mut Option<T>, new: Option<&T>) -> bool {
+    let Some(new) = new else {
+        return false;
+    };
+    match kept {
+        Some(kept) if kept == new => false,
+        // Keeps the buffer of a kept string.
+        Some(kept) => {
+            kept.clone_from(new);
+            true
+        }
+        None => {
+            *kept = Some(new.clone());
+            true
+        }
+    }
+}
+
+/// Replaces the list `kept` by `new` if `new` has an entry and differs.
+/// True if replaced.
+fn merge_list<T: Clone + PartialEq>(kept: &mut Vec<T>, new: &[T]) -> bool {
+    if new.is_empty() || kept == new {
+        return false;
+    }
+    kept.clear();
+    kept.extend_from_slice(new);
+    true
+}
+
+/// Merges a client message of the device into the kept one. True if the
+/// kept message changed.
+///
+/// A field is replaced only when `new` carries it. Not taken, because iOS
+/// does not write them: field 9, a process id of 0 or less and a user id
+/// of 0. Field 5 is not taken, because iOS writes its own number there. A
+/// result of more than [`MAX_KEPT_LEN`] bytes is cut to the bundle id and
+/// the display name.
+fn merge_client(kept: &mut NowPlayingClient, new: &NowPlayingClient) -> bool {
+    let had_more = kept.process_identifier.is_some()
+        || kept.parent_application_bundle_identifier.is_some()
+        || kept.process_user_identifier.is_some()
+        || kept.tint_color.is_some()
+        || !kept.extended_bundle_identifier_hierarchys.is_empty()
+        || kept.icon_url.is_some();
+    let name_changed = merge(&mut kept.display_name, new.display_name.as_ref());
+    let pid = new.process_identifier.as_ref().filter(|&&p| p > 0);
+    let uid = new.process_user_identifier.as_ref().filter(|&&u| u != 0);
+    let mut changed = name_changed;
+    changed |= merge(&mut kept.process_identifier, pid);
+    changed |= merge(
+        &mut kept.parent_application_bundle_identifier,
+        new.parent_application_bundle_identifier.as_ref(),
+    );
+    changed |= merge(&mut kept.process_user_identifier, uid);
+    changed |= merge(&mut kept.tint_color, new.tint_color.as_ref());
+    changed |= merge_list(
+        &mut kept.extended_bundle_identifier_hierarchys,
+        &new.extended_bundle_identifier_hierarchys,
+    );
+    changed |= merge(&mut kept.icon_url, new.icon_url.as_ref());
+    if changed && kept.encoded_len() > MAX_KEPT_LEN {
+        *kept = NowPlayingClient {
+            bundle_identifier: kept.bundle_identifier.take(),
+            display_name: kept.display_name.take(),
+            ..Default::default()
+        };
+        // The cut form differs from the form before the merge only in
+        // these cases.
+        return name_changed || had_more;
+    }
+    changed
+}
+
+/// Merges a player message of the device into the kept one, which has the
+/// same identifier. True if the kept message changed.
+///
+/// A field is replaced only when `new` carries it. Not taken, because iOS
+/// does not write them: field 3 and an audio session type of 0. A result of
+/// more than [`MAX_KEPT_LEN`] bytes is cut to the identifier.
+fn merge_player(kept: &mut NowPlayingPlayer, new: &NowPlayingPlayer) -> bool {
+    let had_more = kept.display_name.is_some()
+        || kept.audio_session_type.is_some()
+        || !kept.mx_session_i_ds.is_empty()
+        || kept.audio_session_id.is_some()
+        || kept.icon_url.is_some();
+    let session_type = new.audio_session_type.as_ref().filter(|&&t| t != 0);
+    let mut changed = merge(&mut kept.display_name, new.display_name.as_ref());
+    changed |= merge(&mut kept.audio_session_type, session_type);
+    changed |= merge_list(&mut kept.mx_session_i_ds, &new.mx_session_i_ds);
+    changed |= merge(&mut kept.audio_session_id, new.audio_session_id.as_ref());
+    changed |= merge(&mut kept.icon_url, new.icon_url.as_ref());
+    if changed && kept.encoded_len() > MAX_KEPT_LEN {
+        *kept = NowPlayingPlayer {
+            identifier: kept.identifier.take(),
+            ..Default::default()
+        };
+        // The cut form differs from the form before the merge only then.
+        return had_more;
+    }
+    changed
+}
+
+/// The next revision number. Each number is given one time, and none is 0.
+const fn next_revision(revisions: &mut u64) -> u64 {
+    *revisions += 1;
+    *revisions
+}
+
 #[derive(Debug)]
 struct Player {
     id: String,
+    /// Merged player message of the device. `None` until the device sends a
+    /// player message with this identifier.
+    message: Option<NowPlayingPlayer>,
+    /// Revision of `message`, 0 without one.
+    revision: u64,
     state: Option<i32>,
     state_timestamp: Option<f64>,
     info: Option<NowPlayingInfo>,
@@ -818,6 +947,8 @@ impl Player {
     const fn new(id: String) -> Self {
         Self {
             id,
+            message: None,
+            revision: 0,
             state: None,
             state_timestamp: None,
             info: None,
@@ -826,6 +957,21 @@ impl Player {
             location: 0,
             additional: None,
         }
+    }
+
+    /// Merges `new`, a player message with the identifier of this player,
+    /// into the kept message. True if the kept message changed.
+    fn keep_message(&mut self, new: &NowPlayingPlayer) -> bool {
+        if let Some(kept) = &mut self.message {
+            return merge_player(kept, new);
+        }
+        let mut kept = NowPlayingPlayer {
+            identifier: Some(self.id.clone()),
+            ..Default::default()
+        };
+        merge_player(&mut kept, new);
+        self.message = Some(kept);
+        true
     }
 
     /// Info plist bytes of the current item.
@@ -998,23 +1144,49 @@ impl Player {
 
 #[derive(Debug)]
 struct Client {
-    bundle_id: String,
-    display_name: Option<String>,
+    /// Merged client message of the device. Always has a bundle id.
+    message: NowPlayingClient,
+    /// Revision of `message`.
+    revision: u64,
     default_commands: Vec<CommandInfo>,
     players: Vec<Player>,
     active_player: Option<String>,
 }
 
 impl Client {
-    fn player_mut(&mut self, player: Option<&NowPlayingPlayer>) -> &mut Player {
-        let id = player
+    fn bundle_id(&self) -> &str {
+        self.message
+            .bundle_identifier
+            .as_deref()
+            .unwrap_or_default()
+    }
+
+    /// The player that `player` names, or the default player. A player
+    /// message with an identifier is merged into the kept message of its
+    /// player, which gets a new revision from `revisions` if the kept
+    /// message changed.
+    fn player_mut(
+        &mut self,
+        player: Option<&NowPlayingPlayer>,
+        revisions: &mut u64,
+    ) -> &mut Player {
+        let named = player.filter(|p| p.identifier.is_some());
+        let id = named
             .and_then(|p| p.identifier.as_deref())
             .unwrap_or(DEFAULT_PLAYER);
-        if let Some(i) = self.players.iter().position(|p| p.id == id) {
-            return &mut self.players[i];
+        let i = if let Some(i) = self.players.iter().position(|p| p.id == id) {
+            i
+        } else {
+            self.players.push(Player::new(id.to_owned()));
+            self.players.len() - 1
+        };
+        let p = &mut self.players[i];
+        if let Some(new) = named
+            && p.keep_message(new)
+        {
+            p.revision = next_revision(revisions);
         }
-        self.players.push(Player::new(id.to_owned()));
-        self.players.last_mut().expect("just pushed")
+        p
     }
 
     fn active(&self) -> Option<&Player> {
@@ -1036,6 +1208,14 @@ pub struct NowPlayingState {
     client_message_seen: bool,
     /// Buffer for merging item updates.
     scratch: Vec<u8>,
+    /// Last revision number given to a kept client or player message.
+    revisions: u64,
+    /// Revisions of the kept messages that [`active_player`](Self::active_player)
+    /// gave at the last change of `version`: the client, then the player.
+    /// 0 stands for no message.
+    active_revisions: (u64, u64),
+    /// See [`active_player_version`](Self::active_player_version).
+    version: u64,
 }
 
 impl NowPlayingState {
@@ -1066,8 +1246,8 @@ impl NowPlayingState {
             self.scratch = scratch;
         } else if env.is::<SetNowPlayingClientMessage>() {
             let msg: SetNowPlayingClientMessage = env.payload()?;
-            if let Some(c) = msg.client.as_ref().and_then(|c| self.client_mut(c)) {
-                let id = c.bundle_id.clone();
+            if let Some((c, _)) = msg.client.as_ref().and_then(|c| self.client_mut(c)) {
+                let id = c.bundle_id().to_owned();
                 self.active_client = Some(id);
                 self.client_message_seen = true;
             }
@@ -1094,19 +1274,33 @@ impl NowPlayingState {
         } else {
             return Ok(false);
         }
+        self.update_version();
         Ok(true)
+    }
+
+    /// Counts `version` up if the result of
+    /// [`active_player`](Self::active_player) changed.
+    fn update_version(&mut self) {
+        let revisions = self.active_client().map_or((0, 0), |c| {
+            let player = c.active().map_or(0, |p| p.revision);
+            (c.revision, player)
+        });
+        if revisions != self.active_revisions {
+            self.active_revisions = revisions;
+            self.version += 1;
+        }
     }
 
     fn set_active_player(&mut self, msg: &SetNowPlayingPlayerMessage) {
         let client_message_seen = self.client_message_seen;
         if let Some(path) = &msg.player_path
-            && let Some(c) = path.client.as_ref().and_then(|c| self.client_mut(c))
+            && let Some((c, revisions)) = path.client.as_ref().and_then(|c| self.client_mut(c))
         {
-            let id = c.player_mut(path.player.as_ref()).id.clone();
+            let id = c.player_mut(path.player.as_ref(), revisions).id.clone();
             c.active_player = Some(id);
             // tvOS 27.2.1 does not always send `SetNowPlayingClientMessage`.
             if !client_message_seen {
-                let bundle_id = c.bundle_id.clone();
+                let bundle_id = c.bundle_id().to_owned();
                 self.active_client = Some(bundle_id);
             }
         }
@@ -1114,7 +1308,7 @@ impl NowPlayingState {
 
     fn remove_client(&mut self, msg: RemoveClientMessage) {
         if let Some(id) = msg.client.and_then(|c| c.bundle_identifier) {
-            self.clients.retain(|c| c.bundle_id != id);
+            self.clients.retain(|c| c.bundle_id() != id);
             if self.active_client.as_deref() == Some(&id) {
                 self.active_client = None;
             }
@@ -1131,7 +1325,7 @@ impl NowPlayingState {
             .as_ref()
             .and_then(|c| c.bundle_identifier.as_deref());
         if let (Some(bundle), Some(id)) = (bundle, id)
-            && let Some(c) = self.clients.iter_mut().find(|c| c.bundle_id == bundle)
+            && let Some(c) = self.clients.iter_mut().find(|c| c.bundle_id() == bundle)
         {
             c.players.retain(|p| p.id != id);
             if c.active_player.as_deref() == Some(id) {
@@ -1142,7 +1336,7 @@ impl NowPlayingState {
 
     fn set_default_commands(&mut self, msg: SetDefaultSupportedCommandsMessage) {
         if let Some(path) = &msg.player_path
-            && let Some(c) = path.client.as_ref().and_then(|c| self.client_mut(c))
+            && let Some((c, _)) = path.client.as_ref().and_then(|c| self.client_mut(c))
         {
             let mut commands = msg
                 .supported_commands
@@ -1156,6 +1350,36 @@ impl NowPlayingState {
     #[must_use]
     pub fn active_app(&self) -> Option<&str> {
         self.active_client.as_deref()
+    }
+
+    /// The active app and its active player, as the device named them.
+    /// `None` without an active app.
+    ///
+    /// Each value is the merge of the client or player messages that the
+    /// device sent for it: a later message replaces a kept field only when
+    /// it carries that field, and a repeated field only when it has an
+    /// entry. A kept message holds only what iOS writes into a player path:
+    /// a client has no fields 5 and 9, no process id of 0 or less and no
+    /// user id of 0; a player has no field 3 and no audio session type 0.
+    /// A player message without an identifier is not kept. A kept message
+    /// of more than 4096 bytes after encoding is cut: a client to its bundle
+    /// id and display name, a player to its identifier.
+    #[must_use]
+    pub fn active_player(&self) -> Option<ActivePlayer<'_>> {
+        let client = self.active_client()?;
+        Some(ActivePlayer {
+            client: &client.message,
+            player: client.active().and_then(|p| p.message.as_ref()),
+        })
+    }
+
+    /// A number that changes when the result of
+    /// [`active_player`](Self::active_player) changes: another active app,
+    /// another active player, or a changed field of one of the two kept
+    /// messages. A message that changes none of them leaves it as it is.
+    #[must_use]
+    pub const fn active_player_version(&self) -> u64 {
+        self.version
     }
 
     /// Id of the current item. Request details with
@@ -1182,7 +1406,7 @@ impl NowPlayingState {
         let client = self.active_client()?;
         let player = client.active()?;
         (player.state.is_some() && player.item().is_none()).then_some(PlayerRef {
-            bundle_id: &client.bundle_id,
+            bundle_id: client.bundle_id(),
             player_id: &player.id,
         })
     }
@@ -1194,8 +1418,8 @@ impl NowPlayingState {
             return NowPlaying::default();
         };
         let mut np = NowPlaying {
-            app: Some(client.bundle_id.clone()),
-            app_name: client.display_name.clone(),
+            app: client.message.bundle_identifier.clone(),
+            app_name: client.message.display_name.clone(),
             ..NowPlaying::default()
         };
         let Some(player) = client.active() else {
@@ -1294,17 +1518,23 @@ impl NowPlayingState {
 
     fn active_client(&self) -> Option<&Client> {
         let id = self.active_client.as_deref()?;
-        self.clients.iter().find(|c| c.bundle_id == id)
+        self.clients.iter().find(|c| c.bundle_id() == id)
     }
 
-    fn client_mut(&mut self, client: &NowPlayingClient) -> Option<&mut Client> {
+    /// The client with the bundle id of `client`, made if it is new, and
+    /// the revision counter for [`Client::player_mut`]. Merges `client`
+    /// into the kept message. `None` without a bundle id.
+    fn client_mut(&mut self, client: &NowPlayingClient) -> Option<(&mut Client, &mut u64)> {
         let id = client.bundle_identifier.as_deref()?;
-        let i = if let Some(i) = self.clients.iter().position(|c| c.bundle_id == id) {
+        let i = if let Some(i) = self.clients.iter().position(|c| c.bundle_id() == id) {
             i
         } else {
             self.clients.push(Client {
-                bundle_id: id.to_owned(),
-                display_name: None,
+                message: NowPlayingClient {
+                    bundle_identifier: Some(id.to_owned()),
+                    ..Default::default()
+                },
+                revision: next_revision(&mut self.revisions),
                 default_commands: Vec::new(),
                 players: Vec::new(),
                 active_player: None,
@@ -1312,23 +1542,23 @@ impl NowPlayingState {
             self.clients.len() - 1
         };
         let c = &mut self.clients[i];
-        if client.display_name.is_some() {
-            c.display_name.clone_from(&client.display_name);
+        if merge_client(&mut c.message, client) {
+            c.revision = next_revision(&mut self.revisions);
         }
-        Some(c)
+        Some((c, &mut self.revisions))
     }
 
     fn active_player_mut(&mut self) -> Option<&mut Player> {
         let id = self.active_client.as_deref()?;
-        let client = self.clients.iter_mut().find(|c| c.bundle_id == id)?;
+        let client = self.clients.iter_mut().find(|c| c.bundle_id() == id)?;
         let player = client.active_player.as_deref().unwrap_or(DEFAULT_PLAYER);
         client.players.iter_mut().find(|p| p.id == player)
     }
 
     fn player_mut(&mut self, path: Option<&PlayerPath>) -> Option<&mut Player> {
         let path = path?;
-        let client = self.client_mut(path.client.as_ref()?)?;
-        Some(client.player_mut(path.player.as_ref()))
+        let (client, revisions) = self.client_mut(path.client.as_ref()?)?;
+        Some(client.player_mut(path.player.as_ref(), revisions))
     }
 }
 
@@ -3470,5 +3700,409 @@ mod tests {
             !s.apply(&env(&proto::SetConnectionStateMessage::default()))
                 .unwrap()
         );
+    }
+
+    fn thin_client(bundle: &str) -> NowPlayingClient {
+        NowPlayingClient {
+            bundle_identifier: Some(bundle.into()),
+            ..Default::default()
+        }
+    }
+
+    fn full_client() -> NowPlayingClient {
+        NowPlayingClient {
+            process_identifier: Some(42),
+            bundle_identifier: Some("app".into()),
+            tint_color: Some(proto::Color {
+                red: Some(0.5),
+                green: Some(0.25),
+                blue: Some(1.0),
+                alpha: Some(1.0),
+            }),
+            display_name: Some("App".into()),
+            icon_url: Some("https://example.com/icon.png".into()),
+            ..Default::default()
+        }
+    }
+
+    fn named_player(id: &str) -> NowPlayingPlayer {
+        NowPlayingPlayer {
+            identifier: Some(id.into()),
+            ..Default::default()
+        }
+    }
+
+    fn keep_client(s: &mut NowPlayingState, client: NowPlayingClient) {
+        let msg = SetNowPlayingClientMessage {
+            client: Some(client),
+        };
+        assert!(s.apply(&env(&msg)).unwrap());
+    }
+
+    fn keep_player(s: &mut NowPlayingState, client: NowPlayingClient, player: NowPlayingPlayer) {
+        let msg = SetNowPlayingPlayerMessage {
+            player_path: Some(PlayerPath {
+                client: Some(client),
+                player: Some(player),
+                ..Default::default()
+            }),
+        };
+        assert!(s.apply(&env(&msg)).unwrap());
+    }
+
+    /// A state message with the state Playing for this path.
+    fn keep_state(
+        s: &mut NowPlayingState,
+        client: NowPlayingClient,
+        player: Option<NowPlayingPlayer>,
+    ) {
+        let msg = SetStateMessage {
+            player_path: Some(PlayerPath {
+                client: Some(client),
+                player,
+                ..Default::default()
+            }),
+            playback_state: Some(PlaybackState::Playing as i32),
+            ..Default::default()
+        };
+        assert!(s.apply(&env(&msg)).unwrap());
+    }
+
+    /// The kept client and player messages of the active player.
+    fn kept(s: &NowPlayingState) -> (NowPlayingClient, Option<NowPlayingPlayer>) {
+        let active = s.active_player().unwrap();
+        (active.client.clone(), active.player.cloned())
+    }
+
+    #[test]
+    fn active_player_gives_the_kept_messages() {
+        let mut s = NowPlayingState::new();
+        assert_eq!(s.active_player(), None);
+        // A state for an app that is not active.
+        keep_state(&mut s, thin_client("other"), None);
+        assert_eq!(s.active_player(), None);
+
+        keep_client(&mut s, full_client());
+        assert_eq!(kept(&s), (full_client(), None));
+        // A state whose path has no player: the client and no player.
+        keep_state(&mut s, thin_client("app"), None);
+        assert_eq!(kept(&s), (full_client(), None));
+
+        keep_player(&mut s, thin_client("app"), named_player("player-1"));
+        assert_eq!(kept(&s), (full_client(), Some(named_player("player-1"))));
+
+        // It follows a change of the active app.
+        keep_client(&mut s, thin_client("other"));
+        assert_eq!(kept(&s), (thin_client("other"), None));
+        keep_client(&mut s, thin_client("app"));
+        assert_eq!(kept(&s), (full_client(), Some(named_player("player-1"))));
+    }
+
+    #[test]
+    fn kept_client_merges_fields() {
+        let mut s = NowPlayingState::new();
+        keep_client(&mut s, full_client());
+        // A path with only the bundle id keeps all fields.
+        keep_state(&mut s, thin_client("app"), None);
+        assert_eq!(kept(&s).0, full_client());
+        // A new display name replaces only that field.
+        let renamed = NowPlayingClient {
+            display_name: Some("New".into()),
+            ..thin_client("app")
+        };
+        s.apply(&env(&UpdateClientMessage {
+            client: Some(renamed),
+        }))
+        .unwrap();
+        let expected = NowPlayingClient {
+            display_name: Some("New".into()),
+            ..full_client()
+        };
+        assert_eq!(kept(&s).0, expected);
+        assert_eq!(s.now_playing().app_name.as_deref(), Some("New"));
+    }
+
+    #[test]
+    fn kept_repeated_fields_are_replaced_as_a_whole() {
+        let mut s = NowPlayingState::new();
+        let with = |entries: &[&str]| NowPlayingClient {
+            extended_bundle_identifier_hierarchys: entries.iter().map(|&e| e.into()).collect(),
+            ..thin_client("app")
+        };
+        keep_client(&mut s, with(&["a", "b"]));
+        assert_eq!(kept(&s).0, with(&["a", "b"]));
+        keep_client(&mut s, with(&["c"]));
+        assert_eq!(kept(&s).0, with(&["c"]));
+        // A client without entries keeps the list.
+        keep_client(&mut s, thin_client("app"));
+        assert_eq!(kept(&s).0, with(&["c"]));
+
+        let sessions = |ids: &[i64]| NowPlayingPlayer {
+            mx_session_i_ds: ids.to_vec(),
+            ..named_player("player-1")
+        };
+        keep_player(&mut s, thin_client("app"), sessions(&[1, 2]));
+        assert_eq!(kept(&s).1, Some(sessions(&[1, 2])));
+        keep_player(&mut s, thin_client("app"), sessions(&[3]));
+        assert_eq!(kept(&s).1, Some(sessions(&[3])));
+        keep_player(&mut s, thin_client("app"), named_player("player-1"));
+        assert_eq!(kept(&s).1, Some(sessions(&[3])));
+    }
+
+    #[test]
+    fn kept_client_holds_only_what_ios_writes() {
+        let cleared = [
+            NowPlayingClient {
+                process_identifier: Some(0),
+                ..thin_client("app")
+            },
+            NowPlayingClient {
+                process_identifier: Some(-1),
+                ..thin_client("app")
+            },
+            NowPlayingClient {
+                process_user_identifier: Some(0),
+                ..thin_client("app")
+            },
+            NowPlayingClient {
+                now_playing_visibility: Some(1),
+                ..thin_client("app")
+            },
+            NowPlayingClient {
+                is_empty_deprecated: Some(true),
+                ..thin_client("app")
+            },
+        ];
+        for client in cleared {
+            let mut s = NowPlayingState::new();
+            keep_client(&mut s, client.clone());
+            assert_eq!(kept(&s).0, thin_client("app"), "{client:?}");
+        }
+
+        let mut s = NowPlayingState::new();
+        let ids = NowPlayingClient {
+            process_identifier: Some(42),
+            process_user_identifier: Some(501),
+            ..thin_client("app")
+        };
+        keep_client(&mut s, ids.clone());
+        assert_eq!(kept(&s).0, ids);
+        // A later process id of 0 and user id of 0 do not erase them.
+        let version = s.active_player_version();
+        let zero = NowPlayingClient {
+            process_identifier: Some(0),
+            process_user_identifier: Some(0),
+            ..thin_client("app")
+        };
+        keep_client(&mut s, zero);
+        assert_eq!(kept(&s).0, ids);
+        assert_eq!(s.active_player_version(), version);
+    }
+
+    #[test]
+    fn kept_player_holds_only_what_ios_writes() {
+        let mut s = NowPlayingState::new();
+        keep_client(&mut s, thin_client("app"));
+        let default = NowPlayingPlayer {
+            is_default_player: Some(true),
+            audio_session_type: Some(0),
+            ..named_player("player-1")
+        };
+        keep_player(&mut s, thin_client("app"), default);
+        assert_eq!(kept(&s).1, Some(named_player("player-1")));
+        let typed = NowPlayingPlayer {
+            audio_session_type: Some(2),
+            ..named_player("player-1")
+        };
+        keep_player(&mut s, thin_client("app"), typed.clone());
+        assert_eq!(kept(&s).1, Some(typed.clone()));
+        // A later type of 0 does not erase it.
+        let zero = NowPlayingPlayer {
+            audio_session_type: Some(0),
+            ..named_player("player-1")
+        };
+        keep_player(&mut s, thin_client("app"), zero);
+        assert_eq!(kept(&s).1, Some(typed));
+    }
+
+    #[test]
+    fn player_without_identifier_is_not_kept() {
+        let mut s = NowPlayingState::new();
+        keep_client(&mut s, thin_client("app"));
+        let unnamed = NowPlayingPlayer {
+            display_name: Some("Player".into()),
+            ..Default::default()
+        };
+        keep_state(&mut s, thin_client("app"), Some(unnamed));
+        assert_eq!(kept(&s), (thin_client("app"), None));
+        // The state of that player is kept under the default player.
+        assert_eq!(s.now_playing().state, Some(PlaybackState::Playing));
+        assert_eq!(s.clients[0].players[0].id, DEFAULT_PLAYER);
+        assert_eq!(s.clients[0].players[0].message, None);
+    }
+
+    #[test]
+    fn large_kept_messages_are_cut() {
+        let cut = NowPlayingClient {
+            display_name: Some("App".into()),
+            ..thin_client("app")
+        };
+        // One client message of 5000 bytes.
+        let mut s = NowPlayingState::new();
+        let large = NowPlayingClient {
+            icon_url: Some("u".repeat(5000)),
+            ..full_client()
+        };
+        assert!(large.encoded_len() > 5000);
+        keep_client(&mut s, large.clone());
+        assert_eq!(kept(&s).0, cut);
+        // The same message again is cut to the same form: no change.
+        let version = s.active_player_version();
+        keep_client(&mut s, large);
+        assert_eq!(kept(&s).0, cut);
+        assert_eq!(s.active_player_version(), version);
+
+        // Two client messages below the limit that merge to 5000 bytes.
+        let mut s = NowPlayingState::new();
+        let first = NowPlayingClient {
+            icon_url: Some("u".repeat(3000)),
+            ..full_client()
+        };
+        let second = NowPlayingClient {
+            parent_application_bundle_identifier: Some("p".repeat(2000)),
+            ..thin_client("app")
+        };
+        assert!(first.encoded_len() < MAX_KEPT_LEN && second.encoded_len() < MAX_KEPT_LEN);
+        keep_client(&mut s, first.clone());
+        assert_eq!(kept(&s).0, first);
+        let version = s.active_player_version();
+        keep_client(&mut s, second);
+        assert_eq!(kept(&s).0, cut);
+        assert_ne!(s.active_player_version(), version);
+
+        // A message of exactly the limit is kept.
+        let mut s = NowPlayingState::new();
+        let mut exact = thin_client("app");
+        exact.icon_url = Some(String::new());
+        let room = MAX_KEPT_LEN - exact.encoded_len();
+        // The length of the text takes one byte more.
+        exact.icon_url = Some("u".repeat(room - 1));
+        assert_eq!(exact.encoded_len(), MAX_KEPT_LEN);
+        keep_client(&mut s, exact.clone());
+        assert_eq!(kept(&s).0, exact);
+
+        // A player message of 5000 bytes is kept as its identifier.
+        let large = NowPlayingPlayer {
+            display_name: Some("Player".into()),
+            icon_url: Some("u".repeat(5000)),
+            ..named_player("player-1")
+        };
+        keep_player(&mut s, thin_client("app"), large);
+        assert_eq!(kept(&s).1, Some(named_player("player-1")));
+    }
+
+    #[test]
+    fn removed_client_and_player_leave_active_player() {
+        let mut s = NowPlayingState::new();
+        keep_client(&mut s, full_client());
+        keep_player(&mut s, thin_client("app"), named_player("player-1"));
+        assert_eq!(kept(&s).1, Some(named_player("player-1")));
+        let version = s.active_player_version();
+        let rm = RemovePlayerMessage {
+            player_path: Some(PlayerPath {
+                client: Some(thin_client("app")),
+                player: Some(named_player("player-1")),
+                ..Default::default()
+            }),
+        };
+        s.apply(&env(&rm)).unwrap();
+        assert_eq!(kept(&s), (full_client(), None));
+        assert_ne!(s.active_player_version(), version);
+
+        let version = s.active_player_version();
+        let rm = RemoveClientMessage {
+            client: Some(thin_client("app")),
+        };
+        s.apply(&env(&rm)).unwrap();
+        assert_eq!(s.active_player(), None);
+        assert_eq!(s.active_app(), None);
+        assert_ne!(s.active_player_version(), version);
+        // A client with the same bundle id starts without the old fields.
+        keep_client(&mut s, thin_client("app"));
+        assert_eq!(kept(&s), (thin_client("app"), None));
+    }
+
+    #[test]
+    fn active_player_version_follows_the_result() {
+        let mut s = NowPlayingState::new();
+        let start = s.active_player_version();
+        // A message of an app that is not active.
+        keep_state(&mut s, full_client(), Some(named_player("player-1")));
+        assert_eq!(s.active_player_version(), start);
+
+        // A new active app.
+        keep_client(&mut s, thin_client("app"));
+        let app = s.active_player_version();
+        assert_ne!(app, start);
+        // A new active player.
+        keep_player(&mut s, thin_client("app"), named_player("player-1"));
+        let player = s.active_player_version();
+        assert_ne!(player, app);
+
+        // The same client and player again, in each kind of message.
+        keep_client(&mut s, full_client());
+        keep_player(&mut s, full_client(), named_player("player-1"));
+        keep_state(&mut s, full_client(), Some(named_player("player-1")));
+        assert_eq!(s.active_player_version(), player);
+        // A message of an app that is not active, also a new one.
+        keep_state(&mut s, thin_client("other"), Some(named_player("player-2")));
+        let renamed_other = NowPlayingClient {
+            display_name: Some("Other".into()),
+            ..thin_client("other")
+        };
+        keep_state(&mut s, renamed_other, None);
+        assert_eq!(s.active_player_version(), player);
+        // A player of the active app that is not active.
+        keep_state(&mut s, thin_client("app"), Some(named_player("player-2")));
+        assert_eq!(s.active_player_version(), player);
+
+        // A new display name of the active client.
+        let renamed = NowPlayingClient {
+            display_name: Some("New".into()),
+            ..thin_client("app")
+        };
+        keep_state(&mut s, renamed, None);
+        let name = s.active_player_version();
+        assert_ne!(name, player);
+        // A changed field of the active player.
+        let typed = NowPlayingPlayer {
+            audio_session_type: Some(2),
+            ..named_player("player-1")
+        };
+        keep_state(&mut s, thin_client("app"), Some(typed));
+        let field = s.active_player_version();
+        assert_ne!(field, name);
+        // Another active player.
+        keep_player(&mut s, thin_client("app"), named_player("player-2"));
+        let second = s.active_player_version();
+        assert_ne!(second, field);
+
+        // A removed active player.
+        let rm = RemovePlayerMessage {
+            player_path: Some(PlayerPath {
+                client: Some(thin_client("app")),
+                player: Some(named_player("player-2")),
+                ..Default::default()
+            }),
+        };
+        s.apply(&env(&rm)).unwrap();
+        assert_ne!(s.active_player_version(), second);
+        // A message that is no now playing message.
+        let version = s.active_player_version();
+        assert!(
+            !s.apply(&env(&proto::SetConnectionStateMessage::default()))
+                .unwrap()
+        );
+        assert_eq!(s.active_player_version(), version);
     }
 }

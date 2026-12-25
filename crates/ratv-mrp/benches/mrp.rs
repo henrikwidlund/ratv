@@ -10,7 +10,7 @@ use ratv_mrp::proto::{
     CommandInfo, ContentItem, ContentItemMetadata, NowPlayingClient, NowPlayingInfo, PlaybackQueue,
     PlayerPath, SetNowPlayingClientMessage, SetStateMessage, SupportedCommands,
 };
-use ratv_mrp::{NowPlayingState, PlaybackState, encode, frames};
+use ratv_mrp::{Header, NowPlayingState, PlaybackState, encode, frames};
 
 fn path() -> PlayerPath {
     PlayerPath {
@@ -66,7 +66,7 @@ fn set_state() -> SetStateMessage {
 fn mrp(c: &mut Criterion) {
     let msg = set_state();
     let mut out = BytesMut::new();
-    encode(&msg, None, &mut out);
+    encode(&msg, Header::default(), &mut out);
     let bytes = out.clone().freeze();
 
     let mut g = c.benchmark_group("mrp");
@@ -74,7 +74,7 @@ fn mrp(c: &mut Criterion) {
     g.bench_function("encode_set_state", |b| {
         b.iter(|| {
             out.clear();
-            encode(black_box(&msg), None, &mut out);
+            encode(black_box(&msg), Header::default(), &mut out);
         });
     });
     g.bench_function("decode_set_state", |b| {
@@ -89,7 +89,7 @@ fn mrp(c: &mut Criterion) {
         &SetNowPlayingClientMessage {
             client: path().client,
         },
-        None,
+        Header::default(),
         &mut client,
     );
     let client = frames(client.freeze()).next().unwrap().unwrap();

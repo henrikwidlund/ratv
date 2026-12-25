@@ -22,7 +22,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -42,7 +42,10 @@ pub use ratv_mrp::{
     next_chapter_start, position, previous_chapter_jump, previous_chapter_start, proto, same_rate,
     skip_interval, subtitle_state, system_time,
 };
-use ratv_mrp::{NowPlayingState, VolumeState, encode, encode_type, frames, messages, try_encode};
+use ratv_mrp::{
+    Header, NowPlayingState, PathPayload, PlayerPathBytes, UuidText, VolumeState, encode,
+    encode_type, frames, messages, try_encode, try_encode_with_path,
+};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, broadcast, oneshot, watch};
 use tokio::time::Instant;
@@ -352,7 +355,7 @@ impl Drop for Siri {
             tracing::debug!(parent: &self.client.inner.span, "Siri released on drop");
             let _ = self
                 .client
-                .queue(&Button::Siri.event(false), None, None, true);
+                .queue(&Button::Siri.event(false), Answer::None, true);
         }
         let shared = &self.client.inner.shared;
         // Cleared first, so the next Siri never logs the time of this one.
@@ -574,7 +577,6 @@ struct Inner {
     /// Number of times the device started recording voice input.
     recording: watch::Receiver<u32>,
     device: proto::DeviceInfoMessage,
-    next_id: AtomicU32,
     timeout: Duration,
     /// Voice input device id, registered on first use of Siri.
     voice_device: tokio::sync::OnceCell<i32>,
@@ -609,6 +611,11 @@ struct Shared {
     /// Output device UID for volume messages, from the last device info.
     /// Written at connect and by the task, read by clients.
     output_uid: Mutex<Option<String>>,
+    /// Encoded path of the active player, for commands and queue requests.
+    /// `None` without an active app, or when the path is over its size
+    /// limit. Written at connect and by the task, read by clients. Never
+    /// locked together with `outbox`.
+    player_path: Mutex<Option<PlayerPathBytes>>,
 }
 
 #[derive(Default)]
@@ -618,7 +625,7 @@ struct Outbox {
     /// Counts how often the task took the buffer, and tracks removed messages.
     batches: Batches,
     /// Requests that wait for a response, by identifier.
-    pending: Vec<(u32, oneshot::Sender<Envelope>)>,
+    pending: Vec<(RequestId, oneshot::Sender<Envelope>)>,
     /// Set by `close`.
     close: Option<oneshot::Sender<()>>,
     /// Set when the last client is dropped. The task then closes as for `close`.
@@ -666,6 +673,23 @@ impl Shared {
         begin.map(|b| b.elapsed())
     }
 
+    /// The stored path of the active player. A clone shares the bytes. The
+    /// lock is not held after this returns.
+    fn player_path(&self) -> Option<PlayerPathBytes> {
+        self.player_path
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Stores the path of the active player.
+    fn set_player_path(&self, path: Option<PlayerPathBytes>) {
+        *self
+            .player_path
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = path;
+    }
+
     /// Stores the output device UID if it differs from the stored one.
     /// True if it differed.
     fn set_output_uid(&self, uid: Option<&str>) -> bool {
@@ -692,32 +716,106 @@ impl Shared {
 /// Encodes the volume queries for the output device `uid`. The replies
 /// update the volume state.
 fn encode_volume_queries(uid: &str, out: &mut BytesMut) {
-    encode(&messages::get_volume(uid), Some("3"), out);
-    encode(&messages::get_volume_muted(uid), Some("4"), out);
-    encode(
+    encode_new(&messages::get_volume(uid), Some(RequestId::new()), out);
+    encode_new(
+        &messages::get_volume_muted(uid),
+        Some(RequestId::new()),
+        out,
+    );
+    encode_new(
         &messages::get_volume_control_capabilities(uid),
-        Some("5"),
+        Some(RequestId::new()),
         out,
     );
 }
 
-/// Formats a request identifier without allocating.
-fn id_str(mut n: u32, buf: &mut [u8; 10]) -> &str {
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        // A digit, so the cast is exact.
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+/// Identifier of a request: a random UUID. Its text is 36 characters in
+/// upper case, as iOS sends it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RequestId([u8; 16]);
+
+impl RequestId {
+    fn new() -> Self {
+        Self(rng::uuid_bytes())
     }
-    std::str::from_utf8(&buf[i..]).expect("ASCII digits")
+
+    const fn text(self) -> UuidText {
+        UuidText::new(self.0)
+    }
+
+    /// The request identifier of a received message, if it is a UUID. Upper
+    /// and lower case give the same identifier.
+    fn parse(env: &Envelope) -> Option<Self> {
+        env.identifier_uuid().map(Self)
+    }
+}
+
+impl core::fmt::Debug for RequestId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.text().as_str())
+    }
+}
+
+/// A new unique identifier for a message, or a new UUID for a field of a
+/// message: 36 characters in upper case.
+fn new_uuid() -> UuidText {
+    UuidText::new(rng::uuid_bytes())
+}
+
+/// Calls `f` with the header of a message to send: a new unique identifier
+/// and the request identifier `id`.
+fn with_header<T>(id: Option<RequestId>, f: impl FnOnce(Header<'_>) -> T) -> T {
+    let (id, unique) = (id.map(RequestId::text), new_uuid());
+    f(Header {
+        identifier: id.as_ref().map(UuidText::as_str),
+        unique_identifier: Some(unique.as_str()),
+    })
+}
+
+/// Encodes a message with a new unique identifier and the request
+/// identifier `id`.
+fn encode_new<P: Payload>(msg: &P, id: Option<RequestId>, out: &mut BytesMut) {
+    with_header(id, |header| encode(msg, header, out));
+}
+
+/// Like [`encode_new`] for a request, with `path` appended as the player
+/// path.
+fn encode_new_with_path<P: PathPayload>(
+    msg: &P,
+    id: RequestId,
+    path: Option<&PlayerPathBytes>,
+    out: &mut BytesMut,
+) {
+    // Far below any size limit: the message is small and the path is bounded.
+    let _ = with_header(Some(id), |header| {
+        try_encode_with_path(msg, header, path, usize::MAX, out)
+    });
+}
+
+/// Sets `requestID` of a queue request to a new UUID, as iOS does.
+fn with_request_id(
+    mut msg: proto::PlaybackQueueRequestMessage,
+) -> proto::PlaybackQueueRequestMessage {
+    msg.request_id = Some(new_uuid().as_str().to_owned());
+    msg
+}
+
+/// What [`Client::queue`] does about the answer to a message.
+enum Answer {
+    /// The message gets no request identifier.
+    None,
+    /// The message gets a request identifier. Its answer goes only to the
+    /// receivers of [`Client::messages`].
+    Ignored,
+    /// The message gets a request identifier. Its answer goes to this sender.
+    Awaited(oneshot::Sender<Envelope>),
 }
 
 impl Client {
     /// Connects to the AirPlay service at `addr` and starts an MRP session.
+    /// The device info of the client has the values that the media remote
+    /// service of iOS sends, with the name and the identifier from
+    /// `options`.
     /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of zero.
     /// If this future is dropped before it ends, the open connections close at
     /// once, without TEARDOWN.
@@ -765,7 +863,7 @@ impl Client {
             name: &options.name,
             system_build_version: &options.os_build,
         });
-        encode(&info, Some("0"), &mut out);
+        encode_new(&info, Some(RequestId::new()), &mut out);
         conns.stream.send(&out);
         let (np_tx, now_playing) = watch::channel(NowPlaying::default());
         let (volume_tx, volume) = watch::channel(Volume::default());
@@ -796,17 +894,17 @@ impl Client {
 
         // The device ignores CLIENT_UPDATES_CONFIG without an identifier.
         out.clear();
-        encode(&messages::connected(), None, &mut out);
-        encode(
-            &messages::client_updates_config(),
-            Some(UPDATES_ID),
-            &mut out,
-        );
-        encode_type(
-            proto::protocol_message::Type::GetKeyboardSessionMessage,
-            Some("2"),
-            &mut out,
-        );
+        encode_new(&messages::connected(), None, &mut out);
+        let updates = RequestId::new();
+        state.first.updates_id = Some(updates);
+        encode_new(&messages::client_updates_config(), Some(updates), &mut out);
+        with_header(Some(RequestId::new()), |header| {
+            encode_type(
+                proto::protocol_message::Type::GetKeyboardSessionMessage,
+                header,
+                &mut out,
+            );
+        });
         // Initial volume.
         if let Some(uid) = state.volume.output_device_uid() {
             encode_volume_queries(uid, &mut out);
@@ -815,6 +913,9 @@ impl Client {
 
         let (link_tx, link) = Link::new();
         let (messages, _) = broadcast::channel(MESSAGE_CAPACITY);
+        // The origin of the player path has the name of this device info.
+        state.origin = Some((device.name.clone(), rng::origin_identifier()));
+        state.store_path(&shared);
         state.publish();
         tokio::spawn(
             run(conns, shared.clone(), link_tx, messages.clone(), state).instrument(span.clone()),
@@ -828,7 +929,6 @@ impl Client {
             volume,
             recording,
             device,
-            next_id: AtomicU32::new(6),
             voice_device: tokio::sync::OnceCell::new(),
             #[cfg(feature = "companion")]
             connected_at: Instant::now(),
@@ -888,6 +988,9 @@ impl Client {
     /// come up to about 0.5 s later.
     /// An answer without an item clears the item.
     ///
+    /// The request has a new UUID as `requestID` and, if an app is active,
+    /// the player path of the active player.
+    ///
     /// The values are what the device reports. With a paused app in the
     /// background, now playing can keep the paused item while the Home Screen
     /// is in front.
@@ -896,7 +999,8 @@ impl Client {
     /// [`Error::Closed`] or [`Error::NoAnswer`]. An error answer counts as
     /// success, because the device answered.
     pub async fn refresh(&self) -> Result<(), Error> {
-        match self.request(&messages::playback_queue_item()).await {
+        let msg = with_request_id(messages::playback_queue_item());
+        match self.request_with_path(&msg).await {
             Err(err) if err.is_rejected() => Ok(()),
             result => result.map(drop),
         }
@@ -923,6 +1027,11 @@ impl Client {
     /// and [`volume`](Self::volume): they always have the latest value.
     /// The receiver closes when the connection closes.
     ///
+    /// Answers are also received here, for example the answer to
+    /// [`set_volume`](Self::set_volume), which no call waits for. The
+    /// request identifier of an answer is a UUID
+    /// ([`Envelope::identifier_uuid`]).
+    ///
     /// An [`Envelope`] shares memory with the read buffer it came from. Each
     /// `Envelope` you keep, and each unread message (up to 64), keeps that
     /// memory in use. Drop the receiver when you no longer read from it.
@@ -947,19 +1056,40 @@ impl Client {
         self.inner.link.closed().await
     }
 
-    /// Encodes `msg` into the outbox and wakes the background task.
-    /// Registers `reply` for the response to `id`. A `release` skips the
-    /// outbox size limit. A message over 4 MiB after encoding fails with
-    /// [`Error::InvalidArgument`] and is not queued.
+    /// Encodes `msg` into the outbox and wakes the background task. The
+    /// message gets a new unique identifier and, unless `answer` is
+    /// [`Answer::None`], a new request identifier, which is returned. A
+    /// `release` skips the outbox size limit. A message over 4 MiB after
+    /// encoding fails with [`Error::InvalidArgument`] and is not queued.
     fn queue<P: Payload>(
         &self,
         msg: &P,
-        id: Option<u32>,
-        reply: Option<oneshot::Sender<Envelope>>,
+        answer: Answer,
         release: bool,
-    ) -> Result<Queued, Error> {
-        let mut buf = [0; 10];
-        let id_text = id.map(|n| id_str(n, &mut buf));
+    ) -> Result<(Queued, Option<RequestId>), Error> {
+        self.log_during_siri(msg);
+        self.queue_encoded(answer, release, |header, out| {
+            try_encode(msg, header, datastream::MAX_MESSAGE_LEN, out)
+        })
+    }
+
+    /// Like [`queue`](Self::queue), with the path of the active player
+    /// appended as the player path of `msg`.
+    fn queue_with_path<P: PathPayload>(
+        &self,
+        msg: &P,
+        answer: Answer,
+    ) -> Result<(Queued, Option<RequestId>), Error> {
+        self.log_during_siri(msg);
+        // The path lock is released before the outbox lock is taken.
+        let path = self.inner.shared.player_path();
+        self.queue_encoded(answer, false, |header, out| {
+            try_encode_with_path(msg, header, path.as_ref(), datastream::MAX_MESSAGE_LEN, out)
+        })
+    }
+
+    /// Logs a message that is sent while Siri is active.
+    fn log_during_siri<P: Payload>(&self, msg: &P) {
         // Voice packets are logged by `Siri`.
         if P::TYPE != proto::SendVoiceInputMessage::TYPE
             && let Some(elapsed) = self.inner.shared.siri_elapsed()
@@ -967,8 +1097,30 @@ impl Client {
             #[cfg(feature = "sensitive-logs")]
             tracing::debug!(parent: &self.inner.span, kind = P::TYPE, name = type_name(P::TYPE), ?elapsed, fields = %PayloadFields(msg), "sent during Siri");
             #[cfg(not(feature = "sensitive-logs"))]
-            tracing::debug!(parent: &self.inner.span, kind = P::TYPE, name = type_name(P::TYPE), ?elapsed, "sent during Siri");
+            {
+                let _ = msg;
+                tracing::debug!(parent: &self.inner.span, kind = P::TYPE, name = type_name(P::TYPE), ?elapsed, "sent during Siri");
+            }
         }
+    }
+
+    /// The shared part of [`queue`](Self::queue) and
+    /// [`queue_with_path`](Self::queue_with_path). `encode` writes the
+    /// message with the given header into the outbox, or returns its length
+    /// if it is too large.
+    fn queue_encoded(
+        &self,
+        answer: Answer,
+        release: bool,
+        encode: impl FnOnce(Header<'_>, &mut BytesMut) -> Result<(), usize>,
+    ) -> Result<(Queued, Option<RequestId>), Error> {
+        // Both identifiers are made before the outbox is locked.
+        let id = (!matches!(answer, Answer::None)).then(RequestId::new);
+        let (id_text, unique) = (id.map(RequestId::text), new_uuid());
+        let header = Header {
+            identifier: id_text.as_ref().map(UuidText::as_str),
+            unique_identifier: Some(unique.as_str()),
+        };
         let queued = {
             let mut out = self.inner.shared.outbox();
             // Checked while locked: the task clears `pending` after the link closes.
@@ -979,22 +1131,26 @@ impl Client {
             if !release && start > MAX_OUTBOX {
                 return Err(Error::QueueFull);
             }
-            try_encode(msg, id_text, datastream::MAX_MESSAGE_LEN, &mut out.buf)
+            encode(header, &mut out.buf)
                 .map_err(|_| Error::InvalidArgument(Argument::MessageSize))?;
-            if let (Some(id), Some(reply)) = (id, reply) {
+            if let (Some(id), Answer::Awaited(reply)) = (id, answer) {
                 out.pending.retain(|(_, tx)| !tx.is_closed());
                 out.pending.push((id, reply));
             }
             out.batches.queued(start, out.buf.len())
         };
         self.inner.shared.wake.notify_one();
-        Ok(queued)
+        Ok((queued, id))
     }
 
     /// Sends a message and waits for the response with the same identifier.
     /// Device errors are returned as `Err`.
     /// The message types are in [`proto`]. Read the response with
     /// [`Envelope::payload`].
+    ///
+    /// The message gets a new UUID as its request identifier and another as
+    /// its unique identifier. It is sent as given: no command options and
+    /// no player path are added.
     ///
     /// Fails with [`Error::Closed`] if the connection was closed before the
     /// request was sent, with [`Error::QueueFull`] if the outbox is full, and
@@ -1010,15 +1166,33 @@ impl Client {
     /// the request left the outbox; then it may have been sent.
     /// If the returned future is dropped, the request may still be sent.
     pub async fn request<P: Payload>(&self, msg: &P) -> Result<Envelope, Error> {
-        let n = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        tracing::trace!(parent: &self.inner.span, kind = P::TYPE, id = n, "request");
+        self.answer_to(P::TYPE, |answer| self.queue(msg, answer, false))
+            .await
+    }
+
+    /// Like [`request`](Self::request), with the path of the active player
+    /// appended as the player path of `msg`.
+    async fn request_with_path<P: PathPayload>(&self, msg: &P) -> Result<Envelope, Error> {
+        self.answer_to(P::TYPE, |answer| self.queue_with_path(msg, answer))
+            .await
+    }
+
+    /// The shared part of [`request`](Self::request) and
+    /// [`request_with_path`](Self::request_with_path). `queue` queues the
+    /// message of type `kind` with the given answer sender.
+    async fn answer_to(
+        &self,
+        kind: i32,
+        queue: impl FnOnce(Answer) -> Result<(Queued, Option<RequestId>), Error>,
+    ) -> Result<Envelope, Error> {
         let start = std::time::Instant::now();
         let (tx, rx) = oneshot::channel();
-        let queued = self.queue(msg, Some(n), Some(tx), false)?;
+        let (queued, id) = queue(Answer::Awaited(tx))?;
+        tracing::trace!(parent: &self.inner.span, kind, ?id, "request");
         let Ok(env) = tokio::time::timeout(self.inner.timeout, rx).await else {
             let removed = self.inner.shared.outbox().remove(queued);
-            tracing::debug!(parent: &self.inner.span, kind = P::TYPE, id = n, removed, "request timed out");
-            let name = proto::protocol_message::Type::try_from(P::TYPE)
+            tracing::debug!(parent: &self.inner.span, kind, ?id, removed, "request timed out");
+            let name = proto::protocol_message::Type::try_from(kind)
                 .map_or("MRP request", |t| t.as_str_name());
             return Err(if removed {
                 Error::SendTimeout(name)
@@ -1037,10 +1211,10 @@ impl Client {
         };
         let elapsed = start.elapsed();
         if let Some(err) = env.error() {
-            tracing::debug!(parent: &self.inner.span, kind = P::TYPE, id = n, ?elapsed, %err, "request failed");
+            tracing::debug!(parent: &self.inner.span, kind, ?id, ?elapsed, %err, "request failed");
             return Err(err.into());
         }
-        tracing::trace!(parent: &self.inner.span, kind = P::TYPE, id = n, ?elapsed, "response");
+        tracing::trace!(parent: &self.inner.span, kind, ?id, ?elapsed, "response");
         Ok(env)
     }
 
@@ -1048,11 +1222,25 @@ impl Client {
     /// the message was queued. Fails with [`Error::Closed`],
     /// [`Error::QueueFull`], or [`Error::InvalidArgument`] for a message over
     /// 4 MiB after encoding ([`Error::is_too_large`]); then it was not sent.
+    ///
+    /// The message gets a new UUID as its unique identifier and no request
+    /// identifier. It is sent as given: no command options and no player
+    /// path are added.
     // Async, so waiting for queue space can be added without an API change.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn send<P: Payload>(&self, msg: &P) -> Result<(), Error> {
         tracing::trace!(parent: &self.inner.span, kind = P::TYPE, "send");
-        self.queue(msg, None, None, false).map(drop)
+        self.queue(msg, Answer::None, false).map(drop)
+    }
+
+    /// Sends a message with a request identifier and does not wait for the
+    /// answer. An answer goes to the receivers of
+    /// [`messages`](Self::messages). Fails like [`send`](Self::send).
+    // Async like `send`.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    async fn send_with_id<P: Payload>(&self, msg: &P) -> Result<(), Error> {
+        tracing::trace!(parent: &self.inner.span, kind = P::TYPE, "send with identifier");
+        self.queue(msg, Answer::Ignored, false).map(drop)
     }
 
     /// Sends a button up event. Skips the outbox size limit, so a held
@@ -1062,7 +1250,7 @@ impl Client {
     async fn release(&self, button: Button) -> Result<(), Error> {
         let msg = button.event(false);
         tracing::trace!(parent: &self.inner.span, kind = proto::SendButtonEventMessage::TYPE, "release");
-        self.queue(&msg, None, None, true).map(drop)
+        self.queue(&msg, Answer::None, true).map(drop)
     }
 
     /// Holds Siri. Send the audio with [`Siri::send`] or `Siri::push_pcm`
@@ -1197,15 +1385,22 @@ impl Client {
     }
 
     /// Sends a playback command, for example [`Command::Play`].
+    ///
+    /// The command has the options that iOS sends: a new UUID as
+    /// `commandID` and `sendOptions` 0. It also names the active player
+    /// with a player path, if an app is active. The path is never older
+    /// than the [`now_playing`](Self::now_playing) value that the caller
+    /// saw. It can be newer: then the command goes to the player that is
+    /// active now, as a command without a path does.
     pub async fn command(&self, command: Command) -> Result<(), Error> {
-        self.run_command(&messages::command(command)).await
+        self.run_command(messages::command(command)).await
     }
 
     /// Seeks to `position` seconds. A position that is not finite gives
     /// [`Error::InvalidArgument`].
     pub async fn seek(&self, position: f64) -> Result<(), Error> {
         let position = crate::finite(position, Argument::Position)?;
-        self.run_command(&messages::seek(position)).await
+        self.run_command(messages::seek(position)).await
     }
 
     /// Skips `seconds` forward, or backward if negative. A value that is not
@@ -1215,21 +1410,24 @@ impl Client {
         #[allow(clippy::cast_possible_truncation)]
         let seconds = seconds as f32;
         crate::finite(f64::from(seconds), Argument::Seconds)?;
-        self.run_command(&messages::skip(seconds)).await
+        self.run_command(messages::skip(seconds)).await
     }
 
     /// Sets the shuffle mode.
     pub async fn set_shuffle(&self, mode: ShuffleMode) -> Result<(), Error> {
-        self.run_command(&messages::shuffle(mode)).await
+        self.run_command(messages::shuffle(mode)).await
     }
 
     /// Sets the repeat mode.
     pub async fn set_repeat(&self, mode: RepeatMode) -> Result<(), Error> {
-        self.run_command(&messages::repeat(mode)).await
+        self.run_command(messages::repeat(mode)).await
     }
 
-    async fn run_command(&self, msg: &proto::SendCommandMessage) -> Result<(), Error> {
-        let env = self.request(msg).await?;
+    /// Sends a command with the options and the player path that iOS sends:
+    /// a new `commandID`, `sendOptions` 0 and the path of the active player.
+    async fn run_command(&self, mut msg: proto::SendCommandMessage) -> Result<(), Error> {
+        messages::resolve_command(&mut msg, new_uuid().as_str());
+        let env = self.request_with_path(&msg).await?;
         let Ok(result) = env.payload::<proto::SendCommandResultMessage>() else {
             tracing::debug!(parent: &self.inner.span, kind = env.kind(), "command reply without a result");
             return Ok(());
@@ -1254,15 +1452,17 @@ impl Client {
     /// Right after connect the device may not answer with an image yet.
     /// Wait until [`NowPlaying::artwork_id`] is set, and fetch again when it changes.
     ///
+    /// The request has a new UUID as `requestID` and, if an app is active,
+    /// the player path of the active player.
+    ///
     /// When no app plays, the device can answer with
     /// [`ErrorCodes::CouldNotFindNowPlayingClient`], see
     /// [`Error::mrp_device_code`].
     pub async fn artwork(&self, width: u32, height: u32) -> Result<Option<Artwork>, Error> {
         // The device keeps the aspect ratio for -1.
         let size = |v: u32| if v == 0 { -1.0 } else { f64::from(v) };
-        let env = self
-            .request(&messages::playback_queue_request(size(width), size(height)))
-            .await?;
+        let msg = with_request_id(messages::playback_queue_request(size(width), size(height)));
+        let env = self.request_with_path(&msg).await?;
         Ok(ratv_mrp::artwork(&env)?)
     }
 
@@ -1270,12 +1470,14 @@ impl Client {
     /// [`Error::VolumeNotAvailable`] if [`Volume::available`] is false. NaN
     /// gives [`Error::InvalidArgument`]; other values are limited to 0.0 to
     /// 1.0. On a closed connection, fails with [`Error::Closed`].
-    /// The device does not answer, so `Ok` only means that the message was queued.
+    /// The call does not wait for an answer, so `Ok` only means that the
+    /// message was queued. An answer of the device goes to
+    /// [`messages`](Self::messages).
     pub async fn set_volume(&self, volume: f32) -> Result<(), Error> {
         let volume = crate::volume_level(volume)?;
         self.check_volume()?;
         let msg = self.with_output_uid(|uid| messages::set_volume(volume, uid))?;
-        self.send(&msg).await
+        self.send_with_id(&msg).await
     }
 
     /// Fails if the device cannot change the volume, see [`Volume::available`].
@@ -1293,11 +1495,13 @@ impl Client {
     /// Mutes or unmutes the device. Fails with [`Error::VolumeNotAvailable`]
     /// if [`Volume::available`] is false, and with [`Error::Closed`] on a
     /// closed connection.
-    /// The device does not answer, so `Ok` only means that the message was queued.
+    /// The call does not wait for an answer, so `Ok` only means that the
+    /// message was queued. An answer of the device goes to
+    /// [`messages`](Self::messages).
     pub async fn set_muted(&self, muted: bool) -> Result<(), Error> {
         self.check_volume()?;
         let msg = self.with_output_uid(|uid| messages::set_volume_muted(muted, uid))?;
-        self.send(&msg).await
+        self.send_with_id(&msg).await
     }
 
     /// Sets the playback rate, 1.0 is normal speed.
@@ -1324,36 +1528,36 @@ impl Client {
             .borrow()
             .listed_rate(rate)
             .ok_or(Error::NotListed(Command::ChangePlaybackRate))?;
-        self.run_command(&messages::playback_rate(rate)).await
+        self.run_command(messages::playback_rate(rate)).await
     }
 
     /// Rates the current item. The range is in [`NowPlaying::rating_range`].
     /// A rating that is not finite gives [`Error::InvalidArgument`].
     pub async fn set_rating(&self, rating: f32) -> Result<(), Error> {
         crate::finite(f64::from(rating), Argument::Rating)?;
-        self.run_command(&messages::rate_track(rating)).await
+        self.run_command(messages::rate_track(rating)).await
     }
 
     /// Likes the current item, or removes the like. See [`NowPlaying::liked`].
     pub async fn set_liked(&self, liked: bool) -> Result<(), Error> {
-        self.run_command(&messages::like_track(liked)).await
+        self.run_command(messages::like_track(liked)).await
     }
 
     /// Dislikes the current item, or removes the dislike. See [`NowPlaying::disliked`].
     pub async fn set_disliked(&self, disliked: bool) -> Result<(), Error> {
-        self.run_command(&messages::dislike_track(disliked)).await
+        self.run_command(messages::dislike_track(disliked)).await
     }
 
     /// Turns on an audio or subtitle language from [`NowPlaying::audio_languages`]
     /// or [`NowPlaying::subtitle_languages`].
     pub async fn enable_language(&self, option: &LanguageOption) -> Result<(), Error> {
-        self.run_command(&messages::enable_language(option)).await
+        self.run_command(messages::enable_language(option)).await
     }
 
     /// Turns off a language. To turn off subtitles, use [`disable_subtitles`](Self::disable_subtitles),
     /// which also works when subtitles are automatic.
     pub async fn disable_language(&self, option: &LanguageOption) -> Result<(), Error> {
-        self.run_command(&messages::disable_language(option)).await
+        self.run_command(messages::disable_language(option)).await
     }
 
     /// Turns off subtitles.
@@ -1366,21 +1570,23 @@ impl Client {
                 _ => messages::disable_subtitles(),
             }
         };
-        self.run_command(&msg).await
+        self.run_command(msg).await
     }
 
     /// Plays `NowPlaying::up_next[index]`.
     pub async fn play_queue_item(&self, index: usize) -> Result<(), Error> {
         let offset = i32::try_from(index).map_or(i32::MAX, |i| i.saturating_add(1));
-        self.run_command(&messages::play_queue_offset(offset)).await
+        self.run_command(messages::play_queue_offset(offset)).await
     }
 
     /// Sets the volume, 0.0 to 1.0, of one output device. UIDs are in [`Volume::outputs`].
     /// NaN gives [`Error::InvalidArgument`]; other values are limited to 0.0 to 1.0.
-    /// The device does not answer, so `Ok` only means that the message was queued.
+    /// The call does not wait for an answer, so `Ok` only means that the
+    /// message was queued. An answer of the device goes to
+    /// [`messages`](Self::messages).
     pub async fn set_output_volume(&self, uid: &str, volume: f32) -> Result<(), Error> {
         let volume = crate::volume_level(volume)?;
-        self.send(&messages::set_volume(volume, uid)).await
+        self.send_with_id(&messages::set_volume(volume, uid)).await
     }
 
     /// Adds AirPlay output devices, for example `HomePods`, to the group.
@@ -1422,6 +1628,10 @@ impl Client {
     /// Ends the session and closes the connections of all clones. Always
     /// returns `Ok`, at once when the connection is already closed. An error
     /// while closing is returned by [`closed`](Self::closed).
+    ///
+    /// The device gets the rest of the queued messages, then the connection
+    /// state `Disconnected`, then TEARDOWN. The drop of the last clone sends
+    /// the same.
     ///
     /// When the device does not read, this can take about one or two write
     /// limits ([`ClientOptions::write_timeout`]) plus 1 s for TEARDOWN and
@@ -1496,7 +1706,7 @@ impl Drop for ButtonHold {
         if self.armed {
             let _ = self
                 .client
-                .queue(&self.button.event(false), None, None, true);
+                .queue(&self.button.event(false), Answer::None, true);
         }
     }
 }
@@ -1549,21 +1759,19 @@ async fn wait_device_info(
     }
 }
 
-/// Identifier of the `CLIENT_UPDATES_CONFIG` request at connect. The device
-/// sends its state before the reply.
-const UPDATES_ID: &str = "1";
-
-/// Identifier of the item request for a player without an item.
-const ITEM_ID: &str = "item";
-
 /// Tracks the wait of the first now playing value for the state that the
 /// device sends at connect, see [`State::first_ready`].
 struct FirstValue {
     /// The first value was not sent yet.
     pending: bool,
-    /// The reply to [`UPDATES_ID`] came.
+    /// Identifier of the `CLIENT_UPDATES_CONFIG` request at connect. The
+    /// device sends its state before the reply.
+    updates_id: Option<RequestId>,
+    /// The reply to `updates_id` came.
     updates_answered: bool,
-    /// The reply to [`ITEM_ID`] came.
+    /// Identifier of the last item request for a player without an item.
+    item_id: Option<RequestId>,
+    /// The reply to `item_id` came.
     item_answered: bool,
 }
 
@@ -1586,6 +1794,14 @@ struct State {
     /// The output device UID changed to another UID, and the volume was not
     /// asked for it yet.
     volume_query: bool,
+    /// Display name and identifier of the origin of the player path: the
+    /// name from the device info of the connect and a number made one time
+    /// for the connection. `None` until the device info came.
+    origin: Option<(String, i32)>,
+    /// Path of the active player, as stored for the clients.
+    path: Option<PlayerPathBytes>,
+    /// `active_player_version` that `path` was built for.
+    path_version: Option<u64>,
 }
 
 impl State {
@@ -1605,11 +1821,16 @@ impl State {
             now_playing_changed: false,
             first: FirstValue {
                 pending: true,
+                updates_id: None,
                 updates_answered: false,
+                item_id: None,
                 item_answered: false,
             },
             volume_changed: false,
             volume_query: false,
+            origin: None,
+            path: None,
+            path_version: None,
         }
     }
 
@@ -1619,11 +1840,13 @@ impl State {
             Ok(changed) => self.now_playing_changed |= changed,
             Err(err) => tracing::debug!(%err, kind = env.kind(), "invalid now playing message"),
         }
-        if self.first.pending {
-            match env.identifier() {
-                Some(UPDATES_ID) => self.first.updates_answered = true,
-                Some(ITEM_ID) => self.first.item_answered = true,
-                _ => {}
+        if self.first.pending
+            && let Some(id) = RequestId::parse(env)
+        {
+            if self.first.updates_id == Some(id) {
+                self.first.updates_answered = true;
+            } else if self.first.item_id == Some(id) {
+                self.first.item_answered = true;
             }
         }
         match self.volume.apply(env) {
@@ -1655,6 +1878,27 @@ impl State {
                 self.volume_query = uid.is_some();
             }
         }
+    }
+
+    /// Builds the path of the active player if the active player changed
+    /// since the last build, and stores it for the clients. True if it was
+    /// built. Call it before [`publish`](Self::publish), so a caller that
+    /// sees a new now playing value also gets the path of that value.
+    fn store_path(&mut self, shared: &Shared) -> bool {
+        let Some((name, identifier)) = &self.origin else {
+            return false;
+        };
+        let version = self.now_playing.active_player_version();
+        if self.path_version == Some(version) {
+            return false;
+        }
+        self.path_version = Some(version);
+        self.path = self
+            .now_playing
+            .active_player()
+            .and_then(|player| PlayerPathBytes::new(name, *identifier, player));
+        shared.set_player_path(self.path.clone());
+        true
     }
 
     /// True once each time the current item changes.
@@ -1693,23 +1937,26 @@ impl State {
     }
 
     /// Sends the requests that the last state changes need. `buf` is a
-    /// work buffer.
+    /// work buffer. The queue requests carry the path that
+    /// [`store_path`](Self::store_path) built last.
     fn send_requests(&mut self, stream: &mut DataStream, buf: &mut BytesMut) {
         // Pushed items often lack languages, chapters and next items.
         if self.item_changed() {
             buf.clear();
-            encode(
-                &messages::playback_queue_details(QUEUE_LENGTH),
-                Some("details"),
-                buf,
-            );
+            let msg = with_request_id(messages::playback_queue_details(QUEUE_LENGTH));
+            encode_new_with_path(&msg, RequestId::new(), self.path.as_ref(), buf);
             stream.send(buf);
         }
         // A new connection gets no item for a paused player in the background.
         // Also asked later, when the active player has no item.
         if self.item_missing() {
             buf.clear();
-            encode(&messages::playback_queue_item(), Some(ITEM_ID), buf);
+            let id = RequestId::new();
+            // Only the answer to the last item request counts for the first value.
+            self.first.item_id = Some(id);
+            self.first.item_answered = false;
+            let msg = with_request_id(messages::playback_queue_item());
+            encode_new_with_path(&msg, id, self.path.as_ref(), buf);
             stream.send(buf);
         }
         // The volume state still has the values of the old output device.
@@ -1723,8 +1970,8 @@ impl State {
     }
 
     /// True when the state that the device sends at connect is complete:
-    /// the reply to [`UPDATES_ID`] came, and the active player has its item
-    /// or the reply to [`ITEM_ID`] came.
+    /// the reply to the updates request came, and the active player has its
+    /// item or the reply to the last item request came.
     fn first_ready(&self) -> bool {
         self.first.updates_answered
             && (self.first.item_answered || self.now_playing.player_without_item().is_none())
@@ -1852,7 +2099,8 @@ fn feedback_timer(start: Instant) -> tokio::time::Interval {
     timer
 }
 
-/// Runs the session. A clean end sends TEARDOWN and closes the connections.
+/// Runs the session. A clean end sends the `Disconnected` state and
+/// TEARDOWN and closes the connections.
 /// After an error, the caller closes them.
 async fn run_inner(
     conns: &mut Connections,
@@ -1925,7 +2173,9 @@ async fn run_inner(
                     }
                 }
                 // Once per read, so a burst of updates builds the state once.
-                // Before the replies, so a caller sees the new state.
+                // The path first, so a caller that sees the new state gets
+                // its path. Before the replies, so a caller sees the new state.
+                state.store_path(shared);
                 state.publish();
                 // `drain` keeps the capacity for the next read.
                 #[allow(clippy::iter_with_drain)]
@@ -1942,6 +2192,11 @@ async fn run_inner(
                 // Sent before TEARDOWN, so a release queued before `close` arrives.
                 conns.stream.send(&chunk);
                 if close.is_some() || dropped {
+                    // Tells the device that the client leaves, after the
+                    // rest of the outbox and in the same write.
+                    details.clear();
+                    encode_new(&messages::disconnected(), None, &mut details);
+                    conns.stream.send(&details);
                     if conns.stream.has_transmit() {
                         let bytes = conns.stream.take_transmit();
                         tcp::write_all(&mut conns.data, &bytes, conns.write_timeout).await?;
@@ -1961,7 +2216,7 @@ fn dispatch(env: Envelope, shared: &Shared, messages: &broadcast::Sender<Envelop
     tracing::trace!(kind = env.kind(), id = ?env.identifier(), "received");
     #[cfg(feature = "sensitive-logs")]
     tracing::trace!(?env, "received");
-    if let Some(id) = env.identifier().and_then(|id| id.parse::<u32>().ok()) {
+    if let Some(id) = RequestId::parse(&env) {
         let reply = {
             let mut out = shared.outbox();
             out.pending
@@ -1978,6 +2233,8 @@ fn dispatch(env: Envelope, shared: &Shared, messages: &broadcast::Sender<Envelop
 
 #[cfg(test)]
 mod tests {
+    use prost::Message as _;
+
     use super::*;
 
     /// A reused voice message is the same as a new one for each packet.
@@ -2015,17 +2272,45 @@ mod tests {
         assert!(next.is_err());
     }
 
-    fn env<P: Payload>(payload: &P, id: Option<&str>) -> Envelope {
+    /// Identifiers of the updates request and of item requests.
+    const UPDATES: RequestId = RequestId([1; 16]);
+    const ITEM: RequestId = RequestId([2; 16]);
+    const OLD_ITEM: RequestId = RequestId([3; 16]);
+
+    fn env<P: Payload>(payload: &P, id: Option<RequestId>) -> Envelope {
         let mut buf = BytesMut::new();
-        encode(payload, id, &mut buf);
+        encode_new(payload, id, &mut buf);
         frames(buf.freeze()).next().unwrap().unwrap()
     }
 
+    /// A state after the updates request with the identifier [`UPDATES`].
     fn state() -> (State, watch::Receiver<NowPlaying>) {
         let (np_tx, np_rx) = watch::channel(NowPlaying::default());
         let (volume_tx, _) = watch::channel(Volume::default());
         let (recording_tx, _) = watch::channel(0);
-        (State::new(np_tx, volume_tx, recording_tx), np_rx)
+        let mut state = State::new(np_tx, volume_tx, recording_tx);
+        state.first.updates_id = Some(UPDATES);
+        (state, np_rx)
+    }
+
+    /// Sends the requests of the task and returns them.
+    fn sent_requests(state: &mut State) -> Vec<Envelope> {
+        use ratv_airplay::keys::{Side, data_stream};
+
+        let secret = ratv_hap::SharedSecret::from_bytes(&[7; 32]);
+        let mut stream = DataStream::new(data_stream(&secret, 1, Side::Client), 1);
+        let mut device = DataStream::new(data_stream(&secret, 1, Side::Device), 1);
+        state.send_requests(&mut stream, &mut BytesMut::new());
+        let mut sent = Vec::new();
+        if stream.has_transmit() {
+            device
+                .receive_buffer(1 << 16)
+                .extend_from_slice(&stream.take_transmit());
+            while let Some(data) = device.poll().unwrap() {
+                sent.extend(frames(data).map(Result::unwrap));
+            }
+        }
+        sent
     }
 
     fn player_path(bundle: &str) -> proto::PlayerPath {
@@ -2058,10 +2343,7 @@ mod tests {
     }
 
     fn updates_reply() -> Envelope {
-        env(
-            &proto::ClientUpdatesConfigMessage::default(),
-            Some(UPDATES_ID),
-        )
+        env(&proto::ClientUpdatesConfigMessage::default(), Some(UPDATES))
     }
 
     /// The first value waits for the reply that ends the state of the
@@ -2086,7 +2368,31 @@ mod tests {
         state.apply(&updates_reply());
         state.publish();
         assert!(!rx.has_changed().unwrap());
-        state.apply(&env(&proto::SetStateMessage::default(), Some(ITEM_ID)));
+        // The item request of the task has a UUID identifier, a unique
+        // identifier and a `requestID`, and its answer is the one that counts.
+        let sent = sent_requests(&mut state);
+        let [request] = sent.as_slice() else {
+            panic!("{sent:?}");
+        };
+        let id = RequestId::parse(request).unwrap();
+        assert_eq!(state.first.item_id, Some(id));
+        assert_eq!(request.identifier(), Some(id.text().as_str()));
+        assert_ne!(request.unique_identifier(), request.identifier());
+        let item: proto::PlaybackQueueRequestMessage = request.payload().unwrap();
+        assert_eq!(item.request_id.as_ref().map(String::len), Some(36));
+        // An answer to an older item request does not count, and neither
+        // does an identifier that is no UUID.
+        state.apply(&env(&proto::SetStateMessage::default(), Some(OLD_ITEM)));
+        let header = Header {
+            identifier: Some("item"),
+            unique_identifier: None,
+        };
+        let mut buf = BytesMut::new();
+        encode(&proto::SetStateMessage::default(), header, &mut buf);
+        state.apply(&frames(buf.freeze()).next().unwrap().unwrap());
+        state.publish();
+        assert!(!rx.has_changed().unwrap());
+        state.apply(&env(&proto::SetStateMessage::default(), Some(id)));
         state.publish();
         assert!(rx.has_changed().unwrap());
         assert_eq!(
@@ -2115,13 +2421,170 @@ mod tests {
     fn first_value_with_item_reply_first() {
         let (mut state, rx) = state();
         paused_without_item(&mut state);
-        state.apply(&env(&proto::SetStateMessage::default(), Some(ITEM_ID)));
+        state.first.item_id = Some(ITEM);
+        state.apply(&env(&proto::SetStateMessage::default(), Some(ITEM)));
         state.publish();
         assert!(!rx.has_changed().unwrap());
         state.apply(&updates_reply());
         state.publish();
         assert!(rx.has_changed().unwrap());
         assert_eq!(rx.borrow().app.as_deref(), Some("com.apple.TVMusic"));
+    }
+
+    /// A second item request makes the first value wait for its answer.
+    #[test]
+    fn first_value_waits_for_the_last_item_request() {
+        let (mut state, rx) = state();
+        paused_without_item(&mut state);
+        let first = RequestId::parse(&sent_requests(&mut state)[0]).unwrap();
+        state.apply(&env(&proto::SetStateMessage::default(), Some(first)));
+        assert!(state.first.item_answered);
+        // Another app without an item becomes active.
+        let path = player_path("other");
+        state.apply(&env(
+            &proto::SetNowPlayingClientMessage {
+                client: path.client.clone(),
+            },
+            None,
+        ));
+        state.apply(&env(
+            &proto::SetStateMessage {
+                player_path: Some(path),
+                playback_state: Some(proto::playback_state::Enum::Paused as i32),
+                ..Default::default()
+            },
+            None,
+        ));
+        let second = RequestId::parse(&sent_requests(&mut state)[0]).unwrap();
+        assert_ne!(second, first);
+        assert!(!state.first.item_answered);
+        state.apply(&updates_reply());
+        state.publish();
+        assert!(!rx.has_changed().unwrap());
+        state.apply(&env(&proto::SetStateMessage::default(), Some(second)));
+        state.publish();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(rx.borrow().app.as_deref(), Some("other"));
+    }
+
+    /// The answers are matched in upper and lower case.
+    #[test]
+    fn first_value_takes_a_lower_case_identifier() {
+        let (mut state, rx) = state();
+        let lower = UPDATES.text().as_str().to_ascii_lowercase();
+        let header = Header {
+            identifier: Some(&lower),
+            unique_identifier: None,
+        };
+        let mut buf = BytesMut::new();
+        encode(
+            &proto::ClientUpdatesConfigMessage::default(),
+            header,
+            &mut buf,
+        );
+        state.apply(&frames(buf.freeze()).next().unwrap().unwrap());
+        state.publish();
+        assert!(rx.has_changed().unwrap());
+    }
+
+    /// The path is built when the active player changed, not on each read.
+    #[test]
+    fn path_is_built_only_for_a_new_active_player() {
+        let (mut state, _rx) = state();
+        let shared = Shared::default();
+        // Before the device info of the connect: no origin, no path.
+        paused_without_item(&mut state);
+        assert!(!state.store_path(&shared));
+        assert_eq!(shared.player_path(), None);
+
+        state.origin = Some(("TV".to_owned(), 0x4142_4344));
+        assert!(state.store_path(&shared));
+        let path = shared.player_path().unwrap();
+        assert_eq!(state.path.as_ref(), Some(&path));
+        let decoded = proto::PlayerPath::decode(path.as_bytes()).unwrap();
+        let origin = decoded.origin.unwrap();
+        assert_eq!(origin.r#type, Some(2));
+        assert_eq!(origin.display_name.as_deref(), Some("TV"));
+        assert_eq!(origin.identifier, Some(0x4142_4344));
+        assert_eq!(decoded.client, player_path("com.apple.TVMusic").client);
+        assert_eq!(decoded.player, None);
+
+        // A read that leaves the active player as it is builds no path.
+        assert!(!state.store_path(&shared));
+        state.apply(&env(
+            &proto::SetStateMessage {
+                player_path: Some(player_path("com.apple.TVMusic")),
+                playback_state: Some(proto::playback_state::Enum::Playing as i32),
+                ..Default::default()
+            },
+            None,
+        ));
+        // A message of an app that is not active.
+        state.apply(&env(
+            &proto::SetStateMessage {
+                player_path: Some(player_path("other")),
+                ..Default::default()
+            },
+            None,
+        ));
+        assert!(!state.store_path(&shared));
+        assert_eq!(shared.player_path(), Some(path.clone()));
+
+        // Another active app: a new path.
+        state.apply(&env(
+            &proto::SetNowPlayingClientMessage {
+                client: player_path("other").client,
+            },
+            None,
+        ));
+        assert!(state.store_path(&shared));
+        let other = shared.player_path().unwrap();
+        assert_ne!(other, path);
+        let decoded = proto::PlayerPath::decode(other.as_bytes()).unwrap();
+        assert_eq!(decoded.client, player_path("other").client);
+
+        // No active app: no path.
+        state.apply(&env(
+            &proto::RemoveClientMessage {
+                client: player_path("other").client,
+            },
+            None,
+        ));
+        assert!(state.store_path(&shared));
+        assert_eq!(shared.player_path(), None);
+        assert_eq!(state.path, None);
+
+        // A path over the size limit is not kept.
+        state.origin = Some(("n".repeat(13_000), 1));
+        state.apply(&env(
+            &proto::SetNowPlayingClientMessage {
+                client: player_path("com.apple.TVMusic").client,
+            },
+            None,
+        ));
+        assert!(state.store_path(&shared));
+        assert_eq!(shared.player_path(), None);
+    }
+
+    #[test]
+    fn request_id_text_and_parse() {
+        let id = RequestId::new();
+        let text = id.text();
+        assert_eq!(text.as_str().len(), 36);
+        assert_eq!(text.as_str(), text.as_str().to_ascii_uppercase());
+        assert_eq!(format!("{id:?}"), text.as_str());
+        assert_ne!(RequestId::new(), id);
+        let reply = env(&proto::SetStateMessage::default(), Some(id));
+        assert_eq!(RequestId::parse(&reply), Some(id));
+        assert_eq!(
+            RequestId::parse(&env(&proto::SetStateMessage::default(), None)),
+            None
+        );
+        // Each message has its own unique identifier.
+        let other = env(&proto::SetStateMessage::default(), Some(id));
+        assert_eq!(reply.unique_identifier().map(str::len), Some(36));
+        assert_ne!(reply.unique_identifier(), other.unique_identifier());
+        assert_ne!(reply.unique_identifier(), reply.identifier());
     }
 
     /// `publish_first` sends the value without the replies. The timer in
