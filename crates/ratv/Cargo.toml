@@ -96,6 +96,14 @@ name = "remote"
 required-features = ["companion", "mrp", "discovery"]
 
 [[example]]
+name = "plan_probe"
+required-features = ["companion"]
+
+[[example]]
+name = "probe2"
+required-features = ["companion", "sensitive-logs"]
+
+[[example]]
 name = "scan"
 required-features = ["discovery"]
 
