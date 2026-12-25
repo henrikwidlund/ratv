@@ -436,7 +436,8 @@ level `ERROR`. See
   queue, separate key down and up, IPv6 for both protocols, and
   `AppleTv::play_pause` in the screensaver (TV app, Disney+, HBO Max and
   Music).
-- Apple TV 4K (AppleTV18,1) with tvOS 27.3: Siri over MRP.
+- Apple TV 4K (AppleTV18,1) with tvOS 27.3: Siri over Companion (without
+  `ptt_flags`) and over MRP.
 
 ## Not tested
 
