@@ -49,7 +49,7 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0016](0016-siri-uses-companion-first.md) | Siri uses Companion first, as the iPhone remote does | Accepted |
 | [0017](0017-readme-for-users-architecture-for-contributors.md) | The README is for users, ARCHITECTURE.md is for contributors | Accepted |
 | [0018](0018-scope-is-a-remote-control-with-a-display.md) | The scope is a remote control with a display | Accepted |
-| [0019](0019-features-that-fail-on-the-device-are-not-shipped.md) | Features that fail on the device are not shipped | Accepted |
+| [0019](0019-features-that-fail-on-the-device-are-not-shipped.md) | Features that fail on the device are not shipped | Accepted; the `Key::PageUp` part superseded by [0047](0047-the-kept-key-with-no-effect-was-code-18-the-mute-key.md) |
 | [0020](0020-playback-follows-the-apps-command-list.md) | Playback follows the app's command list | Accepted |
 | [0021](0021-a-pressed-key-is-always-released.md) | A pressed key is always released | Superseded by [0033](0033-a-pressed-key-is-always-released-no-release-without-a-press.md) |
 | [0022](0022-now-playing-is-mrp-with-companion-merged.md) | Now playing is MRP, with Companion merged in | Accepted |
@@ -77,4 +77,4 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0044](0044-companion-siri-follows-the-iphone-remote.md) | Companion Siri follows the iPhone remote, as read from the iOS code | Accepted |
 | [0045](0045-the-companion-connection-follows-the-iphone-remote.md) | The Companion connection follows the iPhone remote in every part | Accepted |
 | [0046](0046-mrp-follows-the-ios-mediaremoted.md) | MRP follows `mediaremoted` of iOS | Accepted |
-
+| [0047](0047-the-kept-key-with-no-effect-was-code-18-the-mute-key.md) | The kept key with no effect was code 18, the Mute key | Accepted |

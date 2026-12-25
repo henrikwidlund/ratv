@@ -50,8 +50,8 @@ struct Log {
     touches: Vec<(i64, i64, i64)>,
     /// Siri messages in order: `click`, `down` and `up` for a Siri key
     /// message with `_hBtS` 0, 1 and 2, `start`, `stop`, or the packet sizes
-    /// of an audio event. Also `menu` for a Menu key press, which ends a Siri
-    /// session.
+    /// of an audio event. Also `menu` for a Menu key press and `menu click`
+    /// for a Menu key message with `_hBtS` 0, which end a Siri session.
     siri: Vec<String>,
     /// `_pttEligible` of each Siri start and stop.
     siri_ptt: Vec<Option<bool>>,
@@ -114,6 +114,24 @@ struct Log {
     send_paused: bool,
     /// Does not answer a Menu press.
     hold_menu: bool,
+    /// Key events as (`_hidC`, `_hBtS`) whose answer the device holds until
+    /// the test releases it with [`Held::Key`], see [`Log::release`]. The
+    /// held answer is the one that the other options give. The four lists
+    /// of key events come before the options of the Menu key and of the
+    /// Siri key.
+    held_keys: Vec<(i64, i64)>,
+    /// Key events as (`_hidC`, `_hBtS`) that the device answers with an
+    /// error. The error code is -6700 minus `_hBtS`, so a test can tell
+    /// the answer to a down event (-6701) from the one to an up event
+    /// (-6702).
+    error_keys: Vec<(i64, i64)>,
+    /// Key events as (`_hidC`, `_hBtS`) that the device does not answer.
+    /// Comes before `error_keys` and `held_keys`.
+    silent_keys: Vec<(i64, i64)>,
+    /// Key events as (`_hidC`, `_hBtS`) at which the device closes the
+    /// connection, without an answer. Comes before the three other lists.
+    /// This close of the device is not counted in `closes`.
+    close_keys: Vec<(i64, i64)>,
     /// Does not answer `FetchAttentionState`.
     no_attention: bool,
     /// Number of `FetchAttentionState` requests.
@@ -306,6 +324,9 @@ enum Held {
     Touch,
     /// The answer to `_tiStart`.
     Text,
+    /// The answer to the key event with this `_hidC` and `_hBtS`, see
+    /// [`Log::held_keys`].
+    Key(i64, i64),
 }
 
 /// A request that the fake device sends on its own: `_t` 2, `_btHP` false
@@ -971,7 +992,21 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                     let refused = error_response(start, -6705, "Siri failed");
                     send(&mut s, &mut conn, FrameType::E_OPACK, &refused).await;
                 }
-                hid_command(&mut s, &mut conn, &log, &msg, xid, &mut after_reply).await
+                let reply = hid_command(&mut s, &mut conn, &log, &msg, xid, &mut after_reply).await;
+                let key = (int("_hidC").unwrap(), int("_hBtS").unwrap());
+                let (close, held) = {
+                    let log = log.lock().unwrap();
+                    (log.close_keys.contains(&key), log.held_keys.contains(&key))
+                };
+                // No answer: the device closes the connection.
+                if close {
+                    device_closed = true;
+                    break;
+                }
+                match reply {
+                    Some(reply) if held => hold(&log, connection, Held::Key(key.0, key.1), reply),
+                    reply => reply,
+                }
             }
             "_mcc" => Some(media_control(&log, &msg, xid)),
             "FetchAttentionState" if log.lock().unwrap().no_attention => None,
@@ -1383,8 +1418,10 @@ fn system_info(log: &Watched<Log>, msg: &Message<'_>, xid: u32) -> Vec<u8> {
 }
 
 /// Handles a `_hidC` key event and returns the answer, if any. Logs the key,
-/// a Siri key and a Menu press also with the Siri messages, and can send a
-/// `SystemStatus` event first. Sets `after_reply` to the event to send after the answer.
+/// a Siri key, a Menu press and a Menu click also with the Siri messages, and
+/// can send a `SystemStatus` event first. Sets `after_reply` to the event to
+/// send after the answer. The caller handles [`Log::held_keys`] and
+/// [`Log::close_keys`].
 async fn hid_command(
     s: &mut impl DeviceIo,
     conn: &mut Connection,
@@ -1396,6 +1433,11 @@ async fn hid_command(
     let int = |k: &str| msg.field(k).and_then(Value::as_i64);
     let command = int("_hidC").unwrap();
     let state = int("_hBtS").unwrap();
+    let key = (command, state);
+    let (key_silent, key_error) = {
+        let log = log.lock().unwrap();
+        (log.silent_keys.contains(&key), log.error_keys.contains(&key))
+    };
     let (menu_event, menu_error, menu_paused, hold_menu, siri_key_error, siri_key_silent) = {
         let mut log = log.lock().unwrap();
         log.hid.push((command, state));
@@ -1411,6 +1453,9 @@ async fn hid_command(
         if (command, state) == (5, 1) {
             log.siri.push("menu".into());
         }
+        if (command, state) == (5, 0) {
+            log.siri.push("menu click".into());
+        }
         (
             log.menu_event,
             log.menu_error,
@@ -1420,6 +1465,12 @@ async fn hid_command(
             log.siri_key_silent,
         )
     };
+    if key_silent {
+        return None;
+    }
+    if key_error {
+        return Some(error_response(xid, -6700 - state, "Key failed"));
+    }
     if command == 10 && siri_key_silent && state != 2 {
         return None;
     }

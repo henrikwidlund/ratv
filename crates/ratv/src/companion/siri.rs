@@ -475,8 +475,8 @@ impl Siri {
         self.sent_sizes = 0;
     }
 
-    /// True after a [`HidCommand::Menu`](super::HidCommand::Menu) press over
-    /// this connection ended the session (see [`Client::button`]), also
+    /// True after a [`HidCommand::Menu`](super::HidCommand::Menu) press or
+    /// click over this connection ended the session (see [`Client::button`]), also
     /// before the first audio. Call [`finish`](Self::finish) then; audio
     /// given after this is not sent.
     ///

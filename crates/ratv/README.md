@@ -30,11 +30,12 @@ Contents:
 What you can do:
 
 - Discovery with mDNS, and pairing with the PIN that the TV shows.
-- Remote keys: arrows, select, menu, home, play/pause, volume, Siri, Guide,
-  channel up and down, screensaver and more (see `Key`). Double tap, hold,
-  and separate key down and up. `key_down` holds a key until its `KeyHold`
-  is released or dropped. `app_switcher`, `context_menu` and
-  `control_center` open those screens.
+- Remote keys: arrows, select, menu, home, play/pause, volume, mute, power,
+  Siri, Guide, page up and down, screensaver and more (see `Key`). Press,
+  double tap, hold, and separate key down and up. `click` sends a key as
+  one message over Companion, and as a press over MRP. `key_down` holds a
+  key until its `KeyHold` is released or dropped. `app_switcher`,
+  `context_menu` and `control_center` open those screens.
 - Touch: swipe and tap.
 - Power: wake, sleep and the power state.
 - Apps: list installed apps, launch an app, open a URL.
@@ -73,8 +74,9 @@ Companion or a key press.
 | Siri                                                                                                      | Companion, else MRP                           |
 
 Some keys work with one protocol only: `Key::TopMenu` needs MRP.
-`Key::Guide`, `PageUp`, `PageDown`, `Screensaver`, `ChannelUp` and
-`ChannelDown` need Companion.
+`Key::Guide`, `PageUp`, `PageDown`, `Power` and `Screensaver` need
+Companion. `control_center` presses `Key::Power`, so it needs Companion
+too.
 
 Some calls are only on the protocol clients from `AppleTv::companion` and
 `AppleTv::mrp`, for example Companion events and changes to the output
@@ -312,9 +314,10 @@ Over Companion, ratv sends what the iPhone remote sends:
   presses and releases the Siri key, and fails with `Error::SiriAsleep`. It
   does not use MRP then. Wake the TV, wait until `last_power_state` is
   awake, and start again.
-- A Menu press (`Key::Menu`, also from `play_pause` on the screensaver)
-  while Siri is held stops the Siri session first. `Siri::ended` is then
-  true, later audio is not sent, and `finish` only releases the key.
+- A Menu press or click (`Key::Menu`, also from `play_pause` on the
+  screensaver) while Siri is held stops the Siri session first.
+  `Siri::ended` is then true, later audio is not sent, and `finish` only
+  releases the key.
 - When the TV stops listening, it sends a request that the iPhone remote
   does not handle. ratv answers it with the error of a request without a
   handler, as tvOS gives it, and the session goes on: `Siri::ended` stays
@@ -437,7 +440,10 @@ level `ERROR`. See
   `AppleTv::play_pause` in the screensaver (TV app, Disney+, HBO Max and
   Music).
 - Apple TV 4K (AppleTV18,1) with tvOS 27.3: Siri over Companion (without
-  `ptt_flags`) and over MRP.
+  `ptt_flags`) and over MRP. The arrows and Select with `press`, 20 times
+  each, with no lost key. `click` of Select, Home, the left arrow and
+  PlayPause over Companion, and of `Key::TopMenu` over MRP. `Key::Mute`
+  over Companion and over MRP. `control_center`.
 
 ## Not tested
 
@@ -455,7 +461,17 @@ level `ERROR`. See
 - User accounts: on tvOS 26.6.1, `switch_account` switched one time, but
   switching back to the first account failed.
 - `Key::TopMenu`: some apps go to the Home Screen, some do nothing.
-  `Key::PageUp` did nothing on the test device.
+- `Key::PageUp` and `Key::PageDown` (Companion codes 15 and 16): on tvOS
+  27.3 they showed nothing while a video played, and nothing in a list.
+- `Key::Mute` (Companion code 18): on tvOS 27.3 the first press muted the
+  content and the second press ended the mute. The MRP button `Mute` did
+  the same.
+- `set_muted`: on tvOS 27.3 with HDMI-CEC off it returned `Ok` and did not
+  mute. `Key::Mute` muted there.
+- `Key::Power` (Companion code 19): on tvOS 27.3 a press opened Control
+  Center, a hold of 2 s put the device to sleep, and a press while asleep
+  woke it. The reported power state did not show that wake. `turn_on` and
+  `turn_off` are the calls that track the power state.
 - `AppleTv::play_pause` in the screensaver: while the TV app plays an
   advertisement before a show, the device sends no now playing data, so
   the call only wakes the device and does not resume playback.

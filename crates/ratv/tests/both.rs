@@ -217,6 +217,143 @@ mod mrp_device {
                 assert_eq!(mrp_log.lock().unwrap().buttons, []);
             }
 
+            /// With both protocols open, `Key::Mute` goes over Companion.
+            #[tokio::test]
+            async fn mute_key_uses_companion() {
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                tv.press(ratv::Key::Mute).await.unwrap();
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_sent(&mrp_log, &comp_log, &[], &[(18, 1), (18, 2)], &[]);
+                assert_eq!(mrp_log.lock().unwrap().buttons, []);
+            }
+
+            /// `control_center` needs Companion: after Companion closed it
+            /// fails with `Closed` and sends nothing over the open MRP.
+            #[tokio::test]
+            async fn control_center_does_not_use_mrp() {
+                use ratv::{Error, Protocol};
+
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                tv.companion().unwrap().close().await.unwrap();
+                assert!(!tv.is_open(Protocol::Companion));
+                assert!(tv.is_open(Protocol::Mrp));
+                let err = tv.control_center().await.unwrap_err();
+                assert!(matches!(err, Error::Closed), "{err}");
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_sent(&mrp_log, &comp_log, &[], &[], &[]);
+                assert_eq!(mrp_log.lock().unwrap().buttons, []);
+            }
+
+            /// `control_center` is a key call: it ends the chain of seeks
+            /// while paused, so the next skip starts from the report. The
+            /// fake MRP device does not change its position of 100 s.
+            #[tokio::test]
+            async fn control_center_ends_paused_skip_chain() {
+                use ratv::mrp::PlaybackState;
+
+                let device = mrp::start_device().await;
+                device.log.lock().unwrap().paused = true;
+                let comp_log = companion::Fake::new(companion::Log {
+                    paused: true,
+                    ..companion::Log::default()
+                });
+                let comp_addr = listen(mrp::controller(), comp_log.clone()).await;
+                let endpoints = Endpoints::new(
+                    Some(comp_addr),
+                    Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+                );
+                let tv = AppleTv::connect(&endpoints, &mrp::credentials(), &mrp::options())
+                    .await
+                    .unwrap();
+                let mut np = tv.now_playing();
+                let paused = np.wait_for(|n| n.state == Some(PlaybackState::Paused));
+                tokio::time::timeout(mrp::WAIT_LIMIT, paused)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                tv.skip(10.0).await.unwrap();
+                tv.skip(10.0).await.unwrap();
+                tv.control_center().await.unwrap();
+                tv.skip(10.0).await.unwrap();
+                tv.close().await.unwrap();
+                assert_graceful(&device.log, &comp_log).await;
+                let seek = Command::SeekToPlaybackPosition;
+                assert_sent(
+                    &device.log,
+                    &comp_log,
+                    &[seek, seek, seek],
+                    &[(19, 1), (19, 2)],
+                    &[],
+                );
+                let log = device.log.lock().unwrap();
+                assert_eq!(log.seeks, [110.0, 120.0, 110.0]);
+                assert_eq!(log.buttons, []);
+            }
+
+            /// With both protocols open, `click` goes over Companion as
+            /// one `_hidC` message, and MRP gets no button event.
+            #[tokio::test]
+            async fn click_uses_companion() {
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                tv.click(ratv::Key::Select).await.unwrap();
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_sent(&mrp_log, &comp_log, &[], &[(6, 0)], &[]);
+                assert_eq!(mrp_log.lock().unwrap().buttons, []);
+            }
+
+            /// `Key::TopMenu` has no Companion code, so its click is a press
+            /// over MRP, and Companion gets no `_hidC` message.
+            #[tokio::test]
+            async fn click_of_mrp_only_key_uses_mrp() {
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                tv.click(ratv::Key::TopMenu).await.unwrap();
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_sent(&mrp_log, &comp_log, &[], &[], &[]);
+                assert_eq!(
+                    mrp_log.lock().unwrap().buttons,
+                    [(0x0c, 0x60, true), (0x0c, 0x60, false)]
+                );
+            }
+
+            /// After Companion closed, `click` is a press over the open MRP.
+            #[tokio::test]
+            async fn click_uses_mrp_after_companion_closed() {
+                use ratv::Protocol;
+
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                tv.companion().unwrap().close().await.unwrap();
+                assert!(!tv.is_open(Protocol::Companion));
+                assert!(tv.is_open(Protocol::Mrp));
+                tv.click(ratv::Key::Select).await.unwrap();
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_sent(&mrp_log, &comp_log, &[], &[], &[]);
+                assert_eq!(
+                    mrp_log.lock().unwrap().buttons,
+                    [(1, 0x89, true), (1, 0x89, false)]
+                );
+            }
+
+            /// After both protocols closed, `click` fails with `Closed`.
+            #[tokio::test]
+            async fn click_after_both_closed() {
+                use ratv::{Error, Protocol};
+
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                tv.close().await.unwrap();
+                assert!(!tv.is_open(Protocol::Companion));
+                assert!(!tv.is_open(Protocol::Mrp));
+                let err = tv.click(ratv::Key::Select).await.unwrap_err();
+                assert!(matches!(err, Error::Closed), "{err}");
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_sent(&mrp_log, &comp_log, &[], &[], &[]);
+                assert_eq!(mrp_log.lock().unwrap().buttons, []);
+            }
+
             /// `AppleTv::start_siri` fails with `SiriAsleep` when Companion
             /// reported that the device is asleep, and does not use MRP then.
             #[tokio::test]

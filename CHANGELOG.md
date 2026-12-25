@@ -64,12 +64,32 @@ First release, version 0.1.0.
   `companion::Client::button_down` and `mrp::Client::button_down` do the
   same for one protocol.
 - The device does not answer the Companion Screensaver button. So every
-  call that sends it (`AppleTv::key`, `press`, `hold`, `double_tap`,
-  `key_down` and its release, and the matching `companion::Client` calls)
+  call that sends it (`AppleTv::key`, `press`, `click`, `hold`,
+  `double_tap`, `key_down` and its release, and the matching
+  `companion::Client` calls)
   only queues it, and `Ok` means only that. These calls do not wait for an
   answer and do not count toward `ClientOptions::max_silent_timeouts`.
 - When a Companion `double_tap` fails or its future is dropped, a release
   is queued, unless its first press was not sent.
+- **BREAKING**: `Key::PageUp` and `Key::PageDown` send the Companion key
+  codes 15 and 16, which Apple names Page Up and Page Down. At commit
+  `3be1bcb` they sent 18 and 19, the Mute and Power codes. The new
+  `Key::Mute` sends 18 and the new `Key::Power` sends 19. `Key::ChannelUp`
+  and `Key::ChannelDown` are removed: use `Key::PageUp` and
+  `Key::PageDown`, which send the same codes. A caller who opened Control
+  Center with `Key::PageDown` calls `control_center`, which presses
+  `Key::Power`. `Key::Mute` uses Companion, else the MRP button `Mute`.
+  `Key::Power`, `PageUp`, `PageDown` and `control_center` need Companion.
+- A Companion `press` (`AppleTv::press`, `companion::Client::press`)
+  queues the key down event and the key up event together, as the iPhone
+  remote does. It does not wait for the answer to the down event before it
+  sends the up event. Both are sent or neither.
+- `AppleTv::click` and `companion::Client::click`: a key as one message
+  over Companion (`_hidC` with `_hBtS` 0). The device makes key down and
+  key up from it, so no release is sent. Over MRP, `AppleTv::click` is a
+  press (down and up). As a press does, a Menu click ends a held Siri
+  session, a click of Sleep or Wake sets or clears the sleep start, and a
+  Screensaver click is only queued.
 - `AppleTv::play_pause` in the screensaver, with an open Companion
   connection: sends Menu at once to wake the device and does not toggle.
   Right after the MRP connect, it then waits for the app's command list
@@ -128,9 +148,9 @@ First release, version 0.1.0.
   flags and `companion::Client::refresh_checks_connection` is false.
 - `turn_on` waits until 6 s have passed since the sleep started, because
   tvOS 27 ignores an earlier wake. The sleep start is the first `turn_off`
-  or Companion `press` of the Sleep key that worked, or asleep event, after
-  the last awake, screensaver or idle event, or `turn_on` or Wake key
-  `press` that worked 6 s or more after the start. On a closed connection,
+  or Companion `press` or `click` of the Sleep key that worked, or asleep
+  event, after the last awake, screensaver or idle event, or `turn_on` or
+  Wake key `press` or `click` that worked 6 s or more after the start. On a closed connection,
   `turn_on` fails at once with `Error::Closed`.
 - Now playing: title, artist, state, rate, position, duration, artwork,
   audio and subtitle languages, chapters, and the extra fields of the Apple
@@ -218,13 +238,13 @@ First release, version 0.1.0.
   - When Companion reported that the device is asleep, `start_siri` clicks,
     presses and releases the Siri key, sends no `_siriStart`, and fails
     with `Error::SiriAsleep`. `AppleTv::start_siri` does not use MRP then.
-  - A Menu key press while Siri is held sends `_siriStop` first. `ended`
-    is then true, and `finish` sends only the key up.
+  - A Menu key press or click while Siri is held sends `_siriStop` first.
+    `ended` is then true, and `finish` sends only the key up.
   - `_siriEndpoint` gets the error answer of a request without a handler
     (`_ec` 58822 in `RPErrorDomain`, no `_i`), because the iPhone remote
     has no handler for it. An endpoint does not end the session: `ended`
-    is true only after a Menu press, audio given after the endpoint is
-    sent, and `finish` and the drop still send `_siriStop`.
+    is true only after a Menu press or click, audio given after the
+    endpoint is sent, and `finish` and the drop still send `_siriStop`.
     `Event::SiriEndpoint` of `companion::Client::events` tells when the
     device stopped listening.
   - The connect sends `FetchSiriStatus`. Its answer sets `siri_enabled`
@@ -353,6 +373,11 @@ First release, version 0.1.0.
   has no handler.
 - **BREAKING** (`ratv-companion`): `message::TouchStop` has the field `id`,
   the touch id of the `_touchStart` answer, sent in `_i`.
+- **BREAKING** (`ratv-companion`): `message::HidCommand` has Apple's names
+  for the codes 15, 16, 18 and 19: `PageUp` (15), `PageDown` (16), `Mute`
+  (18) and `Power` (19). `PageUp` and `PageDown` were 18 and 19.
+  `ChannelIncrement` and `ChannelDecrement` are removed: use `PageUp` and
+  `PageDown`, which have the same codes.
 - `ratv_companion::message::encode` writes `_btHP` false for a request, as
   the iPhone remote does. Events and responses get none.
 - `ratv_companion::message`: `TvRemoteSessionStop` (`TVRCSessionStop`) and

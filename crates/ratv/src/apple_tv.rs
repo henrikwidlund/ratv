@@ -186,12 +186,30 @@ pub enum Key {
     Sleep,
     Wake,
     Guide,
+    /// Companion code 15. Needs Companion. The page up button and the
+    /// channel up button of the iPhone remote both send it. On tvOS 27.3 it
+    /// showed nothing while a video played, and nothing in a list.
     PageUp,
-    /// Opens Control Center.
+    /// Companion code 16. Needs Companion. The page down button and the
+    /// channel down button of the iPhone remote both send it. On tvOS 27.3
+    /// it showed nothing while a video played, and nothing in a list.
     PageDown,
+    /// The key of the Mute button of the iPhone remote, Companion code 18.
+    /// The iPhone shows that button only while the media control flags have
+    /// the volume bit ([`MediaControlFlags::VOLUME`]). This key is sent in
+    /// every state. On tvOS 27.3 the first press muted the content and the
+    /// second press ended the mute. Over MRP it is the button `Mute`, which
+    /// did the same on an AppleTV18,1 with tvOS 27.3.
+    Mute,
+    /// The key of the Power button of the iPhone remote, Companion code 19.
+    /// Needs Companion. The iPhone shows that button only for some devices.
+    /// This key is sent to every device. On tvOS 27.3 a press opened Control
+    /// Center, a hold of 2 s put the device to sleep, and a press while
+    /// asleep woke it. A wake by this key is not seen in the power state
+    /// that this library reports. [`AppleTv::turn_on`] and
+    /// [`AppleTv::turn_off`] are the calls that track the power state.
+    Power,
     Screensaver,
-    ChannelUp,
-    ChannelDown,
     /// Starts Siri.
     Siri,
 }
@@ -214,9 +232,9 @@ impl Key {
             Self::Guide => HidCommand::Guide,
             Self::PageUp => HidCommand::PageUp,
             Self::PageDown => HidCommand::PageDown,
+            Self::Mute => HidCommand::Mute,
+            Self::Power => HidCommand::Power,
             Self::Screensaver => HidCommand::Screensaver,
-            Self::ChannelUp => HidCommand::ChannelIncrement,
-            Self::ChannelDown => HidCommand::ChannelDecrement,
             Self::Siri => HidCommand::Siri,
             Self::TopMenu => return None,
         })
@@ -237,16 +255,28 @@ impl Key {
             Self::VolumeDown => Button::VolumeDown,
             Self::Sleep => Button::Suspend,
             Self::Wake => Button::Wakeup,
-            Self::Guide
-            | Self::PageUp
-            | Self::PageDown
-            | Self::Screensaver
-            | Self::ChannelUp
-            | Self::ChannelDown => return None,
+            Self::Mute => Button::Mute,
+            Self::Guide | Self::PageUp | Self::PageDown | Self::Power | Self::Screensaver => {
+                return None;
+            }
             Self::Siri => Button::Siri,
         })
     }
 }
+
+/// Checks that [`Key`] has no channel keys.
+///
+/// ```compile_fail
+/// let _ = ratv::Key::ChannelUp;
+/// ```
+///
+/// The page keys compile.
+///
+/// ```
+/// let _ = ratv::Key::PageUp;
+/// ```
+#[cfg(doctest)]
+struct KeyChannel;
 
 /// Key held down with [`AppleTv::key_down`].
 ///
@@ -408,6 +438,7 @@ impl Scrubs {
 ///
 /// let tv = AppleTv::connect(&endpoints, &credentials, &ClientOptions::default()).await?;
 /// tv.press(Key::Select).await?;
+/// tv.click(Key::Home).await?;
 /// tv.pause().await?;
 /// println!("{:?}", tv.now_playing().borrow().title);
 /// # Ok(())
@@ -846,7 +877,17 @@ impl AppleTv {
         self.need_mrp()?.artwork(width, height).await
     }
 
-    /// Presses and releases a key.
+    /// Presses and releases a key: a down and an up event.
+    /// Over Companion, the two events are queued together, so both are sent
+    /// or neither. The up event is not held back until the down event is
+    /// answered. The call then waits for both answers. When the events
+    /// were not sent, it fails with an error where [`Error::is_not_sent`]
+    /// is true. Else the result is the first of these that holds: the
+    /// error answer to the down event,
+    /// [`Error::Disconnected`] when the connection closed,
+    /// [`Error::NoAnswer`] when the down event got no answer in time, else
+    /// the result of the up event. See
+    /// [`companion::Client::press`](crate::companion::Client::press).
     /// Over MRP, and for [`Key::Screensaver`], the device does not answer,
     /// so `Ok` only means that the message was queued.
     /// Over Companion, [`Key::Sleep`] and [`Key::Wake`] set and clear the
@@ -855,6 +896,25 @@ impl AppleTv {
     pub async fn press(&self, key: Key) -> Result<(), Error> {
         match self.key_route(key)? {
             Route::Companion(c, hid) => c.press(hid).await,
+            Route::Mrp(m, button) => m.press(button).await,
+        }
+    }
+
+    /// Clicks a key. Over Companion this is one message, `_hidC` with
+    /// `_hBtS` 0: the device makes the key down and the key up from it, and
+    /// no release is sent. MRP has no such message, so over MRP this sends
+    /// the down and the up event of the button, as [`press`](Self::press).
+    /// The protocol is picked as for `press`: a key without a Companion
+    /// code ([`Key::TopMenu`]) goes over MRP.
+    /// Over MRP, and for [`Key::Screensaver`], the device does not answer,
+    /// so `Ok` only means that the message was queued.
+    /// Over Companion, a [`Key::Menu`] click ends a held Siri session, and
+    /// a [`Key::Sleep`] or [`Key::Wake`] click sets or clears the sleep
+    /// start that [`turn_on`](Self::turn_on) waits for, see
+    /// [`companion::Client::click`](crate::companion::Client::click).
+    pub async fn click(&self, key: Key) -> Result<(), Error> {
+        match self.key_route(key)? {
+            Route::Companion(c, hid) => c.click(hid).await,
             Route::Mrp(m, button) => m.press(button).await,
         }
     }
@@ -881,9 +941,13 @@ impl AppleTv {
         self.hold(Key::Select, Duration::from_secs(1)).await
     }
 
-    /// Opens Control Center with [`Key::PageDown`]. Needs Companion.
+    /// Opens Control Center with a press of [`Key::Power`]. Needs Companion.
+    /// On tvOS 27.3 the press opened Control Center. On a sleeping device it
+    /// woke the device, and the reported power state did not show that
+    /// wake. The iPhone remote opens Control Center with a hold of Home for
+    /// 2 s.
     pub async fn control_center(&self) -> Result<(), Error> {
-        self.press(Key::PageDown).await
+        self.press(Key::Power).await
     }
 
     /// Holds a key for `duration`. The key is released also if the
@@ -1607,8 +1671,9 @@ impl AppleTv {
     /// [`Error::SiriAsleep`] if Companion reported that the device is asleep;
     /// MRP is not tried then. The Siri key is pressed and released, and no
     /// Siri session starts. After a wake, wait for the awake state first
-    /// (see [`last_power_state`](Self::last_power_state)). A Menu key press over Companion ends
-    /// the Siri session, see [`companion::Client::button`]; that includes
+    /// (see [`last_power_state`](Self::last_power_state)). A Menu key press
+    /// or click over Companion ends the Siri session, see
+    /// [`companion::Client::button`]; that includes
     /// the Menu press of [`play_pause`](Self::play_pause) on the
     /// screensaver. See [`companion::Client::start_siri`] for the time limits
     /// and for what is sent when a message of the start fails.
@@ -2038,27 +2103,51 @@ mod tests {
 
     #[test]
     fn key_mapping() {
-        assert_eq!(Key::Select.hid(), Some(HidCommand::Select));
-        assert_eq!(Key::TopMenu.hid(), None);
-        assert_eq!(Key::Select.button(), Some(Button::Select));
-        assert_eq!(Key::Sleep.button(), Some(Button::Suspend));
-        assert_eq!(Key::Guide.hid(), Some(HidCommand::Guide));
-        assert_eq!(Key::PageDown.button(), None);
-        for key in [
-            Key::Up,
-            Key::Down,
-            Key::Left,
-            Key::Right,
-            Key::Menu,
-            Key::Home,
-            Key::PlayPause,
-            Key::VolumeUp,
-            Key::VolumeDown,
-            Key::Wake,
-        ] {
-            assert!(key.hid().is_some());
-            assert!(key.button().is_some());
+        // Companion command and MRP button of every key.
+        let keys = [
+            (Key::Up, Some(HidCommand::Up), Some(Button::Up)),
+            (Key::Down, Some(HidCommand::Down), Some(Button::Down)),
+            (Key::Left, Some(HidCommand::Left), Some(Button::Left)),
+            (Key::Right, Some(HidCommand::Right), Some(Button::Right)),
+            (Key::Select, Some(HidCommand::Select), Some(Button::Select)),
+            (Key::Menu, Some(HidCommand::Menu), Some(Button::Menu)),
+            (Key::Home, Some(HidCommand::Home), Some(Button::Home)),
+            (Key::TopMenu, None, Some(Button::TopMenu)),
+            (
+                Key::PlayPause,
+                Some(HidCommand::PlayPause),
+                Some(Button::PlayPause),
+            ),
+            (
+                Key::VolumeUp,
+                Some(HidCommand::VolumeUp),
+                Some(Button::VolumeUp),
+            ),
+            (
+                Key::VolumeDown,
+                Some(HidCommand::VolumeDown),
+                Some(Button::VolumeDown),
+            ),
+            (Key::Sleep, Some(HidCommand::Sleep), Some(Button::Suspend)),
+            (Key::Wake, Some(HidCommand::Wake), Some(Button::Wakeup)),
+            (Key::Guide, Some(HidCommand::Guide), None),
+            (Key::PageUp, Some(HidCommand::PageUp), None),
+            (Key::PageDown, Some(HidCommand::PageDown), None),
+            (Key::Mute, Some(HidCommand::Mute), Some(Button::Mute)),
+            (Key::Power, Some(HidCommand::Power), None),
+            (Key::Screensaver, Some(HidCommand::Screensaver), None),
+            (Key::Siri, Some(HidCommand::Siri), Some(Button::Siri)),
+        ];
+        for (key, hid, button) in keys {
+            assert_eq!(key.hid(), hid, "{key:?}");
+            assert_eq!(key.button(), button, "{key:?}");
         }
+        // The codes of the page, mute and power keys.
+        let code = |key: Key| key.hid().map(|c| c as u8);
+        assert_eq!(code(Key::PageUp), Some(15));
+        assert_eq!(code(Key::PageDown), Some(16));
+        assert_eq!(code(Key::Mute), Some(18));
+        assert_eq!(code(Key::Power), Some(19));
     }
 
     #[test]

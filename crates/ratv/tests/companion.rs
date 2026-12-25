@@ -2863,6 +2863,876 @@ async fn early_wake_key_keeps_sleep_start() {
     log.assert_closes(1).await;
 }
 
+/// The page, mute and power keys send the codes 15, 16, 18 and 19.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn page_mute_and_power_keys_send_their_codes() {
+    use ratv::Key;
+
+    let (tv, log) = apple_tv_with(Log::default()).await;
+    for key in [Key::PageUp, Key::PageDown, Key::Mute, Key::Power] {
+        tv.press(key).await.unwrap();
+    }
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
+    let hid = [
+        (15, 1),
+        (15, 2),
+        (16, 1),
+        (16, 2),
+        (18, 1),
+        (18, 2),
+        (19, 1),
+        (19, 2),
+    ];
+    assert_sent(&log, &hid, &[]);
+}
+
+/// The Mute key is sent also when the media control flags of the device
+/// lack the volume bit.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn mute_key_is_sent_without_volume_flag() {
+    let (tv, log) = apple_tv_with(Log {
+        media_flags: Some(0x003),
+        ..Log::default()
+    })
+    .await;
+    let flags = tv.companion().unwrap().media_controls().unwrap();
+    assert!(!flags.contains(MediaControlFlags::VOLUME), "{flags:?}");
+    tv.press(ratv::Key::Mute).await.unwrap();
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_sent(&log, &[(18, 1), (18, 2)], &[]);
+}
+
+/// `control_center` presses the power key: code 19 down, then up.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn control_center_presses_power_key() {
+    let (tv, log) = apple_tv_with(Log::default()).await;
+    tv.control_center().await.unwrap();
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_sent(&log, &[(19, 1), (19, 2)], &[]);
+}
+
+/// `control_center` with a full outbox fails with `QueueFull`, and the
+/// device gets no event of the power key.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn control_center_not_queued_sends_nothing() {
+    let (client, log, blocked) = connect_gated().await;
+    let tv = ratv::AppleTv::from_clients(Some(client.clone()), None, &options()).unwrap();
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let err = tv.control_center().await.unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    assert!(err.is_not_sent());
+    unblock_writes(&blocked);
+    settle_full(&client).await;
+    assert_sent(&log, &[], &[]);
+    // The next call works.
+    tv.control_center().await.unwrap();
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_sent(&log, &[(19, 1), (19, 2)], &[]);
+}
+
+/// True for the error answer of the fake device to a key event with the
+/// `_hBtS` value `state`, see `Log::error_keys`.
+const fn is_key_refusal(err: &Error, state: i64) -> bool {
+    matches!(
+        err,
+        Error::Companion(ratv_companion::Error::Device { code, .. }) if *code == -6700 - state
+    )
+}
+
+/// A press with a full outbox queues neither event.
+#[tokio::test]
+async fn press_with_full_outbox_sends_nothing() {
+    let (client, log, blocked) = connect_gated().await;
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let err = client.press(HidCommand::Select).await.unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    assert!(err.is_not_sent());
+    unblock_writes(&blocked);
+    settle_full(&client).await;
+    assert_eq!(log.lock().unwrap().hid, []);
+    // The next press works.
+    client.press(HidCommand::Select).await.unwrap();
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A press after `close` fails with `Closed` and queues nothing.
+#[tokio::test]
+async fn press_after_close_sends_nothing() {
+    let (client, log) = connect().await;
+    client.close().await.unwrap();
+    let err = client.press(HidCommand::Select).await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    assert!(err.is_not_sent());
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().hid, []);
+}
+
+/// Both events of a press are still in the outbox at the time limit: the
+/// press fails with `SendTimeout`, it is no silent timeout, and the device
+/// gets no event of the key when it reads again.
+#[tokio::test]
+async fn press_not_written_is_not_sent() {
+    // One silent timeout would close the connection.
+    let (client, log, blocked) = connect_gated_with(1).await;
+    block_writes(&client, &blocked).await;
+    pause_clock();
+    let err = client.press(HidCommand::Select).await.unwrap_err();
+    assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
+    assert!(err.is_not_sent());
+    unblock_writes(&blocked);
+    settle(&client).await;
+    assert!(client.is_connected());
+    assert_eq!(log.lock().unwrap().hid, []);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// The connection closes on its write limit while both events of a press
+/// are still in the outbox: the press fails with `Closed`, and the device
+/// gets no event of the key.
+#[tokio::test(start_paused = true)]
+async fn press_queued_at_write_limit_is_not_sent() {
+    let mut opts = options();
+    // Shorter than the timeout of 100 ms, so the write ends first.
+    opts.write_timeout = Duration::from_millis(50);
+    let (client, log, blocked) = connect_gated_options(opts).await;
+    block_writes(&client, &blocked).await;
+    let err = client.press(HidCommand::Select).await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    assert!(err.is_not_sent());
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason.as_deref(), Some(Error::Timeout)),
+        "{reason:?}"
+    );
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().hid, []);
+}
+
+/// The up event of a press does not wait for the answer to the down event.
+#[tokio::test]
+async fn press_sends_up_before_down_answer() {
+    let (client, log) = connect_with(Log {
+        held_keys: vec![(6, 1)],
+        ..Log::default()
+    })
+    .await;
+    // Boxed, so that its borrow of `client` ends when it is awaited.
+    let mut press = Box::pin(client.press(HidCommand::Select));
+    tokio::select! {
+        biased;
+        () = log.wait(|l| l.hid.len() >= 2) => {}
+        result = &mut press => panic!("press ended before the down answer: {result:?}"),
+    }
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    log.lock().unwrap().release(Held::Key(6, 1));
+    tokio::time::timeout(WAIT_LIMIT, press)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// Two presses that start before any answer: the device gets down and up
+/// of the first one, then down and up of the second one.
+#[tokio::test]
+async fn two_presses_do_not_mix() {
+    let (client, log) = connect().await;
+    // `biased` polls in order, and the first poll of a press queues it.
+    let both = async {
+        tokio::join!(
+            biased;
+            client.press(HidCommand::Up),
+            client.press(HidCommand::Down)
+        )
+    };
+    let (up, down) = tokio::time::timeout(WAIT_LIMIT, both).await.unwrap();
+    up.unwrap();
+    down.unwrap();
+    assert_eq!(log.lock().unwrap().hid, [(1, 1), (1, 2), (2, 1), (2, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A press whose future is dropped after its first poll still sends both
+/// events.
+#[tokio::test]
+async fn press_dropped_sends_both_events() {
+    let (client, log) = connect().await;
+    let mut press = Box::pin(client.press(HidCommand::Select));
+    // The first poll queues both events.
+    assert!(poll_once(press.as_mut()).is_none());
+    drop(press);
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// The device refuses the down event and answers the up event: the press
+/// returns the error of the down event, and the up event was sent.
+#[tokio::test]
+async fn press_down_refused() {
+    let (client, log) = connect_with(Log {
+        error_keys: vec![(6, 1)],
+        ..Log::default()
+    })
+    .await;
+    let err = client.press(HidCommand::Select).await.unwrap_err();
+    assert!(is_key_refusal(&err, 1), "{err}");
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// The device refuses both events: the press returns the error of the down
+/// event.
+#[tokio::test]
+async fn press_both_refused() {
+    let (client, log) = connect_with(Log {
+        error_keys: vec![(6, 1), (6, 2)],
+        ..Log::default()
+    })
+    .await;
+    let err = client.press(HidCommand::Select).await.unwrap_err();
+    assert!(is_key_refusal(&err, 1), "{err}");
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// The device refuses the down event and closes the connection when the up
+/// event arrives: the press returns the error of the down event.
+#[tokio::test]
+async fn press_down_refused_then_closed() {
+    let (client, log) = connect_with(Log {
+        error_keys: vec![(6, 1)],
+        close_keys: vec![(6, 2)],
+        ..Log::default()
+    })
+    .await;
+    let err = client.press(HidCommand::Select).await.unwrap_err();
+    assert!(is_key_refusal(&err, 1), "{err}");
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason.as_deref(), Some(Error::Disconnected)),
+        "{reason:?}"
+    );
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    log.no_close_check("the device closes first");
+}
+
+/// The device closes the connection when the down event arrives: the press
+/// fails with `Disconnected`, because its events left the outbox.
+#[tokio::test]
+async fn press_closed_by_device() {
+    let (client, log) = connect_with(Log {
+        close_keys: vec![(6, 1)],
+        ..Log::default()
+    })
+    .await;
+    let err = client.press(HidCommand::Select).await.unwrap_err();
+    assert!(matches!(err, Error::Disconnected), "{err}");
+    assert!(!err.is_not_sent());
+    assert_eq!(log.lock().unwrap().hid, [(6, 1)]);
+    log.no_close_check("the device closes first");
+}
+
+/// The device answers neither event: the press fails with `NoAnswer` after
+/// one timeout, and it counts as one silent timeout.
+#[tokio::test]
+async fn press_without_answers() {
+    let log = Log {
+        silent_keys: vec![(6, 1), (6, 2)],
+        ..Log::default()
+    };
+    let (client, log) = connect_short(log, 2).await;
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    let err = tokio::time::timeout(WAIT_LIMIT, client.press(HidCommand::Select))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("_hidC")), "{err}");
+    // One timeout of 100 ms for both answers.
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(100), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(150), "{elapsed:?}");
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    // A wait for a close that must not come. The paused clock moves only
+    // when all tasks wait, so the task has handled the timeout when this
+    // sleep ends.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(client.is_connected());
+    // The press counted: the second silent timeout closes the connection.
+    let err = tokio::time::timeout(WAIT_LIMIT, client.request(&Silent))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("silent")), "{err}");
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason.as_deref(), Some(Error::NoAnswer("requests"))),
+        "{reason:?}"
+    );
+    log.assert_closes(1).await;
+}
+
+/// The device does not answer the down event and refuses the up event: the
+/// press fails with `NoAnswer` at the time limit.
+#[tokio::test]
+async fn press_down_not_answered_up_refused() {
+    let log = Log {
+        silent_keys: vec![(6, 1)],
+        error_keys: vec![(6, 2)],
+        ..Log::default()
+    };
+    let (client, log) = connect_short(log, 2).await;
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    let err = tokio::time::timeout(WAIT_LIMIT, client.press(HidCommand::Select))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("_hidC")), "{err}");
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(100), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(150), "{elapsed:?}");
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// The device answers the down event and refuses the up event: the press
+/// returns the error of the up event.
+#[tokio::test]
+async fn press_up_refused() {
+    let (client, log) = connect_with(Log {
+        error_keys: vec![(6, 2)],
+        ..Log::default()
+    })
+    .await;
+    let err = client.press(HidCommand::Select).await.unwrap_err();
+    assert!(is_key_refusal(&err, 2), "{err}");
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// The device answers the down event late and never answers the up event:
+/// the press fails with `NoAnswer` when the timeout has passed since the
+/// call, not since the down answer.
+#[tokio::test]
+async fn press_up_not_answered() {
+    let log = Log {
+        held_keys: vec![(6, 1)],
+        silent_keys: vec![(6, 2)],
+        ..Log::default()
+    };
+    let (client, log) = connect_short(log, 1).await;
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    let answer_down = async {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        log.lock().unwrap().release(Held::Key(6, 1));
+    };
+    let both = async { tokio::join!(client.press(HidCommand::Select), answer_down) };
+    let (result, ()) = tokio::time::timeout(WAIT_LIMIT, both).await.unwrap();
+    let err = result.unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("_hidC")), "{err}");
+    // 100 ms from the call. From the down answer, it would be 160 ms.
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(100), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(150), "{elapsed:?}");
+    assert_eq!(log.lock().unwrap().hid, [(6, 1), (6, 2)]);
+    // The down answer was read, so this is no silent timeout: one would
+    // close the connection. The paused clock moves only when all tasks
+    // wait, so the task has handled the timeout when this sleep ends.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(client.is_connected());
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// The device does not answer the screensaver button, so `press` only
+/// queues its down and up events. It neither waits nor counts as a silent
+/// timeout, so the connection stays open.
+#[tokio::test]
+async fn screensaver_press_does_not_wait() {
+    // One silent timeout would close the connection.
+    let (client, log) = connect_short(Log::default(), 1).await;
+    pause_clock();
+    let short = Duration::from_millis(50);
+    // Own limit: shorter than the request timeout of 100 ms. A press that
+    // waits for the answers that never come would end it.
+    let sent = tokio::time::timeout(short, client.press(HidCommand::Screensaver)).await;
+    sent.unwrap().unwrap();
+    log.wait(|l| l.hid.len() >= 2).await;
+    assert_eq!(log.lock().unwrap().hid, [(11, 1), (11, 2)]);
+    // A wait for a close that must not come, past the request timeout.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(client.is_connected());
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Menu press while Siri is held sends `_siriStop` before the Menu key.
+#[tokio::test]
+async fn menu_press_sends_siri_stop_first() {
+    let (client, log) = connect().await;
+    let siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    client.press(HidCommand::Menu).await.unwrap();
+    assert!(siri.ended());
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "stop", "menu"]
+    );
+    assert_eq!(log.lock().unwrap().hid[2..], [(5, 1), (5, 2)]);
+    drop((siri, client));
+    log.assert_closes(1).await;
+}
+
+/// A Sleep press stores the sleep start, so `turn_on` right after it waits
+/// until the Wake can work.
+#[tokio::test(start_paused = true)]
+async fn turn_on_waits_after_sleep_press() {
+    let (client, log) = connect_with(Log::default()).await;
+    let start = tokio::time::Instant::now();
+    client.press(HidCommand::Sleep).await.unwrap();
+    let took = turn_on_after(&client, start).await;
+    assert!(took >= Duration::from_secs(6), "{took:?}");
+    assert_eq!(
+        log.lock().unwrap().hid,
+        [(12, 1), (12, 2), (13, 1), (13, 2)]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Sleep press that the device refuses stores no sleep start, so
+/// `turn_on` presses Wake at once.
+#[tokio::test(start_paused = true)]
+async fn refused_sleep_press_stores_no_sleep_start() {
+    let (client, log) = connect_with(Log {
+        error_keys: vec![(12, 2)],
+        ..Log::default()
+    })
+    .await;
+    let err = client.press(HidCommand::Sleep).await.unwrap_err();
+    assert!(is_key_refusal(&err, 2), "{err}");
+    let start = tokio::time::Instant::now();
+    let took = turn_on_after(&client, start).await;
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert_eq!(
+        log.lock().unwrap().hid,
+        [(12, 1), (12, 2), (13, 1), (13, 2)]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A click is one `_hidC` message with `_hBtS` 0, and nothing else.
+#[tokio::test]
+async fn click_is_one_message() {
+    let (client, log) = connect().await;
+    client.click(HidCommand::Home).await.unwrap();
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().hid, [(7, 0)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// The device refuses a click: the click returns that error and sends no
+/// release.
+#[tokio::test]
+async fn click_refused_sends_no_release() {
+    let (client, log) = connect_with(Log {
+        error_keys: vec![(6, 0)],
+        ..Log::default()
+    })
+    .await;
+    let err = client.click(HidCommand::Select).await.unwrap_err();
+    assert!(is_key_refusal(&err, 0), "{err}");
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().hid, [(6, 0)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A click whose future is dropped before the answer sends no release.
+#[tokio::test]
+async fn click_dropped_sends_no_release() {
+    let (client, log) = connect_with(Log {
+        held_keys: vec![(6, 0)],
+        ..Log::default()
+    })
+    .await;
+    // Boxed, so that its borrow of `client` ends when it is dropped.
+    let mut click = Box::pin(client.click(HidCommand::Select));
+    tokio::select! {
+        biased;
+        () = log.wait(|l| !l.hid.is_empty()) => {}
+        result = &mut click => panic!("click ended before its answer: {result:?}"),
+    }
+    drop(click);
+    log.lock().unwrap().release(Held::Key(6, 0));
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().hid, [(6, 0)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A click with a full outbox fails with `QueueFull` and sends nothing.
+#[tokio::test]
+async fn click_with_full_outbox_sends_nothing() {
+    let (client, log, blocked) = connect_gated().await;
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let err = client.click(HidCommand::Select).await.unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    assert!(err.is_not_sent());
+    unblock_writes(&blocked);
+    settle_full(&client).await;
+    assert_eq!(log.lock().unwrap().hid, []);
+    // The next click works.
+    client.click(HidCommand::Select).await.unwrap();
+    assert_eq!(log.lock().unwrap().hid, [(6, 0)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A click that the device does not answer fails with `NoAnswer` and counts
+/// as a silent timeout: with `max_silent_timeouts` 1 the connection closes.
+#[tokio::test]
+async fn click_without_answer_closes() {
+    let log = Log {
+        silent_keys: vec![(6, 0)],
+        ..Log::default()
+    };
+    let (client, log) = connect_short(log, 1).await;
+    pause_clock();
+    let err = tokio::time::timeout(WAIT_LIMIT, client.click(HidCommand::Select))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("_hidC")), "{err}");
+    assert!(!err.is_not_sent());
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason.as_deref(), Some(Error::NoAnswer("requests"))),
+        "{reason:?}"
+    );
+    assert_eq!(log.lock().unwrap().hid, [(6, 0)]);
+    log.assert_closes(1).await;
+}
+
+/// A click after `close` fails with `Closed` and sends nothing.
+#[tokio::test]
+async fn click_after_close_sends_nothing() {
+    let (client, log) = connect().await;
+    client.close().await.unwrap();
+    let err = client.click(HidCommand::Select).await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    assert!(err.is_not_sent());
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().hid, []);
+}
+
+/// Two clicks that are queued one after the other, before the first answer:
+/// the device gets them in that order.
+#[tokio::test]
+async fn two_clicks_keep_their_order() {
+    let (client, log) = connect_with(Log {
+        held_keys: vec![(1, 0)],
+        ..Log::default()
+    })
+    .await;
+    // `biased` polls in order, and the first poll of a click queues it.
+    // Boxed, so that its borrow of `client` ends when it is awaited.
+    let mut both = Box::pin(async {
+        tokio::join!(
+            biased;
+            client.click(HidCommand::Up),
+            client.click(HidCommand::Down)
+        )
+    });
+    tokio::select! {
+        biased;
+        () = log.wait(|l| l.hid.len() >= 2) => {}
+        result = &mut both => panic!("clicks ended before the first answer: {result:?}"),
+    }
+    assert_eq!(log.lock().unwrap().hid, [(1, 0), (2, 0)]);
+    log.lock().unwrap().release(Held::Key(1, 0));
+    let (up, down) = tokio::time::timeout(WAIT_LIMIT, both).await.unwrap();
+    up.unwrap();
+    down.unwrap();
+    assert_eq!(log.lock().unwrap().hid, [(1, 0), (2, 0)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A click that is still in the outbox at the time limit fails with
+/// `SendTimeout`, it is no silent timeout, and the device gets no `_hidC`
+/// when it reads again.
+#[tokio::test]
+async fn click_not_written_is_not_sent() {
+    // One silent timeout would close the connection.
+    let (client, log, blocked) = connect_gated_with(1).await;
+    block_writes(&client, &blocked).await;
+    pause_clock();
+    let err = client.click(HidCommand::Select).await.unwrap_err();
+    assert!(matches!(err, Error::SendTimeout("_hidC")), "{err}");
+    assert!(err.is_not_sent());
+    unblock_writes(&blocked);
+    settle(&client).await;
+    assert!(client.is_connected());
+    assert_eq!(log.lock().unwrap().hid, []);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// The device does not answer the screensaver button, so `click` only
+/// queues its message. It neither waits nor counts as a silent timeout, so
+/// the connection stays open.
+#[tokio::test]
+async fn screensaver_click_does_not_wait() {
+    // One silent timeout would close the connection.
+    let (client, log) = connect_short(Log::default(), 1).await;
+    pause_clock();
+    let short = Duration::from_millis(50);
+    // Own limit: shorter than the request timeout of 100 ms. A click that
+    // waits for the answer that never comes would end it.
+    let sent = tokio::time::timeout(short, client.click(HidCommand::Screensaver)).await;
+    sent.unwrap().unwrap();
+    log.wait(|l| !l.hid.is_empty()).await;
+    // A wait for a close that must not come, past the request timeout.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(client.is_connected());
+    assert_eq!(log.lock().unwrap().hid, [(11, 0)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Menu click while Siri is held sends `_siriStop` before the click.
+#[tokio::test]
+async fn menu_click_sends_siri_stop_first() {
+    let (client, log) = connect().await;
+    let siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    client.click(HidCommand::Menu).await.unwrap();
+    assert!(siri.ended());
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "stop", "menu click"]
+    );
+    assert_eq!(log.lock().unwrap().hid[2..], [(5, 0)]);
+    drop((siri, client));
+    log.assert_closes(1).await;
+}
+
+/// A Menu click that does not fit in the outbox still ends the Siri
+/// session: `_siriStop` skips the outbox size limit, and no Menu click is
+/// sent.
+#[tokio::test]
+async fn menu_click_not_queued_still_ends_siri() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    let siri = client
+        .start_siri(&companion::SiriOptions::default())
+        .await
+        .unwrap();
+    // The answer to `_siriStart` comes before the writes are blocked.
+    settle(&client).await;
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let err = client.click(HidCommand::Menu).await.unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    assert!(siri.ended());
+    unblock_writes(&blocked);
+    // Not `settle`: its request does not fit while the outbox is full.
+    log.wait(|l| l.siri.len() >= 4).await;
+    settle_full(&client).await;
+    siri.finish().await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().siri,
+        ["click", "down", "start", "stop", "up"]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Menu click without a Siri session sends no `_siriStop`.
+#[tokio::test]
+async fn menu_click_without_siri_sends_no_stop() {
+    let (client, log) = connect().await;
+    client.click(HidCommand::Menu).await.unwrap();
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().siri, ["menu click"]);
+    assert_eq!(log.lock().unwrap().hid, [(5, 0)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Sleep click stores the sleep start, so `turn_on` right after it waits
+/// until the Wake can work, as after a Sleep press.
+#[tokio::test(start_paused = true)]
+async fn turn_on_waits_after_sleep_click() {
+    let (client, log) = connect_with(Log::default()).await;
+    let start = tokio::time::Instant::now();
+    client.click(HidCommand::Sleep).await.unwrap();
+    let took = turn_on_after(&client, start).await;
+    assert!(took >= Duration::from_secs(6), "{took:?}");
+    assert_eq!(log.lock().unwrap().hid, [(12, 0), (13, 1), (13, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Wake click 7 s after the sleep start clears it, so the next
+/// `turn_off` starts a new sleep and `turn_on` waits again.
+#[tokio::test(start_paused = true)]
+async fn wake_click_clears_sleep_start() {
+    let (client, log) = connect_with(Log::default()).await;
+    client.turn_off().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    client.click(HidCommand::Wake).await.unwrap();
+    let start = tokio::time::Instant::now();
+    client.turn_off().await.unwrap();
+    let took = turn_on_after(&client, start).await;
+    assert!(took >= Duration::from_secs(6), "{took:?}");
+    assert_eq!(
+        log.lock().unwrap().hid,
+        [
+            (12, 1),
+            (12, 2),
+            (13, 0),
+            (12, 1),
+            (12, 2),
+            (13, 1),
+            (13, 2)
+        ]
+    );
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A Sleep click that the device refuses stores no sleep start, so
+/// `turn_on` presses Wake at once.
+#[tokio::test(start_paused = true)]
+async fn refused_sleep_click_stores_no_sleep_start() {
+    let (client, log) = connect_with(Log {
+        error_keys: vec![(12, 0)],
+        ..Log::default()
+    })
+    .await;
+    let err = client.click(HidCommand::Sleep).await.unwrap_err();
+    assert!(is_key_refusal(&err, 0), "{err}");
+    let start = tokio::time::Instant::now();
+    let took = turn_on_after(&client, start).await;
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert_eq!(log.lock().unwrap().hid, [(12, 0), (13, 1), (13, 2)]);
+    drop(client);
+    log.assert_closes(1).await;
+}
+
+/// `AppleTv::click` of a key without a Companion code needs MRP: a handle
+/// with only Companion fails with `NotConnected(Mrp)` and sends nothing.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn click_of_mrp_only_key_without_mrp() {
+    use ratv::{Key, Protocol};
+
+    let (tv, log) = apple_tv_with(Log::default()).await;
+    let err = tv.click(Key::TopMenu).await.unwrap_err();
+    assert!(matches!(err, Error::NotConnected(Protocol::Mrp)), "{err}");
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_sent(&log, &[], &[]);
+}
+
+/// Limit of the allocations of one `press` call after the first one.
+const PRESS_ALLOCATIONS: u64 = 8;
+
+/// A `press` after the first one allocates no more than
+/// [`PRESS_ALLOCATIONS`]. The counter is per thread, so the fake device
+/// runs on its own thread and its allocations do not count.
+#[test]
+fn press_allocations() {
+    use allocation_counter::measure;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    let rt = runtime();
+    let (creds, controller) = rt.block_on(pair());
+    let log = Fake::default();
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    let device_log = log.clone();
+    let device = std::thread::spawn(move || {
+        runtime().block_on(device_session(device_io, controller, device_log));
+    });
+    let client = rt
+        .block_on(companion::Client::connect_stream(
+            client_io,
+            &creds,
+            &options(),
+        ))
+        .unwrap();
+    // The first call sizes the buffers.
+    rt.block_on(client.press(HidCommand::Menu)).unwrap();
+    assert_eq!(log.lock().unwrap().hid, [(5, 1), (5, 2)]);
+    let keys = [
+        (HidCommand::Up, 1),
+        (HidCommand::Down, 2),
+        (HidCommand::Left, 3),
+        (HidCommand::Right, 4),
+        (HidCommand::Select, 6),
+    ];
+    for (presses, (key, code)) in (2..).zip(keys) {
+        let info = measure(|| rt.block_on(client.press(key)).unwrap());
+        // The device got the down and the up event of this key.
+        let hid = log.lock().unwrap().hid.clone();
+        assert_eq!(hid.len(), 2 * presses, "{hid:?}");
+        assert_eq!(hid[hid.len() - 2..], [(code, 1), (code, 2)]);
+        assert!(
+            info.count_total <= PRESS_ALLOCATIONS,
+            "press of {key:?} allocated {info:?}"
+        );
+    }
+    drop(client);
+    rt.block_on(log.assert_closes(1));
+    device.join().unwrap();
+}
+
 /// Waits until the device has read all messages that were sent before.
 async fn settle(client: &companion::Client) {
     client.volume().await.unwrap();

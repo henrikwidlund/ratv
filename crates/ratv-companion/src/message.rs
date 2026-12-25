@@ -320,11 +320,15 @@ pub enum HidCommand {
     Sleep = 12,
     Wake = 13,
     PlayPause = 14,
-    ChannelIncrement = 15,
-    ChannelDecrement = 16,
+    /// Apple names this code `PageUp`.
+    PageUp = 15,
+    /// Apple names this code `PageDown`.
+    PageDown = 16,
     Guide = 17,
-    PageUp = 18,
-    PageDown = 19,
+    /// Apple names this code `Mute`.
+    Mute = 18,
+    /// Apple names this code `Power`.
+    Power = 19,
 }
 
 /// Button state for [`Hid`].
@@ -337,7 +341,7 @@ pub enum ButtonState {
     Up = 2,
 }
 
-/// Presses or releases a button. A click is `Down` followed by `Up`.
+/// Presses or releases a button. A press is `Down` followed by `Up`.
 #[derive(Debug, Clone, Copy)]
 pub struct Hid {
     /// Button.
@@ -359,10 +363,11 @@ impl Outgoing for Hid {
 
 /// Clicks a button with one message: `_hidC` with `_hBtS` 0.
 ///
-/// A [`Hid`] click is two messages, `Down` and `Up`, and the sender chooses
+/// A [`Hid`] press is two messages, `Down` and `Up`, and the sender chooses
 /// the time between them. Here the device makes the key down and the key up
 /// itself, so no release is sent after it. The iPhone remote sends it for
-/// [`HidCommand::Siri`] before it holds that key.
+/// [`HidCommand::Siri`] before it holds that key, and for Mute, Home, the
+/// left arrow and `PlayPause` from its player command handler.
 #[derive(Debug, Clone, Copy)]
 pub struct HidClick {
     /// Button.
@@ -1327,6 +1332,34 @@ mod tests {
             Some(2)
         );
         assert!(session_start_response(&m).is_err());
+    }
+
+    #[test]
+    fn hid_command_codes() {
+        let codes = [
+            (HidCommand::Up, 1),
+            (HidCommand::Down, 2),
+            (HidCommand::Left, 3),
+            (HidCommand::Right, 4),
+            (HidCommand::Menu, 5),
+            (HidCommand::Select, 6),
+            (HidCommand::Home, 7),
+            (HidCommand::VolumeUp, 8),
+            (HidCommand::VolumeDown, 9),
+            (HidCommand::Siri, 10),
+            (HidCommand::Screensaver, 11),
+            (HidCommand::Sleep, 12),
+            (HidCommand::Wake, 13),
+            (HidCommand::PlayPause, 14),
+            (HidCommand::PageUp, 15),
+            (HidCommand::PageDown, 16),
+            (HidCommand::Guide, 17),
+            (HidCommand::Mute, 18),
+            (HidCommand::Power, 19),
+        ];
+        for (command, code) in codes {
+            assert_eq!(command as u8, code, "{command:?}");
+        }
     }
 
     #[test]

@@ -2260,6 +2260,8 @@ async fn apple_tv_falls_back_to_mrp() {
     let log = device.log.lock().unwrap();
     assert_eq!(log.buttons[0], (1, 0x89, true));
     assert_eq!(log.buttons[2], (0x0c, 0x60, true));
+    // Only the two presses: `control_center` sent no button event.
+    assert_eq!(log.buttons.len(), 4);
     assert_eq!(
         log.commands,
         [
@@ -2599,6 +2601,97 @@ async fn drop_of_last_clone_is_graceful() {
     let log = device.log.lock().unwrap();
     assert!(log.teardown);
     assert_eq!(log.buttons.len(), 2);
+}
+
+/// With only MRP, `Key::Mute` sends the MRP button `Mute`, and `Key::Power`,
+/// which has no MRP button, sends nothing.
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn mute_and_power_keys_with_only_mrp() {
+    use ratv::{AppleTv, Endpoints, Key, Protocol};
+
+    let device = start_device().await;
+    let endpoints = Endpoints::new(
+        None,
+        Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+    );
+    let tv = AppleTv::connect(&endpoints, &credentials(), &options())
+        .await
+        .unwrap();
+    let err = tv.press(Key::Power).await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotConnected(Protocol::Companion)),
+        "{err}"
+    );
+    tv.press(Key::Mute).await.unwrap();
+    tv.close().await.unwrap();
+    // The device counts each close after the end of its stream, so it has
+    // handled the button events, which have no answer.
+    device.log.assert_closes(3).await;
+    assert_eq!(
+        device.log.lock().unwrap().buttons,
+        [(0x0c, 0xe2, true), (0x0c, 0xe2, false)]
+    );
+}
+
+/// Handle with only MRP on `device`.
+#[cfg(feature = "companion")]
+async fn mrp_only_tv(device: &Device) -> ratv::AppleTv {
+    let client = connect_to(device).await;
+    ratv::AppleTv::from_clients(None, Some(client), &options()).unwrap()
+}
+
+/// With only MRP, `click` sends the down and the up event of the MRP
+/// button, and `Ok` means that they were queued.
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn click_with_only_mrp_is_a_press() {
+    let device = start_device().await;
+    let tv = mrp_only_tv(&device).await;
+    tv.click(ratv::Key::Select).await.unwrap();
+    tv.close().await.unwrap();
+    // The device counts each close after the end of its stream, so it has
+    // handled the button events, which have no answer.
+    device.log.assert_closes(3).await;
+    assert_eq!(
+        device.log.lock().unwrap().buttons,
+        [(1, 0x89, true), (1, 0x89, false)]
+    );
+}
+
+/// With only MRP, `click(Key::Home)` sends the MRP button `Home` down and
+/// up.
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn click_home_with_only_mrp() {
+    let device = start_device().await;
+    let tv = mrp_only_tv(&device).await;
+    tv.click(ratv::Key::Home).await.unwrap();
+    tv.close().await.unwrap();
+    // The device counts each close after the end of its stream, so it has
+    // handled the button events, which have no answer.
+    device.log.assert_closes(3).await;
+    assert_eq!(
+        device.log.lock().unwrap().buttons,
+        [(0x0c, 0x40, true), (0x0c, 0x40, false)]
+    );
+}
+
+/// With only MRP, `click` of `Key::Power`, which has no MRP button, fails
+/// with `NotConnected(Companion)` and sends nothing.
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn click_of_companion_only_key_with_only_mrp() {
+    let device = start_device().await;
+    let tv = mrp_only_tv(&device).await;
+    let err = tv.click(ratv::Key::Power).await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotConnected(ratv::Protocol::Companion)),
+        "{err}"
+    );
+    tv.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    assert_eq!(device.log.lock().unwrap().buttons, []);
 }
 
 /// A `Siri` holds a clone: the connection stays open until it is finished.

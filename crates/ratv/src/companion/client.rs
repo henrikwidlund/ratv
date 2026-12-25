@@ -293,9 +293,10 @@ struct Shared {
     now_playing_known: AtomicU8,
     /// Request that [`Client::refresh`] waits for, see [`PROBE_NOW_PLAYING`].
     refresh_probe: AtomicU8,
-    /// When the device started to sleep: the first Sleep click that
-    /// succeeded or asleep event after the last awake, screensaver or idle
-    /// event, or Wake click that succeeded 6 s or more after the start. See
+    /// When the device started to sleep: the first Sleep press or click
+    /// that succeeded or asleep event after the last awake, screensaver or
+    /// idle event, or Wake press or click that succeeded 6 s or more after
+    /// the start. See
     /// [`Shared::clicked`]. `None` while it is awake.
     asleep_at: Mutex<Option<tokio::time::Instant>>,
     /// Last power state, see [`attention_code`] and [`WOKE`].
@@ -454,10 +455,10 @@ impl Shared {
         }
     }
 
-    /// Updates the sleep start after a click that worked. A Sleep click
-    /// stores it when none is known. A Wake click sent at `sent`, 6 s or
-    /// more after the start, clears it; an earlier Wake can be ignored by
-    /// the device, so it keeps the start.
+    /// Updates the sleep start after a press or a click that worked. A
+    /// Sleep key stores it when none is known. A Wake key sent at `sent`,
+    /// 6 s or more after the start, clears it; an earlier Wake can be
+    /// ignored by the device, so it keeps the start.
     fn clicked(&self, command: HidCommand, sent: tokio::time::Instant) {
         if !matches!(command, HidCommand::Sleep | HidCommand::Wake) {
             return;
@@ -1322,8 +1323,9 @@ impl Client {
     /// true. This holds for every call that presses Menu over this
     /// connection, for example [`press`](Self::press),
     /// [`hold`](Self::hold), [`button_down`](Self::button_down) and
-    /// [`double_tap`](Self::double_tap). When the Menu press then fails, for
-    /// example with [`Error::QueueFull`], the session is still ended. A Menu
+    /// [`double_tap`](Self::double_tap). A Menu [`click`](Self::click) ends
+    /// it too. When the Menu press then fails, for example with
+    /// [`Error::QueueFull`], the session is still ended. A Menu
     /// release does not end it. When the `Siri` already read that its
     /// `_siriStart` was not sent, the Menu press sends no `_siriStop` and
     /// `ended` stays false.
@@ -1339,17 +1341,199 @@ impl Client {
         }
     }
 
-    /// Clicks a button (press and release). A [`HidCommand::Screensaver`]
-    /// press is only queued, as in [`button_down`](Self::button_down).
+    /// Presses a button: a down and an up event. The two events are queued
+    /// together, so the device gets both or neither. The up event is not
+    /// held back until the down event is answered, and it skips the outbox
+    /// size limit. The call then waits for both answers, with one time
+    /// limit for both: [`ClientOptions::timeout`] from the call.
     ///
-    /// A [`HidCommand::Sleep`] or [`HidCommand::Wake`] click that works sets
+    /// The device gets no event when the call fails with [`Error::Closed`],
+    /// [`Error::QueueFull`] or [`Error::SendTimeout`]. After the two events
+    /// left the outbox, the result is the first of these that holds:
+    ///
+    /// 1. The error answer to the down event. The call still waits for the up answer before it
+    ///    returns.
+    /// 2. The connection closed: [`Error::Disconnected`].
+    /// 3. The down event got no answer in time: [`Error::NoAnswer`].
+    /// 4. The result of the up event: its error answer, [`Error::NoAnswer`] when it got no answer
+    ///    in time, or `Ok`.
+    ///
+    /// A press counts at most one time toward
+    /// [`ClientOptions::max_silent_timeouts`]. When the future is dropped
+    /// after its first poll, both events are still sent.
+    ///
+    /// A [`HidCommand::Screensaver`] press is only queued, as in
+    /// [`button_down`](Self::button_down).
+    ///
+    /// A [`HidCommand::Sleep`] or [`HidCommand::Wake`] press that works sets
     /// or clears the sleep start that [`turn_on`](Self::turn_on) waits for,
-    /// as [`turn_off`](Self::turn_off) and `turn_on` do. This click does not
+    /// as [`turn_off`](Self::turn_off) and `turn_on` do. This press does not
     /// wait: a Wake less than 6 s after the sleep start can be ignored by
     /// the device. Use `turn_on` to wake the device.
     pub async fn press(&self, command: HidCommand) -> Result<(), Error> {
         let sent = tokio::time::Instant::now();
-        self.button_down(command).await?.release().await?;
+        if command == HidCommand::Menu {
+            self.end_siri();
+        }
+        if let Some((down, up)) = self.queue_press(command)? {
+            self.wait_press(down, up).await?;
+        }
+        self.inner.shared.clicked(command, sent);
+        Ok(())
+    }
+
+    /// Queues the down and the up event of `command` under one lock of the
+    /// outbox, both or neither. The outbox size limit is checked for the
+    /// down event, and the up event skips it. Both are requests with the
+    /// same time limit, and they count as one silent timeout. The device
+    /// does not answer [`HidCommand::Screensaver`], so its two events are
+    /// queued without a reply to wait for: `None`.
+    ///
+    /// The device gets both events or neither. This rule rests on two
+    /// facts. The background task sends the outbox as one batch, so the two
+    /// events leave the outbox together. And
+    /// [`press_timed_out`](Self::press_timed_out) removes both under one
+    /// lock. Code that sends the outbox message by message needs a rule for
+    /// a down event that was sent while its up event is still queued.
+    fn queue_press(
+        &self,
+        command: HidCommand,
+    ) -> Result<Option<(PendingReply, PendingReply)>, Error> {
+        let (x1, x2) = (self.next_xid(), self.next_xid());
+        let id = <Hid as Outgoing>::ID;
+        tracing::trace!(parent: &self.inner.span, id, x1, x2, "press");
+        let replies =
+            (command != HidCommand::Screensaver).then(|| (oneshot::channel(), oneshot::channel()));
+        let reads = self.inner.shared.reads.load(Ordering::Relaxed);
+        let seq = self.inner.silent.seq.load(Ordering::Relaxed);
+        let deadline = self.deadline();
+        let state = |state| Hid { command, state };
+        let (q1, q2, replies) = {
+            let mut out = self.inner.shared.outbox();
+            // Checked while locked: the task clears `pending` after the link closes.
+            if !self.inner.link.is_open() {
+                return Err(Error::Closed);
+            }
+            let q1 = out.push(&state(ButtonState::Down), x1, false)?;
+            let q2 = match out.push(&state(ButtonState::Up), x2, true) {
+                Ok(q2) => q2,
+                Err(err) => {
+                    // The task cannot take the down event while the outbox is locked.
+                    let removed = out.remove(q1);
+                    debug_assert!(removed);
+                    return Err(err);
+                }
+            };
+            let replies = replies.map(|((reply1, rx1), (reply2, rx2))| {
+                out.pending.retain(|(_, tx)| !tx.is_closed());
+                out.pending.push((x1, reply1));
+                out.pending.push((x2, reply2));
+                (rx1, rx2)
+            });
+            (q1, q2, replies)
+        };
+        self.inner.shared.wake.notify_one();
+        let pending = |xid, rx, queued| PendingReply {
+            id,
+            xid,
+            rx,
+            deadline,
+            queued,
+            reads,
+            seq,
+        };
+        Ok(replies.map(|(rx1, rx2)| (pending(x1, rx1, q1), pending(x2, rx2, q2))))
+    }
+
+    /// Waits for the answers to the two requests of
+    /// [`queue_press`](Self::queue_press), at most until their time limit.
+    /// The result is the first of these that holds:
+    ///
+    /// 1. The error answer to the down request. It is returned after the wait for the up answer.
+    /// 2. The connection closed: [`Error::Closed`] if the two requests were still in the outbox,
+    ///    else [`Error::Disconnected`].
+    /// 3. The down request got no answer in time: the error of
+    ///    [`press_timed_out`](Self::press_timed_out).
+    /// 4. The result of the up request, with the same error when it got no answer in time.
+    ///
+    /// The device gets both events or neither. This rule rests on the
+    /// outbox being sent as one batch and on the one lock for both removes,
+    /// see [`queue_press`](Self::queue_press).
+    async fn wait_press(&self, mut down: PendingReply, mut up: PendingReply) -> Result<(), Error> {
+        let deadline = down.deadline;
+        let pressed = match tokio::time::timeout_at(deadline, &mut down.rx).await {
+            Ok(Ok(reply)) => self.reply_read(&down, reply),
+            // The task has ended and takes nothing more from the outbox, so
+            // the up request is in the outbox exactly when the down request is.
+            Ok(Err(_)) => return Err(self.reply_closed(&down)),
+            Err(_) => return Err(self.press_timed_out(&down, &up)),
+        };
+        let released = tokio::time::timeout_at(deadline, &mut up.rx).await;
+        // The error answer to the down request comes first.
+        pressed?;
+        match released {
+            Ok(Ok(reply)) => self.reply_read(&up, reply),
+            Ok(Err(_)) => Err(self.reply_closed(&up)),
+            Err(_) => Err(self.press_timed_out(&down, &up)),
+        }
+    }
+
+    /// The time limit of the two requests of a press passed. Takes the lock
+    /// of the outbox one time and removes both requests under it. They are
+    /// in the same batch, so one check decides both. Both removed:
+    /// [`Error::SendTimeout`], and the device gets no event of the key.
+    /// Else the task has taken both: [`Error::NoAnswer`], and the timeout
+    /// counts one time toward [`ClientOptions::max_silent_timeouts`].
+    ///
+    /// With one lock for each remove, the task could take the batch
+    /// between the two, and the device would get one event without the
+    /// other.
+    fn press_timed_out(&self, down: &PendingReply, up: &PendingReply) -> Error {
+        let removed = {
+            let mut out = self.inner.shared.outbox();
+            let removed = out.remove(up.queued);
+            let down_removed = out.remove(down.queued);
+            debug_assert_eq!(removed, down_removed);
+            removed
+        };
+        let (id, x1, x2) = (down.id, down.xid, up.xid);
+        tracing::debug!(parent: &self.inner.span, id, x1, x2, removed, "press timed out");
+        if removed {
+            // Never sent, so it does not show that the device stopped answering.
+            return Error::SendTimeout(id);
+        }
+        self.timed_out(down.reads, down.seq);
+        Error::NoAnswer(id)
+    }
+
+    /// Clicks a button with one message: `_hidC` with `_hBtS` 0. The device
+    /// makes the key down and the key up from it, so no release is sent,
+    /// also when the call fails or its future is dropped. Fails as
+    /// [`request`](Self::request) does.
+    ///
+    /// The device does not answer [`HidCommand::Screensaver`], so that click
+    /// is only queued and `Ok` means only that.
+    ///
+    /// A [`HidCommand::Menu`] click ends the Siri session of a
+    /// [`Siri`](super::Siri) of this connection, as a Menu press does, see
+    /// [`button`](Self::button): `_siriStop` is sent before the click, also
+    /// when the click then fails.
+    ///
+    /// A [`HidCommand::Sleep`] or [`HidCommand::Wake`] click that works sets
+    /// or clears the sleep start that [`turn_on`](Self::turn_on) waits for,
+    /// as a [`press`](Self::press) of that key does. A click that fails
+    /// changes nothing.
+    pub async fn click(&self, command: HidCommand) -> Result<(), Error> {
+        let sent = tokio::time::Instant::now();
+        if command == HidCommand::Menu {
+            self.end_siri();
+        }
+        let msg = HidClick { command };
+        if command == HidCommand::Screensaver {
+            self.send_event(&msg).await?;
+        } else {
+            self.request(&msg).await?;
+        }
         self.inner.shared.clicked(command, sent);
         Ok(())
     }
@@ -1377,14 +1561,14 @@ impl Client {
         Ok(hold)
     }
 
-    /// Clicks a button two times fast. [`HidCommand::Home`] opens the app switcher.
+    /// Presses a button two times fast. [`HidCommand::Home`] opens the app switcher.
     ///
-    /// All events are sent before waiting for answers, so the device sees a double click.
+    /// All events are sent before waiting for answers, so the device sees a double tap.
     /// [`HidCommand::Screensaver`] events are only queued, as in [`button`](Self::button).
     /// When it fails, some of the 4 messages can still be sent, also with an
     /// error where [`Error::is_not_sent`] is true. When it fails or its
-    /// future is dropped, a release is queued, unless the first press was
-    /// not sent.
+    /// future is dropped, a release is queued, unless the first down event
+    /// was not sent.
     pub async fn double_tap(&self, command: HidCommand) -> Result<(), Error> {
         let mut held = ButtonHold {
             client: self.clone(),
@@ -1768,12 +1952,13 @@ impl Client {
     /// tvOS 27 ignores a Wake that comes less than about 5 s after the device
     /// starts to sleep. So this waits until 6 s have passed since the sleep
     /// started, then sends the Wake. It can take up to 6 s. The sleep start is
-    /// the time of the first [`turn_off`](Self::turn_off) or
-    /// [`press`](Self::press) of [`HidCommand::Sleep`] that succeeded, or
-    /// asleep power state event, whichever came first. This event also comes
-    /// for a sleep from another remote. An awake, screensaver or idle event,
-    /// or a `turn_on` or `press` of [`HidCommand::Wake`] that succeeded and
-    /// was sent 6 s or more after the start, clears the sleep start. Other
+    /// the time of the first [`turn_off`](Self::turn_off),
+    /// [`press`](Self::press) or [`click`](Self::click) of
+    /// [`HidCommand::Sleep`] that succeeded, or asleep power state event,
+    /// whichever came first. This event also comes for a sleep from another
+    /// remote. An awake, screensaver or idle event, or a `turn_on`, `press`
+    /// or `click` of [`HidCommand::Wake`] that succeeded and was sent 6 s or
+    /// more after the start, clears the sleep start. Other
     /// button calls, such as [`hold`](Self::hold) and
     /// [`double_tap`](Self::double_tap), do not change it. A sleep that
     /// started before this connection was made is not known. Fails at once
@@ -1949,9 +2134,10 @@ impl Drop for ButtonHold {
     }
 }
 
-/// A queued request whose answer is read later, with [`Client::check_reply`]
-/// or `Client::wait_reply`. Made by [`Client::request_later`] and
-/// `Client::queue_siri_key`.
+/// A queued request whose answer is read later, with [`Client::check_reply`],
+/// `Client::wait_reply` or `Client::wait_press`. Made by
+/// [`Client::request_later`], `Client::queue_siri_key` and
+/// `Client::queue_press`.
 pub(super) struct PendingReply {
     /// Message identifier of the request.
     id: &'static str,

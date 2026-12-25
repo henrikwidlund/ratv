@@ -68,11 +68,14 @@ in the README.
   `button` or `touch` do not):
   - the releases that `press`, `hold`, `ButtonHold`, `KeyHold`, `swipe`
     and `tap` send, also when the call fails or its future is dropped (MRP
-    `double_tap` uses `press`)
+    `double_tap` uses `press`). A Companion `press` queues its up event
+    together with its down event, both or neither: the limit is checked
+    for the down event, and the up event skips it.
   - the release that Companion `double_tap` sends when it fails or its
     future is dropped, unless its first down event was not sent
   - the Siri release: the Siri key up and `_siriStop` over Companion, also
-    the `_siriStop` that a Companion Menu press sends while Siri is held
+    the `_siriStop` that a Companion Menu press or Menu click sends while
+    Siri is held
   - the Companion close messages of `close` and of the drop of the last
     clone: `TVRCSessionStop`, the four `_interest` events that remove
     registrations, `_tiStop`, `_touchStop` and `_sessionStop` (at most 8,

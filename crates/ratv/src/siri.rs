@@ -116,8 +116,8 @@ impl Siri {
         }
     }
 
-    /// True after a Menu key press over the same Companion connection ended
-    /// the session. Call [`finish`](Self::finish) then. Always false for
+    /// True after a Menu key press or click over the same Companion
+    /// connection ended the session. Call [`finish`](Self::finish) then. Always false for
     /// MRP. It stays false when the device stops listening: audio given
     /// after that is still sent, see
     /// [`companion::Siri::ended`](crate::companion::Siri::ended).

@@ -34,7 +34,7 @@ Read and not touched by this change: 0001, 0005, 0009, 0010, 0011, 0013, 0017, 0
 
 ## Repository-Level ADRs Created
 
-- None by this change so far. One new ADR is needed before the code is merged; see "Notes" and tasks.md 1.2.
+- docs/adr/0047-the-kept-key-with-no-effect-was-code-18-the-mute-key.md - supersedes only the `Key::PageUp` part of ADR 0019; approved by the maintainer on 2026-12-25 (tasks.md 1.2). See "Notes".
 
 ## Notes
 

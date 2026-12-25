@@ -26,7 +26,7 @@ Two facts hold for all rows:
   the flag on, the iPhone would use other names (`HIDCommand`, `HIDButtonState`). ratv keeps
   `_hidC`.
 - A `_hidC` message is a request with the two integer keys `_hBtS` and `_hidC`. ratv sends the
-  same (`crates/ratv-companion/src/message.rs:310`).
+  same (`crates/ratv-companion/src/message.rs:349`).
 
 ### Current State Analysis
 
@@ -37,29 +37,29 @@ is `crates/ratv-mrp/src/hid.rs`, `companion_device.rs` is
 `crates/ratv/tests/support/companion_device.rs`, `companion.rs` is
 `crates/ratv/tests/companion.rs`.
 
-Counts today: `HidCommand` has 19 codes (`message.rs:266`). `Key` has 20 keys
+Counts today: `HidCommand` has 19 codes (`message.rs:308`). `Key` has 20 keys
 (`apple_tv.rs:173`): 13 map to both protocols, 6 only to Companion and 1 only to MRP
 (`apple_tv.rs:200`, `apple_tv.rs:225`). The MRP `Button` has 18 buttons, one of them `Mute`
 (`hid.rs:27`); no `Key` maps to it. A Companion `press` sends 2 requests, one after the answer
-to the other (`client.rs:1169`). `HidClick` has 1 user, the Siri key (`client.rs:986`).
+to the other (`client.rs:1350`). `HidClick` has 1 user, the Siri key (`client.rs:1163`).
 
 #### Key codes 15 to 19
 
 | # | iPhone | ratv at `3be1bcb` | Evidence | This change |
 |---|--------|-------------------|----------|-------------|
-| 1 | `_hidC` 15 is PageUp, 16 PageDown, 17 Guide, 18 Mute, 19 Power. The name table of tvOS has the same order. tvOS maps 15 to the keyboard Page Up key, 16 to Page Down, 18 to Mute and 19 to Power | 15 `ChannelIncrement`, 16 `ChannelDecrement`, 17 `Guide`, 18 `PageUp`, 19 `PageDown` (`message.rs:281`); `Key::PageUp` sends 18 and `Key::PageDown` sends 19 (`apple_tv.rs:215`) | code | Apple's meaning (D1) |
+| 1 | `_hidC` 15 is PageUp, 16 PageDown, 17 Guide, 18 Mute, 19 Power. The name table of tvOS has the same order. tvOS maps 15 to the keyboard Page Up key, 16 to Page Down, 18 to Mute and 19 to Power | 15 `ChannelIncrement`, 16 `ChannelDecrement`, 17 `Guide`, 18 `PageUp`, 19 `PageDown` (`message.rs:323`); `Key::PageUp` sends 18 and `Key::PageDown` sends 19 (`apple_tv.rs:215`) | code | Apple's meaning (D1) |
 | 2 | No channel codes exist. The channel buttons and the page buttons both send 15 and 16 | `Key::ChannelUp` and `ChannelDown` send 15 and 16 (`apple_tv.rs:218`). On the test device, 15 and 16 showed nothing while a video played | code, device (tvOS 27.3, 2026-12-24) | channel names removed (D1) |
 | 3 | Mute button: `_hidC` 18, down and up. Shown only while the media control flags have the volume bit | no Mute key; `set_muted` is MRP only (`apple_tv.rs:1691`). `Key::PageUp` sends code 18. The living `keys-and-touch` spec says that it did nothing on the test device; on the test device with tvOS 27.3, code 18 muted the content | code, device (tvOS 27.3, 2026-12-24) | `Key::Mute` (D1, D2) |
-| 4 | Power button: `_hidC` 19, down and up. In the set of supported buttons only for some devices. Wake (13) and Sleep (12) are always in the set | no Power key; `turn_on` and `turn_off` send 13 and 12 (`client.rs:1605`, `client.rs:1613`). `Key::PageDown` sends code 19. On the test device, code 19 down and up opened Control Center, and the device did not go to sleep. Code 19 held for 2 s put the device to sleep 0.8 s after the down event, before the up event (`TVSystemStatus` Asleep). A press of code 19 while asleep woke the device; the power state that ratv reports still said Asleep 5 s later (no `TVSystemStatus` event came) | code, device (tvOS 27.3, 2026-12-24) | `Key::Power` (D1); `control_center` presses it (D3); `turn_on` and `turn_off` stay |
+| 4 | Power button: `_hidC` 19, down and up. In the set of supported buttons only for some devices. Wake (13) and Sleep (12) are always in the set | no Power key; `turn_on` and `turn_off` send 13 and 12 (`client.rs:1785`, `client.rs:1799`). `Key::PageDown` sends code 19. On the test device, code 19 down and up opened Control Center, and the device did not go to sleep. Code 19 held for 2 s put the device to sleep 0.8 s after the down event, before the up event (`TVSystemStatus` Asleep). A press of code 19 while asleep woke the device; the power state that ratv reports still said Asleep 5 s later (no `TVSystemStatus` event came) | code, device (tvOS 27.3, 2026-12-24) | `Key::Power` (D1); `control_center` presses it (D3); `turn_on` and `turn_off` stay |
 | 5 | Control Center: Home (`_hidC` 7) down, 2.0 s, Home up | `control_center` presses `Key::PageDown`, which is code 19 (`apple_tv.rs:886`). On the test device, code 19 opened Control Center | code, device (tvOS 27.3, 2026-12-24) | code 19 stays, a named difference (D3) |
 
 #### Key timing
 
 | # | iPhone | ratv at `3be1bcb` | Evidence | This change |
 |---|--------|-------------------|----------|-------------|
-| 6 | A tap of an arrow, of the touch area or of a volume key makes key down and key up in one call, with no delay. The up request does not wait for the answer to the down request | `press` waits for the answer to the down request, then sends the up request (`client.rs:1169`) | code | no wait (D4) |
-| 7 | "Tapped" events are one `_hidC` message with `_hBtS` 0. The iPhone makes them for Mute, Home, the left arrow and PlayPause in its player command handler. tvOS makes key down and then key up at once from state 0 | `HidClick` exists (`message.rs:325`) and is used only for the Siri key (`client.rs:986`). On the test device, one `_hidC` with `_hBtS` 0 of the left arrow moved the focus one step | code, device (tvOS 27.3, 2026-12-24) | `click` (D5) |
-| 8 | A button of the panel that is held sends down at finger down and up at finger up, with no repeat messages | `hold` (`client.rs:1240`) and `button_down` (`client.rs:1182`) have the same form | code | no change |
+| 6 | A tap of an arrow, of the touch area or of a volume key makes key down and key up in one call, with no delay. The up request does not wait for the answer to the down request | `press` waits for the answer to the down request, then sends the up request (`client.rs:1350`) | code | no wait (D4) |
+| 7 | "Tapped" events are one `_hidC` message with `_hBtS` 0. The iPhone makes them for Mute, Home, the left arrow and PlayPause in its player command handler. tvOS makes key down and then key up at once from state 0 | `HidClick` exists (`message.rs:367`) and is used only for the Siri key (`client.rs:1163`). On the test device, one `_hidC` with `_hBtS` 0 of the left arrow moved the focus one step | code, device (tvOS 27.3, 2026-12-24) | `click` (D5) |
+| 8 | A button of the panel that is held sends down at finger down and up at finger up, with no repeat messages | `hold` (`client.rs:1423`) and `button_down` (`client.rs:1365`) have the same form | code | no change |
 
 tvOS delays a Select up that comes 20 ms or less after its down by 20 ms (code read of
 rapportd). So a press with no wait is safe for Select.
@@ -67,7 +67,7 @@ rapportd). So a press with no wait is safe for Select.
 #### The fake devices
 
 The fake Companion device logs each key event as (code, state) (`companion_device.rs:37`) and
-answers it, except code 11 (`companion_device.rs:1023`). It can hold or refuse only the Menu
+answers it, except code 11 (`companion_device.rs:1447`). It can hold or refuse only the Menu
 key (`companion_device.rs:106`, `companion_device.rs:116`) and the Siri key. The tests can stop
 the writes of the client after a number of writes (`Gate::writes_left`, `companion.rs:398`).
 The fake MRP device logs each button event (`crates/ratv/tests/support/mrp_device.rs:38`).
@@ -105,7 +105,7 @@ This change is number 2 of the changes that follow ADR 0045. `companion-session-
   because the living specs change when change 1 is archived.
 - Change 1 changes the form of the error answer of the fake Companion device. The tests of this
   change that need an error answer to a key event use the plain helper `error_response`
-  (`companion_device.rs:364`) in the form that it has after change 1.
+  (`companion_device.rs:582`) in the form that it has after change 1.
 - This change does not modify `error-model`. `Error::is_not_sent` keeps its plain meaning for a
   press: the two events are sent together or not at all (D4).
 - The new requirement "A Menu click ends the Companion Siri session" (`siri-voice-input`) points
@@ -169,6 +169,17 @@ Edge cases:
 - All other cases (a closed connection, no answer, a full outbox, two calls at once) are the
   ones of the key call that is used; the key code changes nothing there.
 
+Result of the last device test (AppleTV18,1, tvOS 27.3, 2026-12-25; tasks.md 8.2):
+
+- `press(Key::PageDown)` and `press(Key::PageUp)` (16 and 15) with the focus in a list: nothing
+  showed.
+- `press(Key::Mute)` (18), two times while an app played sound: muted, then not muted.
+- `press(Key::Mute)` on a handle with only MRP, two times: muted, then not muted.
+- Code 19: see D3. The hold and the press while asleep were not run again (row 4).
+
+The oldest tvOS of a test device was not tested: the maintainer chose tvOS 27.3 only
+(2026-12-25).
+
 ### D2. `Key::Mute` maps to the MRP button `Mute` only after a device test
 
 The maintainer decided: `Key::Mute` uses Companion, and also the MRP button `Mute`, but only
@@ -211,6 +222,19 @@ all: the mapping is added only when a test shows that it works. Then:
 
 Task 2.2 writes the result of each step into this section, in both cases.
 
+Result of the test (AppleTV18,1, tvOS 27.3, 2026-12-25, HDMI-CEC off, an app played sound):
+**passed**.
+
+1. MRP volume state: `muted` unknown, `level` unknown, `available` true, `capabilities` 1 (only
+   relative volume). The state did not change in any later step, so only the sound shows the
+   result.
+2. Control: `set_muted(true)` returned `Ok`, and the sound did not stop. `set_muted(false)`
+   changed nothing. So the MRP mute command does not mute this setup.
+3. MRP button `Mute`: the first press stopped the sound, and the second press brought it back.
+4. Companion code 18: the first press stopped the sound, and the second press brought it back.
+
+So `Key::button` returns `Button::Mute` for `Key::Mute`, and the spec delta stays as written.
+
 ### D3. `control_center` presses code 19
 
 - `control_center` is `press(Key::Power)`: key down, then key up of code 19, with the `press`
@@ -245,16 +269,21 @@ Task 2.2 writes the result of each step into this section, in both cases.
 Alternative: hold Home for 2.0 s, as the iPhone remote does; this also works over MRP.
 Rejected by the maintainer: code 19 is proven on tvOS 27.3, and the Home hold is not.
 
+Result of the last device test (AppleTV18,1, tvOS 27.3, 2026-12-25; tasks.md 8.2):
+`control_center` opened Control Center, the device stayed on, and the reported power state
+stayed `Awake`. Not tested on an older tvOS (maintainer choice, 2026-12-25); so the hold of
+code 19 and the press while asleep have results for tvOS 27.3 only (row 4).
+
 ### D4. `press` does not wait between down and up
 
 - `companion::Client::press` queues the down request and the up request together, both or
   neither, under one lock of the outbox, as the two Siri key requests are queued today
-  (`client.rs:970`). It then waits for both answers with a private call for the pair.
+  (`client.rs:1147`). It then waits for both answers with a private call for the pair.
 - The up request skips the outbox size limit only as part of this pair: the limit is checked
   for the down request.
 - Both waits share one deadline, `timeout` from the call.
 - The two requests always leave the outbox together. The background task takes the whole
-  outbox as one batch (`client.rs:1875`), and a request can be removed from the outbox only
+  outbox as one batch (`client.rs:2088`), and a request can be removed from the outbox only
   while its batch is not taken (`crates/ratv/src/link.rs:144`). Both requests are queued under
   one lock, so they are in the same batch. So the state "the down request was sent and the up
   request is still in the outbox" does not exist, and `press` needs no rule for it. This
@@ -262,29 +291,29 @@ Rejected by the maintainer: code 19 is proven on tvOS 27.3, and the Home hold is
   message must add a rule for that state (ADR 0033).
 - Before the requests leave the outbox, the call can fail in four ways. Then the device gets
   no event of the key, and `Error::is_not_sent` is true with its plain meaning (`error-model`):
-  - The connection is closed at the call: `Error::Closed`, nothing queued (`client.rs:983`).
+  - The connection is closed at the call: `Error::Closed`, nothing queued (`client.rs:1160`).
   - The outbox is over its limit at the call: neither is queued, `Error::QueueFull`.
   - Both requests are still in the outbox at the deadline: both are removed, and the call
     fails with `Error::SendTimeout`. This does not count as a silent timeout, as for any
-    request (`client.rs:923`).
+    request (`client.rs:1100`).
     - At the deadline the call takes the lock of the outbox one time and removes both
-      requests under it (`client.rs:291`). They are in the same batch, so one check decides
+      requests under it (`client.rs:429`). They are in the same batch, so one check decides
       both: both are removed (`Error::SendTimeout`), or the batch is taken and neither is
       removed (result 3 or 4 below).
-    - `wait_reply` (`client.rs:886`) and `reply_timed_out` (`client.rs:923`) are not used as
+    - `wait_reply` (`client.rs:1063`) and `reply_timed_out` (`client.rs:1100`) are not used as
       they are for the pair: they take the lock for one request at a time, and the
       background task can take the batch between the two removes. The device would then get
       one event of the key without the other.
     - The close path needs no such change. When a wait ends because the connection closed,
       the background task has ended and takes nothing more from the outbox, so
-      `reply_closed` (`client.rs:912`) gives the same answer for both requests.
+      `reply_closed` (`client.rs:1089`) gives the same answer for both requests.
   - The connection closes while both are still in the outbox: `Error::Closed`
-    (`client.rs:912`).
+    (`client.rs:1089`).
 - After the requests left the outbox, the call waits until both are answered, the connection
   closes or the deadline passes. The result is the first of these that holds:
   1. The device answered the down request with an error: that error. The call still waits
      for the up answer, within the same deadline, before it returns.
-  2. The connection closed during the call: `Error::Disconnected` (`client.rs:912`).
+  2. The connection closed during the call: `Error::Disconnected` (`client.rs:1089`).
   3. The down request got no answer by the deadline: `Error::NoAnswer`.
   4. Else the result of the up request: its error answer, `Error::NoAnswer` when it got no
      answer by the deadline, or `Ok`.
@@ -295,20 +324,29 @@ Rejected by the maintainer: code 19 is proven on tvOS 27.3, and the Home hold is
 - Two `press` calls at once: each pair is queued under one lock, so the pairs do not mix.
 - `Key::Screensaver` and `HidCommand::Screensaver`: both events are queued and not answered, as
   today.
-- A press of Menu still ends a held Siri session first (`client.rs:1149`). The sleep start rule
-  of `press` for `Sleep` and `Wake` does not change (`client.rs:323`).
+- A press of Menu still ends a held Siri session first (`client.rs:1331`). The sleep start rule
+  of `press` for `Sleep` and `Wake` does not change (`client.rs:461`).
 - `AppleTv::press` over MRP does not change (`mrp.rs:1155`).
 
 `hold`, `button_down`, `button`, `key` and `double_tap` do not change. `double_tap` already
-queues its four events before it waits (`client.rs:1205`).
+queues its four events before it waits (`client.rs:1401`).
 
 Alternative: send the up request when the down answer comes, as today. Rejected: it is the
 difference of row 6, and a device that answers late holds the key down for that time.
 
+Result of the last device test (AppleTV18,1, tvOS 27.3, 2026-12-25; tasks.md 8.2):
+
+- Each call returned `Ok`.
+- Arrows: 5 presses of Right and then 5 of Left, 4 rounds (20 presses of each key), with 0.4 s
+  between two presses; the same with Down and Up. The focus moved 5 steps each way and ended
+  on the item where it started. So no arrow press was lost.
+- Select, 20 presses: the item reacted each time.
+- Not tested on an older tvOS (maintainer choice, 2026-12-25).
+
 ### D5. `click` sends one message
 
-- New `companion::Client::click(command)`: one `HidClick` request (`message.rs:325`), then a
-  wait for its answer. It is a normal request (`client.rs:640`), so:
+- New `companion::Client::click(command)`: one `HidClick` request (`message.rs:367`), then a
+  wait for its answer. It is a normal request (`client.rs:829`), so:
   - A closed connection: `Error::Closed`. A full outbox: `Error::QueueFull`. Not written
     within `timeout`: `Error::SendTimeout`. In these three cases nothing was sent.
   - No answer within `timeout`: `Error::NoAnswer`, counted toward `max_silent_timeouts`.
@@ -320,10 +358,10 @@ difference of row 6, and a device that answers late holds the key down for that 
   code. `Ok` means only that the message was queued, and the call cannot fail with
   `Error::NoAnswer` or count as a silent timeout.
 - A click of `Sleep` or `Wake` that works sets or clears the sleep start as a press of that
-  key does (`client.rs:323`). So `turn_on` right after a click of `Sleep` waits as it does
+  key does (`client.rs:461`). So `turn_on` right after a click of `Sleep` waits as it does
   after a press of `Sleep`. A click that fails changes nothing.
 - A click of Menu counts as a Menu key down for a held Siri session of the connection:
-  `_siriStop` is sent before the click, as `button` does for the key down (`client.rs:1149`).
+  `_siriStop` is sent before the click, as `button` does for the key down (`client.rs:1331`).
   The session is ended also when the click then fails, as for a Menu press.
 - New `AppleTv::click(key)` (decided): it picks its protocol as `press` does
   (`apple_tv.rs:746`). Over Companion it calls `companion::Client::click`. Over MRP it calls
@@ -340,6 +378,14 @@ difference of row 6, and a device that answers late holds the key down for that 
 Alternatives for `AppleTv::click`: Companion only; or an `Error::InvalidArgument` for a key
 without a Companion code. Both rejected by the maintainer: `click` acts as `press` does, with
 no new error value.
+
+Result of the last device test (AppleTV18,1, tvOS 27.3, 2026-12-25; tasks.md 8.2):
+
+- `click` of PlayPause, of the left arrow, of Select and of Home: each returned `Ok` and acted
+  one time, as one press of the key (the video paused; the video went back; the playback info
+  showed; the Home Screen showed).
+- `click(Key::TopMenu)`, which goes over MRP: the app went to the Home Screen.
+- Not tested on an older tvOS (maintainer choice, 2026-12-25).
 
 ## Public API
 

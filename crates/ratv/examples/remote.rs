@@ -11,8 +11,8 @@
 //! `seek=<s>`, `skip=<s>`, `volume=<0..1>`, `launch=<bundle id>`, `artwork=<file>`, `watch`,
 //! `text` (print the focused text field), `text=<text>`, `append=<text>`, `clear_text`,
 //! `swipe_up`, `swipe_down`, `swipe_left`, `swipe_right`, `progress`,
-//! `volume` (print volume and mute), `watch_volume`, `mute`, `unmute`, `page_up`,
-//! `screensaver`, `channel_up`, `channel_down`, `siri`, `tap=<x>,<y>` (0.0 to 1.0),
+//! `volume` (print volume and mute), `watch_volume`, `mute`, `unmute`, `page_up`, `page_down`,
+//! `mute_key`, `power_key`, `screensaver`, `siri`, `tap=<x>,<y>` (0.0 to 1.0),
 //! `speed=<rate>`, `rate=<rating>`, `like`, `unlike`, `dislike`, `undislike`, `accounts`,
 //! `account=<id>`, `app_switcher`, `context_menu`, `double_tap=<key>` (key name from this list, for
 //! example `home`), `hold=<key>,<s>` (hold a key for some seconds),
@@ -151,6 +151,7 @@ async fn run(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std::error::Erro
         }
         (None, "app_switcher") => tv.app_switcher().await?,
         (None, "context_menu") => tv.context_menu().await?,
+        (None, "control_center") => tv.control_center().await?,
         (None, "on") => tv.turn_on().await?,
         (None, "off") => tv.turn_off().await?,
         (None, "watch") => watch(tv).await?,
@@ -672,11 +673,11 @@ fn key(command: &str) -> Option<Key> {
         "home" => Some(Key::Home),
         "top_menu" => Some(Key::TopMenu),
         "guide" => Some(Key::Guide),
-        "control_center" => Some(Key::PageDown),
         "page_up" => Some(Key::PageUp),
+        "page_down" => Some(Key::PageDown),
+        "mute_key" => Some(Key::Mute),
+        "power_key" => Some(Key::Power),
         "screensaver" => Some(Key::Screensaver),
-        "channel_up" => Some(Key::ChannelUp),
-        "channel_down" => Some(Key::ChannelDown),
         "siri" => Some(Key::Siri),
         _ => None,
     }
