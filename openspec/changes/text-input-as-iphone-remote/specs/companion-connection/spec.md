@@ -19,13 +19,17 @@ the fetch of the connect, see `device-services`.
 
 ### Requirement: Only some timeouts count as silent
 A request that was never sent (`Error::SendTimeout`), the start requests of `connect`, a
-`_tiStart` that a text call sends and the stop request of `close` SHALL NOT count toward
+`_tiStart` that a text call sends and the stop requests of `close` SHALL NOT count toward
 `max_silent_timeouts`. Requests whose timeouts overlap SHALL count as one: a timeout SHALL NOT
 count when another timeout was counted after its request started.
 
 #### Scenario: Two requests time out at the same time
 - **WHEN** `max_silent_timeouts` is 2 and two requests sent together both get no answer
 - **THEN** the connection stays open, and it closes only after one more request gets no answer
+
+#### Scenario: A device that answers no close request
+- **WHEN** `max_silent_timeouts` is 1, `close` is called and the device answers none of `TVRCSessionStop`, `_tiStop`, `_touchStop` and `_sessionStop`
+- **THEN** `close` returns `Ok`, and `closed` does not return `Error::NoAnswer("requests")`
 
 #### Scenario: A text session start without an answer
 - **WHEN** `max_silent_timeouts` is 1, no `_tiStart` was answered, the device sends nothing, and a `text` call fails with `Error::NoAnswer`
@@ -59,11 +63,12 @@ future is dropped SHALL NOT stop its `_tiStart`: an answer in time SHALL still c
 - **THEN** no `_tiStop` is sent by `close`
 
 ### Requirement: Connect runs pair verify and then the start requests
-`companion::Client::connect` SHALL open a TCP connection, run HAP pair verify, turn on encryption,
-and then send its start messages. It SHALL return after each start request was answered or the
-connect step limit passed. The limit SHALL count from the first start message that is queued. For
-the messages and their order see "The start messages follow the order of the iPhone remote", "Touch
-and text start after the TV remote session" and "The connect registers the text events".
+`companion::Client::connect` SHALL open a TCP connection, run HAP pair verify with the credentials,
+turn on encryption, and then send its start messages. It SHALL return after each start request
+was answered or the connect step limit passed. The limit SHALL be counted one time, from the
+moment the first start message is queued. The start messages and their order are in "The start
+messages follow the order of the iPhone remote" and in "Touch and text start after the TV remote
+session".
 
 #### Scenario: A device that answers all start requests
 - **WHEN** `connect` is called for a device that answers every start request
@@ -73,6 +78,10 @@ and text start after the TV remote session" and "The connect registers the text 
 - **WHEN** the device answers `FetchSiriStatus` with an error
 - **THEN** `connect` returns a connected client
 
+#### Scenario: The text registrations are start messages
+- **WHEN** `connect` is called
+- **THEN** its start messages also include the text registrations of "The connect registers the text events"
+
 ### Requirement: Each event registration is its own message
 The library SHALL register for device events with one `_interest` event per event name, with the
 name as the only entry of `_regEvents`. At connect it SHALL register `_iMC`, `SiriStatus`,
@@ -80,6 +89,10 @@ name as the only entry of `_regEvents`. At connect it SHALL register `_iMC`, `Si
 event names (see "The connect registers the text events"). It SHALL NOT register
 `_siriEndpoint`. The library SHALL still answer a `_siriEndpoint` request that the device sends
 (see `siri-voice-input`).
+
+#### Scenario: Six registrations at connect
+- **WHEN** `connect` is called and the device holds the answer to `TVRCSessionStart`
+- **THEN** the device receives six `_interest` events, for `_iMC`, `SiriStatus`, `TVSystemStatus`, `SystemStatus`, `SupportedActions` and `NowPlayingInfo`, each with one name in `_regEvents` and no `_deregEvents`, before it answers `TVRCSessionStart`, and none of them names `_siriEndpoint`
 
 #### Scenario: Nine registrations at connect
 - **WHEN** `connect` is called
@@ -91,10 +104,10 @@ event names (see "The connect registers the text events"). It SHALL NOT register
 
 ### Requirement: Close sends the stop messages of the iPhone remote
 Before `_sessionStop`, `close` SHALL queue with no wait between them: `TVRCSessionStop`; the
-`_interest` events that remove registrations, with the three text event names last; `_tiStop`
-when the text session is started (see "The close knows whether the text session is started");
-and `_touchStop` with the `_i` of the `_touchStart` answer when that answer came in time and had
-one. It SHALL wait for the answers at most 2 s, and not longer than `timeout`.
+`_interest` events that remove registrations, with the three text event names last when they are
+sent; `_tiStop` when the text session is started (see "The close knows whether the text session
+is started"); and `_touchStop` with the `_i` of the `_touchStart` answer when that answer came
+in time and had one. It SHALL wait for the answers at most 2 s, and not longer than `timeout`.
 
 #### Scenario: Order of the close messages
 - **WHEN** `close` is called on a connection whose touch and text sessions started
@@ -125,6 +138,10 @@ one. It SHALL wait for the answers at most 2 s, and not longer than `timeout`.
 `SupportedActions`, `NowPlayingInfo`, `SiriStatus`, `_iMC`, `_tiStarted`, `_tiStopped` and `_tiC`,
 in this order, the last three only when the connect queued their registration. It SHALL send none
 for `TVSystemStatus`, as the iPhone remote sends none, and none for `SystemStatus`.
+
+#### Scenario: Four registrations removed
+- **WHEN** the device answers `_sessionStart` without an error and holds the answer to `TVRCSessionStart`, and the caller drops the future of `connect`
+- **THEN** in the background the device receives four `_interest` events with `_deregEvents`, for `SupportedActions`, `NowPlayingInfo`, `SiriStatus` and `_iMC` in this order, each without `_regEvents`, and none for `TVSystemStatus`, `SystemStatus`, `_tiStarted`, `_tiStopped` or `_tiC`
 
 #### Scenario: Seven registrations removed
 - **WHEN** `close` is called

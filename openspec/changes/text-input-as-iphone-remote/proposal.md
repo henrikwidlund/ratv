@@ -23,7 +23,13 @@ change does it for text input.
 
 ## What Changes
 
-Companion text input only.
+Companion text input, and the close of a dropped `connect` future.
+
+- **A dropped `connect` future stops the device session** (design.md D9). The session counts
+  as started once the library reads a valid `_sessionStart` answer within the connect step
+  limit. A `connect` future that is dropped after that sends the close messages of the state at
+  the drop. A `connect` that reads a `_sessionStart` answer without an error only after the
+  connect step limit fails with `Error::Timeout`.
 
 - **One text session per connection.** The `_tiStart` of the connect starts the session. The
   text calls send no `_tiStop`. They send `_tiStart` only while no `_tiStart` was answered in
@@ -101,7 +107,10 @@ MIT OR Apache-2.0), in `ratv` with the feature `companion`, for the grapheme clu
   removes them.
 - `apple-tv-handle`: `text_field` and `delete_text` use Companion only.
 - `connection-lifecycle`: the close in the background of a failed connect, and of a dropped
-  connect future, removes the text event registrations that the connect queued.
+  connect future, removes the text event registrations that the connect queued. The session
+  counts as started once the library reads a valid `_sessionStart` answer within the connect
+  step limit (no error, a readable `_sid`), so a dropped connect future after that sends the
+  close messages (design.md D9).
 - `error-model`: what a text call that fails with `NoTextField` has sent.
 - `logging-and-privacy`: `Debug` of the text types and of the clients shows no text; the text
   events carry no text; the text state is logged only with `sensitive-logs`.
@@ -117,7 +126,7 @@ MIT OR Apache-2.0), in `ratv` with the feature `companion`, for the grapheme clu
 - Tests: the unit tests in the files above, `crates/ratv/tests/companion.rs`,
   `crates/ratv/tests/both.rs`, `crates/ratv/tests/logs.rs`,
   `crates/ratv/tests/support/companion_device.rs` (the fake device sends text events and
-  applies `deletionCount`), `fuzz/fuzz_targets/companion.rs` and
+  applies `deletionCount`; the new option `session_start` sets the `_sessionStart` answer), `fuzz/fuzz_targets/companion.rs` and
   `fuzz/fuzz_targets/archive.rs`.
 - Examples: `crates/ratv/examples/remote.rs` (new commands), and `crates/ratv/examples/probe2.rs`
   (extended for the device trace).

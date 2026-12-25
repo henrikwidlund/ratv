@@ -174,8 +174,9 @@ This change also registers the three text events (D8). Change 1 owns the start m
 `_interest` events of the connect and of the close. This change adds the requirement "The
 connect registers the text events" and modifies these requirements:
 
-- "Connect runs pair verify and then the start requests" (change 1 modifies it): it names the
-  new requirement as the third place of the start messages.
+- "Connect runs pair verify and then the start requests" (change 1 modifies it): a new
+  scenario names the new requirement as the third place of the start messages. Its text stays
+  the living text, because that text is near the 500-character limit of `validate --strict`.
 - "Each event registration is its own message" (change 1 adds it): the connect registers nine
   names.
 - "Close sends the stop messages of the iPhone remote" (change 1 adds it): the three names are
@@ -186,8 +187,9 @@ connect registers the text events" and modifies these requirements:
 - `connection-lifecycle` "A Companion connect that fails at a start request closes in the
   background" (change 1 modifies it): the close in the background removes seven names.
 - `connection-lifecycle` "A dropped connect future closes the connection" (no change modifies
-  it): a connect future that is dropped before the text registration was queued removes only
-  the four names of change 1.
+  it): it says when the session counts as started, and a dropped connect future sends the close
+  messages of the state at the drop (D9). A connect future that is dropped before the text
+  registration was queued removes only the four names of change 1.
 
 Not modified, because their text stays true: "The start messages follow the order of the iPhone
 remote" (it does not name the text start group), "Touch and text start after the TV remote
@@ -208,14 +210,17 @@ and close sequences and the messages that skip the outbox limit, with their coun
 
 The order of the other start and close messages of change 1 does not change.
 
-Requirements that an earlier change also modifies or adds. The deltas of this change are
-written against the living specs of commit `3be1bcb`, with only the text input part added;
-the four that change 1 adds and the two that change 1 modifies ("Connect runs pair verify and
-then the start requests" and the `connection-lifecycle` one) are written against the text of
-change 1. Until change 1 is
-archived, `validate` reports for it, as information, that an archive would not find the
-requirements; this goes away with the archive of change 1. Task 1.1
-writes them again on top of the living specs as they are then:
+Requirements that an earlier change also modifies or adds. Task 1.1 writes the deltas of this
+change on top of the living specs after the archive of change 1: each MODIFIED requirement is
+the living text with only the text input part added, and it keeps every living scenario. A
+living scenario whose result this change changes keeps its title, and its WHEN moves to a case
+where the result stays true; a new scenario covers the changed case. When the case stays the
+same, its THEN gets only the parts of this change instead ("Order of the close messages", "The
+device refused the text session", `connection-lifecycle` "A Companion start request fails after
+the session started"). "Six registrations at connect" moves to a held `TVRCSessionStart` answer,
+and "Four registrations removed" moves to a connect future dropped before the text registration
+(D9). Changes 2 and 3 are not archived yet; when they are, the deltas are checked again against
+the living specs:
 
 | Capability | Requirement | Also modified by |
 |------------|-------------|------------------|
@@ -226,7 +231,7 @@ writes them again on top of the living specs as they are then:
 | `companion-connection` | "Close sends the stop messages of the iPhone remote" | change 1 adds it; this change modifies it (D8) |
 | `companion-connection` | "The registrations are removed in the order of the iPhone remote" | change 1 adds it; this change modifies it (D8) |
 | `connection-lifecycle` | "A Companion connect that fails at a start request closes in the background" | change 1 modifies it; this change modifies it again (D8) |
-| `connection-lifecycle` | "A dropped connect future closes the connection" | none in changes 1 to 3; written against the living text (D8) |
+| `connection-lifecycle` | "A dropped connect future closes the connection" | none in changes 1 to 3; written against the living text (D8, D9) |
 | `companion-connection` | "Connect runs pair verify and then the start requests" | change 1 modifies it; this change modifies it again (D8) |
 | `apple-tv-handle` | "Some calls use Companion only" | change 3 (`swipe_direction`) |
 | `error-model` | "is_not_sent covers only the failing message" | none in changes 1 to 3; checked again in task 1.1 |
@@ -243,7 +248,8 @@ change that modifies one of these requirements (for example `media-control-as-ip
 The maintainer decided on 2026-12-24 to follow the iPhone remote for text input, and answered
 these points: the names `delete_text`, `text_field` and `TextField`; `set_text` and
 `clear_text` send `deletionCount` with the full length (D4); `text` returns the whole text
-(D3); `delete_text(count)` counts grapheme clusters (D4, 2026-12-25); `inputSourceState` is left out (D5).
+(D3); `delete_text(count)` counts grapheme clusters (D4, 2026-12-25); `inputSourceState` is
+left out (D5); a dropped `connect` future stops the device session (D9, 2026-12-25).
 
 Choices of this design, not asked. The maintainer did not decide these; each has its reason,
 and each can change alone:
@@ -276,9 +282,9 @@ The text session of a connection has one of three values:
 
 Rules:
 
-- The `_tiStart` of the connect sets "waiting" until `connect` returns. Its time limit is the
-  one of the connect (change 1). When `connect` returns, the value is "started" or "not
-  started". So after the connect, "waiting" comes only from a text call.
+- The `_tiStart` of the connect sets "waiting" until its answer or the connect step limit. Its
+  time limit is the one of the connect (change 1). When `connect` returns, the value is
+  "started" or "not started". So after the connect, "waiting" comes only from a text call.
 - A `_tiStart` of the connect that has no answer at the connect step limit gives "not
   started". It is left in the outbox, as change 1 does and as today; it is not removed. Its
   xid is not kept, so a late answer is dropped as any answer without a request
@@ -348,6 +354,10 @@ How it is built: the state is in `Shared` behind a `Mutex`, as `asleep_at` is
   a new `_tiStart`. Until then the kept xid is of no use, because `dispatch` drops its answer.
 - Lock order: the text state first, then the outbox. `dispatch` releases the outbox lock
   before it takes the text state lock.
+- The close reads whether the text session is started from a flag that the outbox keeps, not
+  from the text state: it holds the outbox lock when it queues the close messages, and takes no
+  text state lock under it, so the lock order is kept. The task sets this flag when it sets the
+  session value, while it holds the text state lock, and takes the outbox lock for it.
 
 Alternatives:
 
@@ -660,15 +670,115 @@ change 1 (one `_interest` event per name):
   the connect queued their registration. They are sent also when the text session is not
   started. A connect that fails at a start request still queues the registration with its
   `_tiStart`, also at the deadline of the connect, so its close in the background removes
-  seven names (`connection-lifecycle`). Only a `connect` future that is dropped before the
-  registration was queued (the `TVRCSessionStart` answer is held) removes the four names of
-  change 1 and none of the text names.
+  seven names (`connection-lifecycle`). Only a `connect` future that is dropped after the
+  session started and before the registration was queued (the `TVRCSessionStart` answer is
+  held) removes the four names of change 1 and none of the text names (D9).
 - The order of the three names in each group is assumed: the order of the iPhone calls was not
   read. The device accepted both forms of the registration that the probe sent.
 - Whether `deregisterEventID:` of the iPhone sends an `_interest` on the wire was not read. It is
   assumed, because `registerEventID:` must send one: without it the device sends no text event.
 - A failure to queue one of these events follows the rule of change 1 for the `_interest`
   events of the connect and of the close.
+
+### D9. A dropped connect stops the device session
+
+The maintainer decided on 2026-12-25 that the client keeps the session id as soon as
+`_sessionStart` is answered without an error, not only after all start requests of the connect
+ended. Reason: a caller that drops the `connect` future, for example at its own time limit,
+while the device holds an answer, must not leave the device session open. The device answered
+`_sessionStart`, so it has a session that only `_sessionStop` ends.
+
+In the code of change 1 the connect keeps the session id only after the `tokio::join!` of all
+start requests (`client.rs:726`), and the close sends nothing without a session id
+(`client.rs:182`). So a `connect` future that is dropped while the device holds the
+`TVRCSessionStart` answer sends no close message, though `_sessionStart` was answered. This
+does not match the plain reading of the living requirements `connection-lifecycle` "A dropped
+connect future closes the connection" ("as when the client is dropped", and that drop closes a
+started session with the close messages) and "A Companion connect that fails at a start
+request closes in the background" ("when the session started"). The delta of the first one
+says when the session counts as started: the library read a valid `_sessionStart` answer within
+the connect step limit. The text of the second one is near the 500-character limit of
+`validate --strict`, so the rule is in the first one only. The delta calls such an answer
+"valid": it has no error, and the library can read its `_sid`. A `_sessionStart` answer that
+the library cannot read counts as an error answer.
+
+Rules (maintainer decisions, 2026-12-25). D9 gives the rules and the invariants; the locks and
+fields that hold them are left to tasks.md 5.5, where the code review rounds and the tests check
+them.
+
+1. **Only the background task decides whether the session started.** The task reads every
+   answer first. It keeps the session id when it reads the answer to the `_sessionStart` of the
+   connect without an error and with a `_sid` that it can read, within the connect step limit.
+   It keeps the touch id by the same rule, from the answer to the `_touchStart` of the connect
+   with a touch id in `_i`. Reason: a drop right after the task read the answer counts as a drop
+   after the start, also when the connect future did not run again since (for example in a
+   `select!`, or a `timeout` that fires in the same wake).
+2. **A close sees all of the kept state or none of it.** A close, also a drop on another thread,
+   sees the kept ids and the flag "text registrations queued" all at once or none of them. The
+   ids are kept in the shared state that the close reads, and they are stored under the same
+   lock that the close holds when it queues the close messages. Reason: a close that sees only a
+   part sends only a part of the close messages, for example `_sessionStop` without
+   `TVRCSessionStop`.
+3. **The result of `connect` follows the task.** The task passes each answer on to the connect
+   future, also a late one. The connect treats `_sessionStart` as answered only when the task
+   kept the session id. Else the connect fails: with `Error::Timeout` for an answer that the
+   task read after the deadline, also an error answer or one without a `_sid`; else with the
+   error of an error answer; with `Error::Companion(InvalidField("_sid"))` for an answer
+   without a `_sid` that the task can read; or, when no answer came, with the error of the
+   request (`Error::Timeout` at the deadline). Reason: the future can read an answer that came
+   after the deadline and that the task did not keep. If the future decided from its own result,
+   such a connect would return `Ok` with no session id, and its close would send no close
+   message. With one place that decides, the result of `connect` and the close messages always
+   agree.
+
+The touch id has the same kind of late answer: the future can read a `_touchStart` answer that
+came after the deadline and that the task did not keep. The close uses only the id that the
+task kept, so it sends no `_touchStop` for such an answer, and `_sessionStop` still ends the
+device session. `_touchStart` is optional, so the result of `connect` does not depend on it.
+
+The close sends the messages of the state at the drop. So the client also keeps:
+
+- the flag "text registrations queued", which the connect sets in the same step in which it
+  queues the three registrations of D8, so the flag is always exact; the close removes the
+  three text names only when it is set;
+- the touch id (rule 1);
+- the text session value, which the task sets from the `_tiStart` answer (D1).
+
+What a dropped `connect` future sends, by the state at the drop:
+
+| State at the drop | Close messages |
+|-------------------|----------------|
+| during pair verify | none; the connection closes at once |
+| `_sessionStart` not answered, answered with an error, answered in a form that cannot be read, or answered after the deadline | none |
+| text registration not queued yet (for example the `TVRCSessionStart` answer is held) | `TVRCSessionStop`, the four `_interest` events with `_deregEvents` of change 1, `_sessionStop`; no `_tiStop`, no `_touchStop`, no text names |
+| the text registration was queued (after the `TVRCSessionStart` answer, or at the deadline) | `TVRCSessionStop`, the seven `_interest` events with `_deregEvents`, `_tiStop` when the text session is started, `_touchStop` when the touch id is kept, `_sessionStop` |
+
+A `_tiStart` that still waits at the drop counts as not started, as at the close (D1).
+
+A connect that fails at a start request after the session started closes as the living rule
+says: the `tokio::join!` of the start requests ends only after the text registration was
+queued, so the last row of the table applies.
+
+Device test: none for D9 (maintainer decision, 2026-12-25). The fake device is enough, because
+D9 sends the same close messages in the same order as change 1, which passed on the Apple TV;
+only the moment of the decision changes; and a held `TVRCSessionStart` answer cannot be made on
+a real Apple TV.
+
+Alternatives:
+
+- Keep the code as it is. Rejected by the maintainer: a dropped connect then leaves the device
+  session open, and the living requirements read as if it is stopped.
+- The connect future keeps the session id when it reads the `_sessionStart` answer. Rejected by
+  the maintainer: the future reads the answer only when it runs again. A drop after the task
+  read the answer and before the future ran again sends no close message, and the device
+  session stays open.
+- The task drops an answer that comes after the deadline, and the connect gets
+  `Error::Timeout`. Rejected by the maintainer: the deadline is then checked in two places, by
+  the task and by the time limit of the future, and the result of `connect` depends on both.
+  D1 drops a late `_tiStart` answer, which is safe there: the task alone sets the text session
+  value, and the result of `connect` does not depend on it.
+- The task stores the ids one by one, with no lock that the close also holds. Rejected by the
+  maintainer: a close on another thread can then see only a part of them (rule 2).
 
 ## Public API
 
@@ -825,9 +935,10 @@ hold text input: `TextDocument { before_len: 12, after_len: 0 }`,
 
 ## Hot paths
 
-- The read of an event (`dispatch`, `client.rs:1932`): the `Response` branch compares one
-  more xid under the lock it holds already. No allocation is added for other messages, so
-  `dispatch_allocations` (`client.rs:2342`) stays as it is and must pass.
+- The read of an event (`dispatch`, `client.rs:1932`): the `Response` branch compares up to
+  three more xids (`_tiStart`, `_sessionStart` and `_touchStart`, D1 and D9) under the lock it
+  holds already, and reads the clock only for these answers. No allocation is added, so
+  `dispatch_allocations` (`client.rs:2342`) still must pass.
 - A text event of the device decodes an archive and allocates. It is not a hot path: it comes
   when a person types.
 - `text` and `text_field` clone the kept strings. They send nothing. This is less work than
