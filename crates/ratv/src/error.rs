@@ -582,7 +582,8 @@ impl Error {
     ///
     /// A call that sends more than one message can fail after it sent some of
     /// them. Then only the failing message was not sent. Examples: `press`
-    /// (button down, then up), `hold`, play and pause when they try another
+    /// over MRP (button down, then up; a Companion `press` queues both events
+    /// or neither), `hold`, play and pause when they try another
     /// command or protocol after the first one failed, and the Companion text
     /// calls, which restart the text session before they fail with
     /// [`Error::NoTextField`].
