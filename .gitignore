@@ -3,6 +3,9 @@
 .idea/
 # Pairing keys written by the examples.
 *.credentials
+# Output of the probes in crates/ratv/examples: results files, logs and images. They can hold
+# personal data.
+/docs/handover-files/
 # Coding agents: Claude Code worktrees and local settings, and the OpenSpec skills that
 # `openspec init` writes for Claude Code, Cursor, GitHub Copilot, Codex and Gemini CLI. Every
 # developer generates them for the tool they use:

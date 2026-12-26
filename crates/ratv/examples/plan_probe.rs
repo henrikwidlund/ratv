@@ -17,7 +17,8 @@
 //! content of the `MediaControlStatus`, `NowPlayingInfo` and `_tiC` events and of the
 //! `_systemInfo` answer is only in that log, and only with `sensitive-logs` at `trace`.
 //! The results file holds the text of the focused text field (step 8), and the log holds full
-//! messages. Do not commit them.
+//! messages. Do not commit them. Put them and the image folder under `docs/handover-files/`,
+//! which git ignores.
 
 // A test tool: lints that only matter for library code are off.
 #![allow(clippy::pedantic, clippy::nursery)]
@@ -61,15 +62,6 @@ const LONG: Duration = Duration::from_secs(30);
 /// Time limit of the other requests.
 const SHORT: Duration = Duration::from_secs(8);
 
-/// Events that the planned connect registers, in its order.
-const REGISTER: [&str; 6] = [
-    event::MEDIA_CONTROL,
-    event::SIRI_STATUS,
-    event::TV_SYSTEM_STATUS,
-    event::SYSTEM_STATUS,
-    event::SUPPORTED_ACTIONS,
-    event::NOW_PLAYING_INFO,
-];
 /// Events that the planned close removes, in its order.
 const DEREGISTER: [&str; 4] = [
     event::SUPPORTED_ACTIONS,
@@ -327,13 +319,6 @@ impl Probe {
     async fn session(&mut self) -> Res<()> {
         let client = self.connect(SHORT).await?;
         let (mut events, mut playing) = (client.events(), client.now_playing());
-        for name in REGISTER {
-            let interest = Interest {
-                register: &[name],
-                deregister: &[],
-            };
-            self.event(&client, &interest).await;
-        }
         self.record(&client, &mut events, &mut playing, Duration::from_secs(2))
             .await;
 
@@ -1010,9 +995,8 @@ fn step_text(n: u32) -> (&'static str, &'static str, &'static str) {
     const NOTHING: &str = "Nothing visible should change.";
     match n {
         1 => (
-            "session: one `_interest` event per name, `_touchStart`, `_tiStart`, an unknown \
-             request, then `TVRCSessionStop`, `_interest` removals, `_tiStop`, `_touchStop` \
-             with the touch id",
+            "session: `_touchStart`, `_tiStart`, an unknown request, then `TVRCSessionStop`, \
+             `_interest` removals, `_tiStop`, `_touchStop` with the touch id",
             HOME,
             NOTHING,
         ),
@@ -1133,10 +1117,11 @@ async fn main() -> Res<()> {
     probe.line("plan probe, times in UTC");
     probe.line(
         "each step connects with the library as it is: the connect sends `_systemInfo`, \
-         `_touchStart`, `_sessionStart`, `TVRCSessionStart`, `_tiStart`, one `_interest` event \
-         with six names, `FetchAttentionState`, `FetchSupportedActionsEvent`, \
-         `FetchCurrentNowPlayingInfoEvent` and `FetchSiriStatus`; the messages of a step come \
-         after them",
+         `_sessionStart`, `TVRCSessionStart`, `FetchMediaControlStatus`, `FetchSiriStatus`, \
+         `FetchAttentionState`, `FetchSupportedActionsEvent` and \
+         `FetchCurrentNowPlayingInfoEvent`, with one `_interest` event for each event name; \
+         after the `TVRCSessionStart` answer `_touchStart`, one `_interest` event for each \
+         text event and `_tiStart`; the messages of a step come after them",
     );
     probe.line(&format!("library log: {log}"));
 

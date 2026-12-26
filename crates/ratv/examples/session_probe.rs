@@ -8,7 +8,7 @@
 //!
 //! The port is the one of the `_companion-link._tcp` service. `--label` names the run and goes
 //! into the name and the header of the results file. Run the probe twice with the same steps:
-//! once with `_sv` "715.2" and once with a local edit of `_sv` to "170.18" in `SessionStart`
+//! once with `_sv` "715.2" and once with a local edit of `_sv` to "170.18" in `SystemInfo::content`
 //! (`crates/ratv-companion/src/message.rs`), with labels such as `sv-715.2` and `sv-170.18`.
 //! Then compare the summaries of the two results files.
 //!
@@ -733,7 +733,9 @@ const fn step_text(n: u32) -> (&'static str, &'static str, &'static str) {
         ),
         4 => (
             "Siri hold on the Home Screen with a recorded weather question",
-            "Apple TV awake, Home Screen in front, sound on. The probe holds Siri for about 6 s.",
+            "Apple TV awake, Home Screen in front, sound on. The probe holds Siri for about 6 s. \
+             The Siri layer can then stay on the screen for some minutes and block navigation; \
+             Siri, then Menu twice, removes it.",
             "Whether the Siri layer opens and Siri answers. Then the probe presses Menu.",
         ),
         5 => (

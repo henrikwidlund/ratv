@@ -195,10 +195,6 @@ async fn ask_siri(tv: &AppleTv, path: &str) -> Result<(), Box<dyn std::error::Er
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     for packet in packets {
         tick.tick().await;
-        if siri.ended() {
-            println!("the Siri session ended");
-            break;
-        }
         siri.send(packet).await?;
     }
     siri.finish().await?;
@@ -237,10 +233,6 @@ async fn ask_siri_pcm(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     for chunk in samples.chunks(1600) {
         tick.tick().await;
-        if siri.ended() {
-            println!("the Siri session ended");
-            break;
-        }
         siri.push_pcm(chunk).await?;
     }
     siri.finish().await?;

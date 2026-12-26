@@ -23,6 +23,9 @@
 //! It walks all apps with `app_details`, compares them with `apps`, saves each image, and
 //! then calls `launch_app` with the bundle id, `launch_app` with an id of no app, and
 //! `open_url`. The screen shows only what to do; the details go to the results file.
+//!
+//! The results file and the images hold the apps of the device. Do not commit them. Put them
+//! under `docs/handover-files/`, which git ignores.
 
 // A test tool: lints that only matter for library code are off.
 #![allow(clippy::pedantic, clippy::nursery)]

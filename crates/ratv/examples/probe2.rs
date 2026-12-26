@@ -18,7 +18,8 @@
 //! library to see every event id and the content of text messages, so it needs
 //! `sensitive-logs`. The library log goes to `<results file>.log`.
 //! The results file holds the text of the focused text field, and the log holds full messages.
-//! Do not commit them. Type only dummy text into the password field of step 8.
+//! Do not commit them. Put them under `docs/handover-files/`, which git ignores. Type only
+//! dummy text into the password field of step 8.
 //! Lines that start with `RESULT` after the time hold the answers of steps 8 and 9.
 
 // A test tool: lints that only matter for library code are off.
@@ -944,7 +945,7 @@ impl Probe {
         Ok(())
     }
 
-    /// Step 6: a press of code 19 while the device sleeps. Wakes the device with `turn_on`
+    /// Step 7: a press of code 19 while the device sleeps. Wakes the device with `turn_on`
     /// if the press did not.
     async fn sleep_19(&mut self) -> Res<()> {
         let client = self.connect(SHORT).await?;
