@@ -1106,7 +1106,8 @@ impl Shared {
             return;
         }
         // Each change after the interest comes as an event, so an event
-        // that came first is as new as this answer or newer.
+        // that came first is as new as this answer or newer. A change
+        // between the fetch of the connect and its registrations is not seen.
         let code = attention_code(state);
         let flag = &self.attention;
         let _ = flag.compare_exchange(NO_ATTENTION, code, Ordering::Relaxed, Ordering::Relaxed);

@@ -1628,7 +1628,7 @@ async fn close_while_stalled() {
         let client = client.clone();
         async move { client.close().await }
     });
-    // The stop request (100 ms limit) must end before the write does.
+    // The close requests (one 100 ms limit) must end before the write does.
     tokio::time::sleep(Duration::from_millis(500)).await;
     unblock_writes(&blocked);
     tokio::time::timeout(WAIT_LIMIT, close)
@@ -1643,7 +1643,7 @@ async fn close_while_stalled() {
     log.assert_closes(1).await;
 }
 
-/// A stop request without an answer is a clean close.
+/// A `_sessionStop` without an answer is a clean close.
 #[tokio::test]
 async fn close_without_stop_reply() {
     let (client, log, _blocked) = connect_gated_with(1).await;
@@ -1680,12 +1680,12 @@ async fn events_close_with_connection() {
     log.assert_closes(1).await;
 }
 
-/// A close dropped while the stop request waits still closes.
+/// A close dropped while `_sessionStop` waits still closes.
 #[tokio::test]
 async fn close_dropped_still_closes() {
     let (client, log, _blocked) = connect_gated_with(1).await;
     log.lock().unwrap().no_stop_reply = true;
-    // Drops the close after the device has read the stop request. `biased`
+    // Drops the close after the device has read `_sessionStop`. `biased`
     // checks the wait first, so a close that ends at the same time does not
     // fail the test.
     tokio::select! {
@@ -6707,7 +6707,7 @@ async fn connect_without_siri_fetch_answer() {
     tokio::spawn(device_session(device_io, controller, log.clone()));
     pause_clock();
     let mut opts = options();
-    // The time limit of each connect request.
+    // The one time limit of all start requests of the connect.
     let limit = Duration::from_millis(300);
     opts.connect_timeout = Some(limit);
     let start = tokio::time::Instant::now();

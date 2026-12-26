@@ -158,7 +158,8 @@ pub enum Error {
     /// `Siri::finish` is queued again, see [`Error::is_not_sent`]. After a Menu
     /// key ended the Siri session, that is only the Siri key up, not `_siriStop`.
     /// Over Companion, `Siri::send`, `push_pcm` and `finish` also return it
-    /// when `_siriStart` was not sent in time; then no `_siriStop` is sent.
+    /// when `_siriStart` was not sent in time; then no `_siriStop` is sent,
+    /// unless a Menu key was pressed before the error was returned.
     #[error("{0} was not sent in time")]
     SendTimeout(&'static str),
     /// The connection closed while a call or a connect step waited. The request
