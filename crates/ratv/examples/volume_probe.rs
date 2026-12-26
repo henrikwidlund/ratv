@@ -11,6 +11,8 @@
 //! - `state`: print the stored MRP volume
 //! - `cvol`: Companion volume fetch (read only)
 //! - `up`, `down`: press the volume key once (changes the volume by one step)
+//! - `set <0.0-1.0>`: `AppleTv::set_volume` (MRP when it is connected)
+//! - `cset <0.0-1.0>`: Companion `set_volume`
 //! - `adjust <1-6> [nouid]`: MRP `AdjustVolumeMessage` (1, 2, 3: up small, medium, large; 4, 5, 6:
 //!   down small, medium, large). Sent with the output device UID of the device, or without one with
 //!   `nouid`
@@ -134,6 +136,13 @@ async fn run(tv: &AppleTv, start: Instant) -> Result<(), Box<dyn std::error::Err
                     _ => {
                         if let Some(text) = line.strip_prefix("mark ") {
                             println!("[{:7.2}] === {text}", t(start));
+                        } else if let Some(level) = line.strip_prefix("set ") {
+                            let result = tv.set_volume(level.trim().parse()?).await;
+                            println!("[{:7.2}] SET {level}: {result:?}", t(start));
+                        } else if let Some(level) = line.strip_prefix("cset ") {
+                            let companion = tv.companion().ok_or("no Companion connection")?;
+                            let result = companion.set_volume(level.trim().parse()?).await;
+                            println!("[{:7.2}] COMPANION SET {level}: {result:?}", t(start));
                         } else if let Some(args) = line.strip_prefix("adjust ") {
                             adjust(tv, args, start)?;
                         } else if let Some(args) = line.strip_prefix("fade ") {

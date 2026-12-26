@@ -126,6 +126,10 @@ name = "text_input_probe"
 required-features = ["companion", "mrp", "discovery"]
 
 [[example]]
+name = "media_control_probe"
+required-features = ["companion", "mrp", "discovery", "sensitive-logs"]
+
+[[example]]
 name = "mute_probe"
 required-features = ["companion", "mrp", "discovery"]
 
