@@ -222,7 +222,8 @@ all: the mapping is added only when a test shows that it works. Then:
 
 Task 2.2 writes the result of each step into this section, in both cases.
 
-Result of the test (AppleTV18,1, tvOS 27.3, 2026-12-25, HDMI-CEC off, an app played sound):
+Result of the test (AppleTV18,1, tvOS 27.3, 2026-12-25, a receiver that the Apple TV controls
+over HDMI-CEC, an app played sound):
 **passed**.
 
 1. MRP volume state: `muted` unknown, `level` unknown, `available` true, `capabilities` 1 (only

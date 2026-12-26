@@ -952,8 +952,8 @@ The pull request names the Apple TV model and the tvOS version.
 
 ### Device check results
 
-Device: Apple TV 4K (AppleTV18,1) with tvOS 27.3 (the build was not noted). HDMI-CEC was off
-on the device. The apps were the TV app, Music and HBO Max. Both runs used an idle time of
+Device: Apple TV 4K (AppleTV18,1) with tvOS 27.3 (the build was not noted). The sound went to
+a receiver that the Apple TV controls over HDMI-CEC. The apps were the TV app, Music and HBO Max. Both runs used an idle time of
 60 s in step 1, as the maintainer decided. With the change, the two long connections of the
 run stayed open for 6 and 7 minutes while calls were made.
 
@@ -973,7 +973,8 @@ No step that passes in the baseline fails with the change. No row group was drop
 
 Not tested: 10 minutes without a call with the change; a second tvOS version; the baseline for commands in an app of another company and
 for now playing in the TV app (the baseline run had other apps in front in those parts); the
-volume and mute calls with HDMI-CEC on; whether the device uses the player path, the
+volume and mute calls with another volume control mode (IR, speakers over the network);
+whether the device uses the player path, the
 `commandID` or the `Disconnected` state (the results are the same with and without them).
 
 ## Open Questions

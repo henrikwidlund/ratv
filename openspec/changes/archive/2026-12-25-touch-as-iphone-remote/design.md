@@ -403,7 +403,7 @@ sends each command itself and logs it with its time):
 
 The pull request names the Apple TV model and the tvOS version of the run.
 
-Result of the device test (2026-12-25, AppleTV18,1, tvOS 27.3, HDMI-CEC off; guided probe
+Result of the device test (2026-12-25, AppleTV18,1, tvOS 27.3; guided probe
 `crates/ratv/examples/companion_touch_probe.rs`; the steps are counted by eye). No part failed,
 so every part is shipped. An older tvOS version was not tested (maintainer choice).
 
