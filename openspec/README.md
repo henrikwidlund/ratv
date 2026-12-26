@@ -44,7 +44,7 @@ New here? Start with [docs/workflow.md](../docs/workflow.md).
 `--strict` turns warnings into failures. Two of them matter when writing a requirement: its
 description (the text between `### Requirement:` and its first scenario) is at most 500 characters,
 and every scenario has a WHEN or GIVEN step and a THEN step. CI validates the open changes and the
-living specs with `--strict`.
+living specs with `--strict`, and the workflow schema with `schema validate spec-driven-with-adr`.
 
 ## Keeping the workflow schema the same as OpenSpec
 
