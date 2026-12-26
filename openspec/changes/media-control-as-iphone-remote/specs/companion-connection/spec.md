@@ -26,12 +26,12 @@ return after each of them was answered or reached its time limit.
 - **WHEN** `connect` sends its start messages
 - **THEN** the device receives the `_interest` event that registers `MediaControlStatus` before `FetchMediaControlStatus`, and both after `TVRCSessionStart`
 
-### Requirement: Only three start steps are required
-System info, session start and the event registration SHALL be required: when one of them fails or
-reaches its time limit, `connect` SHALL fail. Each other start request SHALL be optional: when it
-fails or gets no answer within the connect step limit, it SHALL be skipped, and `connect` SHALL
-neither fail nor start again. The `_iMC` registration of the legacy media control form (see
-`playback-control`) SHALL be optional too.
+### Requirement: Only some start steps are required
+System info and session start SHALL be required: when one of them fails or reaches its time
+limit, `connect` SHALL fail. Each other start request SHALL be optional: when it fails or gets no
+answer within the connect step limit, it SHALL be skipped, and `connect` SHALL neither fail nor
+start again. The `_iMC` registration of the legacy media control form (see `playback-control`)
+SHALL be optional too.
 
 #### Scenario: An older device that does not answer the touch start
 - **WHEN** the device never answers `_touchStart`
@@ -40,6 +40,10 @@ neither fail nor start again. The `_iMC` registration of the legacy media contro
 #### Scenario: The session start fails
 - **WHEN** the device answers `_sessionStart` with an error
 - **THEN** `connect` fails with that error
+
+#### Scenario: A device without the TV remote session
+- **WHEN** the device answers `TVRCSessionStart` with an error
+- **THEN** `connect` returns a connected client
 
 #### Scenario: A device that does not know FetchMediaControlStatus
 - **WHEN** the device answers `FetchMediaControlStatus` with an error
