@@ -4,10 +4,10 @@
 
 ### Requirement: Some calls use Companion only
 `power_state`, `turn_on`, `turn_off`, `launch_app`, `open_url`, `apps`, `accounts`,
-`switch_account`, `text`, `set_text`, `append_text`, `clear_text`, `swipe`, `swipe_direction`,
-`tap` and `toggle_captions` SHALL use Companion only. `last_power_state`, `siri_enabled`,
-`guide_supported` and `media_controls` SHALL read only an open Companion connection, and give
-`AttentionState::Unknown` or `None` without one.
+`switch_account`, `text`, `text_field`, `set_text`, `append_text`, `clear_text`, `delete_text`,
+`swipe`, `swipe_direction`, `tap` and `toggle_captions` SHALL use Companion only.
+`last_power_state`, `siri_enabled`, `guide_supported` and `media_controls` SHALL read only an
+open Companion connection, and give `AttentionState::Unknown` or `None` without one.
 
 #### Scenario: Siri setting after Companion closed
 - **WHEN** Companion has closed and `siri_enabled` is called
@@ -20,6 +20,10 @@
 #### Scenario: Tap without Companion
 - **WHEN** a handle with only MRP calls `tap`
 - **THEN** the call fails with `Error::NotConnected(Protocol::Companion)` and no Select key goes over MRP
+
+#### Scenario: A text call without Companion
+- **WHEN** a handle with only MRP calls `text_field` or `delete_text(1)`
+- **THEN** the call fails with `Error::NotConnected(Protocol::Companion)` and nothing is sent
 
 #### Scenario: Captions toggle without Companion
 - **WHEN** a handle with only MRP calls `toggle_captions`

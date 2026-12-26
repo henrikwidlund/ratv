@@ -117,19 +117,30 @@ to the first account failed.
 - **THEN** the device gets `SwitchUserAccountEvent` with that id
 
 ### Requirement: Read the focused text field
-Each text call SHALL start the text session again: it SHALL send `_tiStop` and `_tiStart`, and read
-the focused field from the `_tiStart` answer. `text` SHALL return the text before the cursor, and
-`None` when no text field has focus.
+The library SHALL keep the state of the focused text field (see "The text state follows the
+device") and SHALL answer a read from it, without a request to the device. `text` SHALL return
+the whole text of the field: the text before the cursor, followed by the text after the cursor.
+It SHALL return `None` when no text field has focus. A read is a text call: "A text call needs a
+started text session" and "A payload that cannot be read" say when it waits or fails.
 
 #### Scenario: No text field
 - **WHEN** no text field has focus and the caller calls `text`
 - **THEN** the call returns `Ok(None)`
 
+#### Scenario: Cursor in the middle
+- **WHEN** the device reports a field with `contextBeforeInput` "ab" and `contextAfterInput` "cd", and the caller calls `text`
+- **THEN** the call returns `Ok(Some("abcd"))`
+
+#### Scenario: Two reads
+- **WHEN** the text session is started, a text field has focus, and the caller calls `text` two times
+- **THEN** both calls return the text, and the device gets no message for them
+
 ### Requirement: Change the focused text field
 `set_text` SHALL replace the text, `append_text` SHALL insert text at the cursor and `clear_text`
-SHALL remove all text, each with `_tiC` events. Each SHALL fail with `Error::NoTextField` when no
-text field has focus. Text calls made at the same time are not supported, because each call starts
-the text session again.
+SHALL remove all text, each with at most one `_tiC` event. Each SHALL fail with
+`Error::NoTextField` when no text field has focus, and SHALL then send no `_tiC`. A call with
+nothing to change SHALL send nothing and return `Ok`. Text calls can run at the same time; see
+"Text changes at the same time".
 
 #### Scenario: No text field
 - **WHEN** no text field has focus and the caller calls `set_text("abc")`
@@ -139,14 +150,31 @@ the text session again.
 - **WHEN** a text field has focus and the caller calls `append_text("")`
 - **THEN** the call returns `Ok` and no `_tiC` event is sent
 
+#### Scenario: Empty text without a text field
+- **WHEN** no text field has focus and the caller calls `append_text("")`
+- **THEN** the call fails with `Error::NoTextField`
+
+#### Scenario: Clear an empty field
+- **WHEN** a text field with no text has focus and the caller calls `clear_text`
+- **THEN** the call returns `Ok` and no `_tiC` event is sent
+
 ### Requirement: A failed set_text keeps the old text
-`set_text` with text SHALL queue the clear event and the insert event together, or neither. When the
-insert does not fit, for example with text that is too large (`Error::is_too_large`), the call SHALL
-fail and the old text SHALL stay.
+`set_text` SHALL send one `_tiC` event that removes the old text and inserts the new text. When
+the event cannot be queued, for example with text that is too large (`Error::is_too_large`) or
+with a full outbox (`Error::QueueFull`), the call SHALL fail, nothing SHALL be sent, and the text
+of the device and the kept state SHALL stay as they were.
 
 #### Scenario: Text too large
 - **WHEN** the caller calls `set_text` with text larger than the largest Companion message
 - **THEN** the call fails with an error where `is_too_large` is true and the field keeps its text
+
+#### Scenario: Replace
+- **WHEN** the field holds "abc" and the caller calls `set_text("de")`
+- **THEN** the device gets one `_tiC` event whose keyboard output has `deletionCount` 3 and `insertionText` "de"
+
+#### Scenario: Full outbox
+- **WHEN** the field holds "abc", the outbox is full and the caller calls `set_text("de")`
+- **THEN** the call fails with `Error::QueueFull`, and `text` still returns `Ok(Some("abc"))`
 
 ### Requirement: Media control flags
 `media_controls` SHALL return the flags of the last `_iMC` event (`_mcF`). The device usually sends
@@ -227,10 +255,11 @@ the wait after a sleep.
 
 ### Requirement: The text field comes from the _tiStart answer
 The library SHALL read the focused text field from the keyed archive in `_tiD` of the `_tiStart`
-answer. An answer without `_tiD` SHALL mean that no text field has focus. The text SHALL be
-`contextBeforeInput` of the document state, and empty when it is not set or `$null`. A `_tiD`
-that is not a binary plist, or that has no session UUID, SHALL fail with
-`Error::Companion(InvalidField)`.
+answer and of each `_tiStarted` and `_tiC` event: the session UUID, `contextBeforeInput` and
+`contextAfterInput` of the document state, `prompt` and `title` of the document traits, and the
+secure flag of the input traits. A text that is not set or `$null` SHALL be empty. The title
+SHALL be `prompt`, else `title`, else `None`. The secure flag SHALL be `None` when the payload
+does not say.
 
 #### Scenario: A field with no text
 - **WHEN** the `_tiStart` answer has a `_tiD` archive whose `contextBeforeInput` is `$null`
@@ -240,9 +269,334 @@ that is not a binary plist, or that has no session UUID, SHALL fail with
 - **WHEN** the `_tiStart` answer has a `_tiD` that is not a binary plist
 - **THEN** the text call fails with `Error::Companion(InvalidField("_tiD"))`
 
+#### Scenario: Prompt and title
+- **WHEN** the document traits of the payload have `prompt` "Search" and `title` "Movies"
+- **THEN** the `title` of the field that `text_field` returns is "Search"
+
+#### Scenario: A started event with a field
+- **WHEN** no field had focus at connect and the device sends `_tiStarted` with a field that holds "abc"
+- **THEN** `text` returns `Ok(Some("abc"))`
+
 ### Requirement: Media control flags join with |
 `|` on two `MediaControlFlags` SHALL give the flags with the bits of both.
 
 #### Scenario: Play and volume
 - **WHEN** a caller joins `MediaControlFlags::PLAY | MediaControlFlags::VOLUME`
 - **THEN** the result is `MediaControlFlags(0x0101)`
+
+### Requirement: One text session per connection
+The `_tiStart` of the connect SHALL start the text session of the connection. A text call SHALL
+NOT send `_tiStop`. After a `_tiStart` of the connection was answered in time without an error,
+no text call SHALL send `_tiStart`. An answer to a `_tiStart` that comes after the time limit
+of that `_tiStart` SHALL be dropped, as any response that no request waits for.
+
+#### Scenario: Many text calls
+- **WHEN** the device answered the `_tiStart` of the connect, and the caller calls `text`, `set_text`, `append_text` and `delete_text` on the connection
+- **THEN** the device has got one `_tiStart`, from the connect, and gets no `_tiStop` before the close
+
+#### Scenario: A late answer
+- **WHEN** a `text` call sent `_tiStart` and failed with `Error::NoAnswer`, the device then answers that `_tiStart`, and the caller calls `text` again
+- **THEN** the second call sends `_tiStart` again and returns the field of the new answer
+
+### Requirement: A text call needs a started text session
+While no `_tiStart` was answered in time without an error, each text call (a read or a write)
+SHALL wait for the `_tiStart` that waits for its answer, or SHALL send `_tiStart` when none
+waits. A `_tiStart` of a text call waits at most the request time limit from the time it was
+queued. When it gets an error answer, each call that waits SHALL fail with that error. When it
+gets no answer in time, each SHALL fail with `Error::NoAnswer`. The next text call SHALL then
+send `_tiStart` again.
+
+#### Scenario: The start of the connect got no answer
+- **WHEN** the device did not answer the `_tiStart` of the connect before `connect` returned, a field that holds "abc" has focus, and the caller calls `text` two times, one after the other
+- **THEN** the first call sends `_tiStart` and returns `Ok(Some("abc"))` from its answer, and the second call sends no request
+
+#### Scenario: Two text calls at the same time
+- **WHEN** no `_tiStart` was answered, none waits, a field that holds "abc" has focus, and the caller calls `text` and `text_field` at the same time
+- **THEN** the device gets one `_tiStart`, and both calls return the field of its answer
+
+#### Scenario: The shared start fails
+- **WHEN** two text calls wait for one `_tiStart` and the device answers it with an error
+- **THEN** both calls fail with the error of the device, no `_tiC` is sent, and the next text call sends `_tiStart` again
+
+#### Scenario: A call that stops waiting
+- **WHEN** a text call sent `_tiStart`, its future is dropped, and the device then answers within the time limit with a field that holds "abc"
+- **THEN** the next `text` call sends no request and returns `Ok(Some("abc"))`
+
+### Requirement: A text session start that is not sent
+A `_tiStart` of a text call that cannot be queued SHALL fail only that call, with the error of
+the queue. A `_tiStart` that is still in the outbox at its time limit SHALL be removed by a call
+that waits for it, else by the next text call; each call that waits SHALL fail with
+`Error::SendTimeout`. When the connection closes during the wait, each call that waits SHALL
+fail with `Error::Disconnected`. A text call on a closed connection SHALL fail with
+`Error::Closed`.
+
+#### Scenario: The device does not read
+- **WHEN** no `_tiStart` was answered, the device does not read, and the caller calls `text`
+- **THEN** the call fails with `Error::SendTimeout` after the request time limit, and the device gets no `_tiStart` from this call when it reads again
+
+#### Scenario: Close during the wait
+- **WHEN** a text call waits for the answer to `_tiStart` and the connection closes
+- **THEN** the call fails with `Error::Disconnected`
+
+#### Scenario: A full outbox
+- **WHEN** no `_tiStart` was answered, none waits, the outbox is full, and the caller calls `text`
+- **THEN** the call fails with `Error::QueueFull`, and the next text call sends `_tiStart`
+
+### Requirement: The text state follows the device
+The kept state SHALL be one of: no field, one field, not readable. A `_tiStarted` event, and a
+`_tiStart` answer that comes in time without an error, SHALL set it from their payload alone, or
+to "no field" without a `_tiD`. A `_tiStopped` event SHALL set "no field". A `_tiC` event
+SHALL change it only with a `_tiD`; see "A text change replaces the parts of its payload". A
+payload of the device SHALL win over a change that a text call made.
+
+#### Scenario: The user types on the device
+- **WHEN** the field holds "abc" and the device sends a `_tiC` event whose document state has `contextBeforeInput` "abcd"
+- **THEN** `text` returns `Ok(Some("abcd"))`
+
+#### Scenario: The field loses focus
+- **WHEN** the device sends `_tiStopped`
+- **THEN** `text` returns `Ok(None)`, and `set_text` fails with `Error::NoTextField` and sends no `_tiStart`
+
+#### Scenario: A started event without data
+- **WHEN** a field that holds "abc" has focus and the device sends a `_tiStarted` event without `_tiD`
+- **THEN** `text` returns `Ok(None)`
+
+#### Scenario: A change event without data
+- **WHEN** a field that holds "abc" has focus and the device sends a `_tiC` event without `_tiD`
+- **THEN** `text` returns `Ok(Some("abc"))`
+
+#### Scenario: A new field replaces the old one
+- **WHEN** a field with the title "Search" that holds "abc" has focus and the device sends a `_tiStarted` event whose payload has a session UUID and no other part
+- **THEN** `text_field` returns a field with no text and no title
+
+### Requirement: A text change replaces the parts of its payload
+A `_tiC` payload SHALL replace both texts when it has a document state, the title and the secure
+flag when it has document traits, and the session UUID when it has one. The other parts of the
+kept field SHALL stay. While no field is kept (the state is "no field" or "not readable"), a
+`_tiC` payload with a session UUID SHALL set the field from the payload alone, and a `_tiC`
+payload without one SHALL change nothing.
+
+#### Scenario: A change with only the document state
+- **WHEN** a field with the title "Search" that holds "abc" has focus, the device sends a `_tiC` event whose payload has `contextBeforeInput` "abcd" and no session UUID, and the caller calls `append_text("e")`
+- **THEN** `text_field` returned the text "abcd" and the title "Search" before the call, and the `_tiC` of the call has the session UUID of the field
+
+#### Scenario: A document state without the text after the cursor
+- **WHEN** the kept field has the text "cd" after the cursor and the device sends a `_tiC` event whose document state has only `contextBeforeInput` "ab"
+- **THEN** `text` returns `Ok(Some("ab"))`
+
+#### Scenario: A change without a session UUID and without a kept field
+- **WHEN** no field is kept and the device sends a `_tiC` event whose payload has a document state and no session UUID
+- **THEN** `text` returns `Ok(None)`
+
+#### Scenario: A change with a session UUID and without a kept field
+- **WHEN** no field is kept and the device sends a `_tiC` event whose payload has a session UUID and `contextBeforeInput` "abc"
+- **THEN** `text` returns `Ok(Some("abc"))`
+
+### Requirement: A payload that cannot be read
+A `_tiD` with a `_tiV` that is an integer other than 1 SHALL NOT be read, whatever it holds: a
+`_tiC` event SHALL then change nothing, and a `_tiStart` answer or a `_tiStarted` event SHALL
+set "no field". Else a `_tiD` that is not a binary plist SHALL set the state to "not readable",
+and so SHALL a `_tiStart` answer or a `_tiStarted` event without a session UUID of 16 bytes.
+While the state is "not readable", each text call SHALL fail with
+`Error::Companion(InvalidField)` and send nothing.
+
+#### Scenario: A change that is not a plist
+- **WHEN** a field has focus and the device sends a `_tiC` event with a `_tiD` that is not a binary plist
+- **THEN** `text` and `set_text` fail with `Error::Companion(InvalidField("_tiD"))`, and no `_tiC` is sent
+
+#### Scenario: A readable payload after one that was not
+- **WHEN** a `_tiStarted` event has a `_tiD` that is not a binary plist, and a later `_tiStarted` event has a field that holds "abc"
+- **THEN** `text` fails after the first event and returns `Ok(Some("abc"))` after the second
+
+#### Scenario: A started event without a session UUID
+- **WHEN** the device sends a `_tiStarted` event whose payload is a keyed archive without a session UUID
+- **THEN** `text` fails with `Error::Companion(InvalidField("sessionUUID"))`
+
+#### Scenario: A change with another version
+- **WHEN** a field that holds "abc" has focus and the device sends a `_tiC` event with `_tiV` 2 and a `_tiD` that is not a binary plist
+- **THEN** `text` returns `Ok(Some("abc"))`
+
+#### Scenario: A new field with another version
+- **WHEN** a field that holds "abc" has focus and the device sends a `_tiStarted` event with a `_tiD` and `_tiV` 2
+- **THEN** `text` returns `Ok(None)`
+
+#### Scenario: A session UUID of another size
+- **WHEN** the `_tiStart` answer has a payload whose session UUID has 15 bytes
+- **THEN** `text` fails with `Error::Companion(InvalidField("sessionUUID"))`
+
+#### Scenario: A payload without a version
+- **WHEN** the `_tiStart` answer has a `_tiD` with a field that holds "abc" and no `_tiV`
+- **THEN** `text` returns `Ok(Some("abc"))`
+
+### Requirement: A text change of the device gives an event
+The library SHALL give `Event::TextInputChanged` to the receivers of `events()` for each `_tiC`
+event of the device that has a `_tiD`, whatever the payload did to the kept state. A `_tiC` event
+without a `_tiD` SHALL give no event. It SHALL give `Event::TextInputStarted` for each
+`_tiStarted` event and `Event::TextInputStopped` for each `_tiStopped` event. Each event SHALL be
+given after the state was set. A `_tiStart` answer and a text call of the library SHALL give no
+event.
+
+#### Scenario: A change with the same text
+- **WHEN** a field that holds "abc" has focus and the device sends a `_tiC` event whose payload holds "abc"
+- **THEN** the receivers of `events()` get one `Event::TextInputChanged`
+
+#### Scenario: A change with another version
+- **WHEN** a field that holds "abc" has focus and the device sends a `_tiC` event with a `_tiD` and `_tiV` 2
+- **THEN** the receivers of `events()` get `Event::TextInputChanged`, and `text` returns `Ok(Some("abc"))`
+
+#### Scenario: A change event without data
+- **WHEN** the device sends a `_tiC` event without `_tiD`
+- **THEN** the receivers of `events()` get no event for it
+
+#### Scenario: A change by the library
+- **WHEN** a field has focus and the caller calls `append_text("d")`
+- **THEN** the receivers of `events()` get no `Event::TextInputChanged` for the call
+
+#### Scenario: A read after the event
+- **WHEN** a receiver gets `Event::TextInputStarted` for a field that holds "abc" and then calls `text`
+- **THEN** the call returns `Ok(Some("abc"))`
+
+### Requirement: Text operations carry the fields of the iPhone remote
+Each `_tiC` event of the library SHALL have `_tiV` 1 and an archived `RTITextOperations` with
+`keyboardOutput`, `targetSessionUUID`, `isExplicitAutoFillInvocation` false,
+`isAutoFillTextOperation` false and `sourceRevision`; see "The source revision has the form of
+the iPhone". The keyboard output SHALL have `deletionCount` when the count is not 0 and
+`insertionText` when the text is not empty.
+`textToAssert` and `inputSourceState` SHALL NOT be sent.
+
+#### Scenario: Clear
+- **WHEN** the field holds "hello" and the caller calls `clear_text`
+- **THEN** the device gets one `_tiC` whose keyboard output has `deletionCount` 5 and no `insertionText`, and whose operations have no `textToAssert`
+
+#### Scenario: Append
+- **WHEN** the field holds "abc" and the caller calls `append_text("d")`
+- **THEN** the device gets one `_tiC` whose keyboard output has `insertionText` "d" and no `deletionCount`
+
+### Requirement: The source revision has the form of the iPhone
+`sourceRevision` SHALL be a 64-bit integer. Its high 32 bits SHALL be a random value that is not
+0 and that stays the same for the whole process. Its low 32 bits SHALL be a counter of the
+process: each `_tiC` event of the library takes the next value, and the first value is 1. A
+text call that has nothing to send (no count and no text) SHALL take no value. A call whose
+event cannot be queued may take one.
+
+#### Scenario: The revision counts up
+- **WHEN** the caller sends two text changes, a call between them has nothing to send (`append_text("")`), and no other text change is made in the process in that time
+- **THEN** the high 32 bits of both `sourceRevision` values are equal and not 0, and the low 32 bits of the second are one more than those of the first
+
+#### Scenario: Two connections
+- **WHEN** two connections of one process each send a text change
+- **THEN** both `sourceRevision` values have the same high 32 bits, and their low 32 bits differ
+
+### Requirement: The delete count of set_text and clear_text covers the whole field
+`set_text` and `clear_text` SHALL send a `deletionCount` that is the length of the kept text before
+and after the cursor together, in UTF-16 code units, as the iPhone remote sends the length of the
+text of the device. The device counts `deletionCount` in grapheme clusters, or in UTF-16 code
+units in some fields, and deletes all text before the cursor for a count above its length, so
+this count is never too small for the kept text.
+
+#### Scenario: Clear with the cursor in the middle
+- **WHEN** the device reports a field with `contextBeforeInput` "ab" and `contextAfterInput` "cd", and the caller calls `clear_text`
+- **THEN** the device gets one `_tiC` with `deletionCount` 4
+
+#### Scenario: A character of two code units
+- **WHEN** the field holds one emoji of two UTF-16 code units and the caller calls `clear_text`
+- **THEN** the device gets one `_tiC` with `deletionCount` 2
+
+### Requirement: Delete characters before the cursor
+`delete_text(count)` SHALL send one `_tiC` with `deletionCount` `count`, then remove the last
+`count` characters of the kept text before the cursor, or all when there are fewer. A character
+is one extended grapheme cluster (Unicode UAX #29), as most fields of the device count it. The
+text after the cursor SHALL stay. A count of 0, or no text before the cursor, SHALL send nothing
+and return `Ok`. Without a focused text field the call SHALL fail with `Error::NoTextField`.
+
+#### Scenario: Delete one character
+- **WHEN** the field holds "abc" and the caller calls `delete_text(1)`
+- **THEN** the device gets one `_tiC` with `deletionCount` 1 and no `insertionText`, and `text` then returns `Ok(Some("ab"))`
+
+#### Scenario: A character of two code units
+- **WHEN** the field holds "a" and then one emoji of two UTF-16 code units, and the caller calls `delete_text(1)`
+- **THEN** the device gets one `_tiC` with `deletionCount` 1, and `text` then returns `Ok(Some("a"))`
+
+#### Scenario: A character of two scalar values
+- **WHEN** the field holds "a", "e" and U+0301, and the caller calls `delete_text(1)`
+- **THEN** the device gets one `_tiC` with `deletionCount` 1, and `text` then returns `Ok(Some("a"))`
+
+#### Scenario: A count above the length
+- **WHEN** the device reports a field with `contextBeforeInput` "abc" and `contextAfterInput` "de", and the caller calls `delete_text(10)`
+- **THEN** the device gets one `_tiC` with `deletionCount` 10, and `text` then returns `Ok(Some("de"))`
+
+#### Scenario: No text before the cursor
+- **WHEN** the device reports a field with `contextBeforeInput` "" and `contextAfterInput` "cd", and the caller calls `delete_text(1)`
+- **THEN** the call returns `Ok` and no `_tiC` event is sent
+
+#### Scenario: No text field
+- **WHEN** no text field has focus and the caller calls `delete_text(0)`
+- **THEN** the call fails with `Error::NoTextField`
+
+### Requirement: A text call changes the kept state at once
+When a text call has queued its `_tiC`, the library SHALL apply the same change to the kept state
+before the call returns. `append_text` SHALL add its text to the text before the cursor.
+`delete_text` SHALL remove the deleted characters from the end of the text before the cursor.
+`set_text` SHALL leave the new text before the cursor and no text after it. `clear_text` SHALL
+leave no text. A call that fails SHALL NOT change the state.
+
+#### Scenario: Two changes in a row
+- **WHEN** the field holds "abc" and the caller calls `append_text("d")` and then `set_text("x")` before the device sends an event
+- **THEN** the `_tiC` of `set_text` has `deletionCount` 4
+
+#### Scenario: Clear with the cursor in the middle
+- **WHEN** the device reports a field with `contextBeforeInput` "ab" and `contextAfterInput` "cd", and the caller calls `clear_text`
+- **THEN** `text_field` then returns a field with no text before and after the cursor
+
+#### Scenario: The device answers a change
+- **WHEN** the field holds "abc", the caller calls `append_text("d")`, and the device then sends a `_tiC` event whose document state has `contextBeforeInput` "abcD"
+- **THEN** `text` returns `Ok(Some("abcD"))`
+
+### Requirement: Text changes at the same time
+The device does not answer a `_tiC` event, so `Ok` of a text change SHALL mean that the event
+was queued. When text calls run at the same time, each SHALL read the kept state, queue its
+event and change the kept state as one step, so the events SHALL be sent in the order in which
+the calls changed the kept state.
+
+#### Scenario: Two changes at the same time
+- **WHEN** the field holds "abc" and two tasks call `append_text("d")` and `clear_text` at the same time
+- **THEN** the device gets two `_tiC` events, and the `deletionCount` of the clear is 4 when the insert was sent first and 3 when the clear was sent first
+
+### Requirement: The kept text is bounded
+The kept text before and after the cursor together SHALL be at most as large as the largest
+Companion message that the library can send (`ratv_companion::MAX_MESSAGE_LEN`), in bytes of
+UTF-8. An `append_text` that would make the kept text larger SHALL fail with an error where
+`Error::is_too_large` is true, SHALL send nothing and SHALL NOT change the state.
+
+#### Scenario: An append that passes the bound
+- **WHEN** the kept text and the text of an `append_text` call are together larger than the largest Companion message, and the text of the call alone fits into one message
+- **THEN** the call fails with an error where `is_too_large` is true, no `_tiC` is sent, and `text` returns the same text as before
+
+### Requirement: The text state is dropped at close
+When the connection closes, the library SHALL drop the kept text state. Each text call of
+`companion::Client`, also `text` and `text_field`, SHALL then fail with `Error::Closed`. The
+flags of the connection keep their last value after a close; the text SHALL NOT be kept, because
+it can hold a password.
+
+#### Scenario: Read after a close
+- **WHEN** a field that holds "abc" has focus, the connection closes, and the caller calls `companion::Client::text` and `text_field`
+- **THEN** both calls fail with `Error::Closed`
+
+### Requirement: text_field gives the whole field
+`text_field` SHALL return the kept state as a `TextField`, without a request: the public fields
+`text_before` and `text_after` (the text on each side of the cursor), `title`, and `secure`. It
+SHALL return `None` when no text field has focus, and SHALL wait and fail as `text` does.
+`TextField` SHALL be `#[non_exhaustive]`, so a new field is not a breaking change. What `Debug`
+of a `TextField` shows is in `logging-and-privacy`.
+
+#### Scenario: Cursor in the middle
+- **WHEN** the device reports a field with `contextBeforeInput` "ab" and `contextAfterInput` "cd"
+- **THEN** `text_field` returns a field with `text_before` "ab" and `text_after` "cd"
+
+#### Scenario: No text field
+- **WHEN** no text field has focus and the caller calls `text_field`
+- **THEN** the call returns `Ok(None)`
+
+#### Scenario: A struct literal outside the crate
+- **WHEN** code outside the crate builds a `TextField` with a struct literal
+- **THEN** the code does not compile

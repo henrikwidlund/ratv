@@ -18,6 +18,10 @@ return after each of them was answered or reached its time limit.
 - **WHEN** the device answers `FetchSiriStatus` with an error
 - **THEN** `connect` returns a connected client
 
+#### Scenario: The text registrations are start messages
+- **WHEN** `connect` is called
+- **THEN** its start messages also include the text registrations of "The connect registers the text events"
+
 #### Scenario: The media control fetch comes after its registration
 - **WHEN** `connect` sends its start messages
 - **THEN** the device receives the `_interest` event that registers `MediaControlStatus` before `FetchMediaControlStatus`, and both after `TVRCSessionStart`
