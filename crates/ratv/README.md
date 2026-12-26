@@ -500,8 +500,11 @@ level `ERROR`. See
 - `Key::Mute` (Companion code 18): on tvOS 27.3 the first press muted the
   content and the second press ended the mute. The MRP button `Mute` did
   the same.
-- `set_muted`: on tvOS 27.3 with HDMI-CEC off it returned `Ok` and did not
-  mute. `Key::Mute` muted there.
+- `set_muted`: on tvOS 27.3 with a receiver that the Apple TV controls over
+  HDMI-CEC, it returned `Ok` and did not mute. `Key::Mute` muted the
+  receiver there. The other volume control modes of tvOS (receiver or TV
+  via IR, a learned IR device, speakers over the network such as HomePod)
+  were not tested.
 - `text` and `text_field` give the text that the device reports. On tvOS
   27.3, the Search screen of the TV app sometimes reported old text right
   after the screen was opened, while the screen showed other text.
