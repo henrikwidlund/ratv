@@ -17,7 +17,7 @@ Companion media control. When only one of the two protocols is open, they SHALL 
 
 #### Scenario: Command not listed
 - **WHEN** both protocols are open and the app's command list does not have `NextTrack`
-- **THEN** `next` sends the Companion media control `_mcc` 3 and no MRP command
+- **THEN** `next` sends the Companion media control command 3 and no MRP command
 
 #### Scenario: Command listed
 - **WHEN** both protocols are open and the app's command list has `NextTrack`
@@ -36,7 +36,7 @@ list lacks `Play` or `Pause`, they SHALL NOT use the Companion media control. `p
 
 #### Scenario: Play not listed
 - **WHEN** both protocols are open, the app's list has neither `Play` nor `TogglePlayPause`, and the device is paused
-- **THEN** `play` presses the `PlayPause` key and sends no Companion media control `_mcc` 1
+- **THEN** `play` presses the `PlayPause` key and sends no Companion media control command 1
 
 ### Requirement: Calls wait for the command list after connect
 Right after the MRP connect, each call that checks the command list SHALL first wait until the MRP
@@ -79,7 +79,7 @@ open. For `play_pause`, that is the `PlayPause` key.
 
 #### Scenario: App without a handler
 - **WHEN** the list is not known, Companion is open, and the app answers MRP `Play` with handler status 404
-- **THEN** `play` sends the Companion media control `_mcc` 1
+- **THEN** `play` sends the Companion media control command 1
 
 ### Requirement: Skip, fast forward and rewind check the list again after a 404
 The list may arrive while a call waits for the answer. After a 404 while the list was not known,
@@ -161,9 +161,9 @@ nothing. `mrp::Client::seek` SHALL check the position in the same way.
 
 ### Requirement: Skip forward or back
 `skip(seconds)` SHALL send `SkipForward`, or `SkipBackward` for a negative value, with the amount as
-a 32-bit float, or the Companion media control `_mcc` 7 with `_skpS`. A value that is not finite as
-a 32-bit float SHALL fail with `Error::InvalidArgument(Argument::Seconds)` and send nothing.
-`mrp::Client::skip` SHALL check the value in the same way.
+a 32-bit float, or the Companion media control command 7 with the seconds. A value that is not
+finite as a 32-bit float SHALL fail with `Error::InvalidArgument(Argument::Seconds)` and send
+nothing. `mrp::Client::skip` SHALL check the value in the same way.
 
 #### Scenario: Value too large
 - **WHEN** the caller calls `skip(1e300)`
@@ -290,25 +290,38 @@ command result SHALL count as success.
 - **THEN** the call fails with `Error::CommandFailed` with `handler_status` 404
 
 ### Requirement: Companion media control
-`companion::Client::media` SHALL send `_mcc` with the code of the command:
+In the status form, `companion::Client::media` SHALL send the request `MediaControlCommand` with
+the command code in the key `MediaControlCommand`:
 `Play` 1, `Pause` 2, `NextTrack` 3, `PreviousTrack` 4, `GetVolume` 5, `SetVolume` 6 (value in
-`_vol`), `SkipBy` 7 (value in `_skpS`),
+`MessageKeyVolume`), `SkipBy` 7 (value in `MessageKeySkipSeconds`),
 `FastForwardBegin` 8, `FastForwardEnd` 9, `RewindBegin` 10, `RewindEnd` 11 and
-`GetCaptionSettings` 12.
+`GetCaptionSettings` 12. The values SHALL be 64-bit floats. The legacy form is below.
 
 #### Scenario: Next track
-- **WHEN** the caller calls `media(MediaControl::NextTrack)`
-- **THEN** the device gets `_mcc` 3
+- **WHEN** the connection uses the status form and the caller calls `media(MediaControl::NextTrack)`
+- **THEN** the device gets `MediaControlCommand` with `MediaControlCommand` 3
+
+#### Scenario: Skip
+- **WHEN** the connection uses the status form and the caller calls `media(MediaControl::SkipBy(10.0))`
+- **THEN** the device gets `MediaControlCommand` with `MediaControlCommand` 7 and `MessageKeySkipSeconds` 10.0
 
 ### Requirement: The Companion media control checks its values
 `companion::Client::media` SHALL fail with `Error::InvalidArgument` and send nothing for a `SkipBy`
-value that is not finite and for a `SetVolume` value of NaN. A `SetVolume` value SHALL be limited as
-`volume-and-outputs` says. The message type `MediaControl` of `ratv-companion` SHALL send each value
-as is.
+value that is not finite and for a `SetVolume` value of NaN, in both media control forms. A
+`SetVolume` value SHALL be limited as `volume-and-outputs` says. The message types `MediaControl`
+and `MediaControlCommand` of `ratv-companion` SHALL send each value as is.
 
 #### Scenario: Skip by NaN
-- **WHEN** the caller calls `media(MediaControl::SkipBy(f64::NAN))`
+- **WHEN** the connection uses the legacy form and the caller calls `media(MediaControl::SkipBy(f64::NAN))`
 - **THEN** the call fails with `Error::InvalidArgument(Argument::Seconds)` and nothing is sent
+
+#### Scenario: Skip by NaN in the status form
+- **WHEN** the connection uses the status form and the caller calls `media(MediaControl::SkipBy(f64::NAN))`
+- **THEN** the call fails with `Error::InvalidArgument(Argument::Seconds)` and nothing is sent
+
+#### Scenario: The protocol crate sends the value as is
+- **WHEN** a caller encodes `MediaControlCommand(MediaControl::SetVolume(2.0))` with `ratv-companion`
+- **THEN** the message has `MessageKeyVolume` 2.0
 
 ### Requirement: MRP command messages do not check values
 The `ratv-mrp` command builders `seek`, `skip`, `playback_rate` and `rate_track` SHALL NOT check the
@@ -438,3 +451,55 @@ each only where it is not set, and SHALL keep every other option.
 #### Scenario: Seek keeps its position
 - **WHEN** `resolve_command` gets the command of `seek(30.0)`
 - **THEN** the playback position is 30.0, and `commandID` and `sendOptions` 0 are set
+
+### Requirement: The media control form is set at connect
+A Companion connection SHALL use one of two media control forms. It SHALL use the status form
+(`MediaControlCommand`, `MediaControlStatus`) when the device answers the
+`FetchMediaControlStatus` of the connect without an error within the connect step limit, and
+the legacy form (`_mcc`, `_iMC`) in every other case. An answer that comes after the connect
+step limit SHALL be dropped and SHALL NOT change the form. The form SHALL NOT change while the
+connection is open.
+
+#### Scenario: A device that answers the fetch
+- **WHEN** the device answers `FetchMediaControlStatus` at connect without an error and the caller calls `media(MediaControl::Play)`
+- **THEN** the device gets `MediaControlCommand` with `MediaControlCommand` 1 and no `_mcc`
+
+#### Scenario: A late answer to the fetch
+- **WHEN** the device answers `FetchMediaControlStatus` with `MediaControlFlags` 0x0103 after the connect step limit, and the caller then calls `media(MediaControl::Play)`
+- **THEN** the device gets `_mcc` 1, `media_controls` does not change, and no `Event::MediaControl` is sent for the answer
+
+#### Scenario: A new connection
+- **WHEN** a connection that used the legacy form is closed and the caller connects again to a device that now answers `FetchMediaControlStatus`
+- **THEN** the new connection uses the status form
+
+### Requirement: The legacy media control form
+In the legacy form the connection SHALL register `_iMC`, and `media` SHALL send `_mcc` with the
+same codes, the volume in `_vol` and the seconds in `_skpS`. The iPhone remote does the same
+after an error answer to the fetch. The `_iMC` registration SHALL be sent when the form is set.
+So the first flags can come after `connect` returned, as an `Event::MediaControl`, and
+`media_controls` can be `None` right after `connect`.
+
+#### Scenario: A device that does not know the fetch
+- **WHEN** the device answers `FetchMediaControlStatus` with an error and the caller calls `media(MediaControl::NextTrack)`
+- **THEN** the device gets an `_interest` event for `_iMC` during connect, and `_mcc` 3 for the call
+
+#### Scenario: A device that does not answer the fetch
+- **WHEN** the device never answers `FetchMediaControlStatus` and the caller calls `media(MediaControl::Pause)` after the connect
+- **THEN** the device gets `_mcc` 2 and no `MediaControlCommand`
+
+#### Scenario: The first flags in the legacy form
+- **WHEN** the device never answers `FetchMediaControlStatus` and sends `_iMC` with `_mcF` 0x0003 after the `_iMC` registration
+- **THEN** `media_controls` is `None` when `connect` returns, and it has `PLAY` and `PAUSE` set after the receivers of `events()` got the `Event::MediaControl`
+
+### Requirement: A media control command has no fallback of its own
+A media control command that fails SHALL return its error: a device error, or
+`Error::NoAnswer` when the device does not answer in time, which counts toward
+`max_silent_timeouts`. It SHALL NOT be sent again in the other form.
+
+#### Scenario: A command fails in the status form
+- **WHEN** the connection uses the status form and the device answers `MediaControlCommand` with an error
+- **THEN** `media` returns that error and no `_mcc` is sent
+
+#### Scenario: A command gets no answer in the status form
+- **WHEN** the connection uses the status form and the device does not answer `MediaControlCommand`
+- **THEN** `media` fails with `Error::NoAnswer` after the timeout and no `_mcc` is sent

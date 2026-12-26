@@ -195,8 +195,12 @@ for the state of the connection, with `_sessionStop` last; when the session did 
 sends no close message. It closes cleanly in the background within 1 s.
 
 #### Scenario: A Companion start request fails after the session started
-- **WHEN** the device answers `_sessionStart`, `TVRCSessionStart`, `_touchStart` with an `_i` and `_tiStart`, and then answers `_systemInfo` with an error
-- **THEN** `connect` fails with that error without a wait for the close, and in the background the library sends `TVRCSessionStop`, the seven `_interest` events with `_deregEvents`, `_tiStop`, `_touchStop` and `_sessionStop` in this order, and closes the connection cleanly within about 1 s
+- **WHEN** the device answers `_sessionStart`, `TVRCSessionStart`, `_touchStart` with an `_i`, `_tiStart` and `FetchMediaControlStatus` without an error, and then answers `_systemInfo` with an error
+- **THEN** `connect` fails with that error without a wait for the close, and in the background the library sends `TVRCSessionStop`, the seven `_interest` events with `_deregEvents` of the status form, `_tiStop`, `_touchStop` and `_sessionStop` in this order, and closes the connection cleanly within about 1 s
+
+#### Scenario: A Companion start request fails in the legacy form
+- **WHEN** the device answers `_sessionStart`, `TVRCSessionStart`, `_touchStart` with an `_i` and `_tiStart`, answers `FetchMediaControlStatus` with an error or not at all, and answers `_systemInfo` with an error
+- **THEN** `connect` fails with the `_systemInfo` error, and in the background the library sends `TVRCSessionStop`, eight `_interest` events with `_deregEvents`, with `_iMC` after `MediaControlStatus`, `_tiStop`, `_touchStop` and `_sessionStop` in this order
 
 #### Scenario: The session did not start
 - **WHEN** the device answers `_sessionStart` with an error
