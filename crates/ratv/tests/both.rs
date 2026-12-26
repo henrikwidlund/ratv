@@ -354,6 +354,97 @@ mod mrp_device {
                 (device.log, tv)
             }
 
+            /// `toggle_captions` needs Companion. On a handle with only MRP
+            /// it fails, and MRP gets nothing.
+            #[tokio::test]
+            async fn toggle_captions_without_companion_fails() {
+                use ratv::{Error, Protocol};
+
+                let (mrp_log, tv) = connect_mrp_only().await;
+                let err = tv.toggle_captions().await.unwrap_err();
+                assert!(
+                    matches!(err, Error::NotConnected(Protocol::Companion)),
+                    "{err}"
+                );
+                assert!(err.is_not_sent());
+                tv.close().await.unwrap();
+                mrp_log.assert_closes(3).await;
+                let log = mrp_log.lock().unwrap();
+                assert_eq!(log.buttons, []);
+                assert_eq!(log.commands, []);
+            }
+
+            /// Both protocols, with a Companion device that reported
+            /// captions off at connect.
+            async fn connect_captions_off() -> (mrp::Fake, companion::Fake, AppleTv) {
+                let device = mrp::start_device().await;
+                let comp_log = companion::Fake::new(companion::Log {
+                    now_playing_captions: Some(false),
+                    ..companion::Log::default()
+                });
+                let comp_addr = listen(mrp::controller(), comp_log.clone()).await;
+                let endpoints = Endpoints::new(
+                    Some(comp_addr),
+                    Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+                );
+                let tv = AppleTv::connect(&endpoints, &mrp::credentials(), &mrp::options())
+                    .await
+                    .unwrap();
+                (device.log, comp_log, tv)
+            }
+
+            /// With both protocols open, `toggle_captions` goes over
+            /// Companion and MRP gets no command. It reads the caption
+            /// state of Companion: MRP and Companion report different
+            /// titles, so the merged value has no caption state.
+            #[tokio::test]
+            async fn toggle_captions_reads_the_companion_state() {
+                use companion::Value;
+
+                let (mrp_log, comp_log, tv) = connect_captions_off().await;
+                assert!(tv.wait_now_playing_known(mrp::WAIT_LIMIT).await);
+                {
+                    let merged = tv.now_playing();
+                    let merged = merged.borrow();
+                    assert_eq!(merged.title.as_deref(), Some("Song"));
+                    assert_eq!(merged.captions_enabled, None);
+                }
+                let companion = tv.companion().unwrap().now_playing();
+                assert_eq!(companion.borrow().title.as_deref(), Some("Nocturne"));
+                assert_eq!(companion.borrow().captions_enabled, Some(false));
+                tv.toggle_captions().await.unwrap();
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_sent(&mrp_log, &comp_log, &[], &[], &[]);
+                assert_eq!(mrp_log.lock().unwrap().buttons, []);
+                let log = comp_log.lock().unwrap();
+                let [content] = log.toggle_captions.as_slice() else {
+                    panic!("{:?}", log.toggle_captions);
+                };
+                assert_eq!(
+                    content.get("CaptionsEnabled"),
+                    Some(&Value::Str("YES".into()))
+                );
+            }
+
+            /// After Companion closed, `toggle_captions` fails with
+            /// `Closed`, and MRP gets no command.
+            #[tokio::test]
+            async fn toggle_captions_after_companion_closed_does_not_use_mrp() {
+                use ratv::{Error, Protocol};
+
+                let (mrp_log, comp_log, tv) = connect_captions_off().await;
+                tv.companion().unwrap().close().await.unwrap();
+                assert!(tv.is_open(Protocol::Mrp));
+                let err = tv.toggle_captions().await.unwrap_err();
+                assert!(matches!(err, Error::Closed), "{err}");
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_sent(&mrp_log, &comp_log, &[], &[], &[]);
+                assert_eq!(mrp_log.lock().unwrap().buttons, []);
+                assert_eq!(comp_log.lock().unwrap().toggle_captions, []);
+            }
+
             /// `tap` needs Companion. On a handle with only MRP it fails,
             /// and no Select key goes over MRP.
             #[tokio::test]

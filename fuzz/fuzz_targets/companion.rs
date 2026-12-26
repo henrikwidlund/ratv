@@ -109,6 +109,7 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(message::app_details_response(&msg), details);
         let _ = message::attention_response(&msg);
         let _ = message::siri_enabled(&msg);
+        let _ = message::has_toggle_captions(&msg);
         let _ = message::siri_status_enabled(&msg);
         let _ = message::accounts_response(&msg);
         let _ = message::touch_start_response(&msg);

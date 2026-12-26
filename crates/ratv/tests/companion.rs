@@ -10404,3 +10404,276 @@ async fn launch_app_fallback_not_queued() {
     drop(client);
     log.assert_closes(1).await;
 }
+
+/// A fake device with the source version `version` that reported the
+/// caption state `captions` at connect.
+fn captions_log(version: Option<&'static str>, captions: Option<bool>) -> Log {
+    Log {
+        source_version: version.map(|version| Value::Str(version.into())),
+        now_playing_captions: captions,
+        ..Log::default()
+    }
+}
+
+/// `CaptionsEnabled` of each `ToggleCaptions` request that the device got,
+/// or `Value::Null` for a request without the key.
+fn caption_requests(log: &Watched<Log>) -> Vec<Value<'static>> {
+    let log = log.lock().unwrap();
+    let state = |content: &Value<'static>| {
+        let state = content.get("CaptionsEnabled");
+        state.cloned().unwrap_or(Value::Null)
+    };
+    log.toggle_captions.iter().map(state).collect()
+}
+
+fn yes_no(text: &'static str) -> Value<'static> {
+    Value::Str(text.into())
+}
+
+/// Waits until the now playing value of `client` has this caption state.
+async fn wait_for_captions(client: &companion::Client, captions: bool) {
+    let mut playing = client.now_playing();
+    let wait = playing.wait_for(|np| np.captions_enabled == Some(captions));
+    tokio::time::timeout(WAIT_LIMIT, wait)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// `toggle_captions` sends the request `ToggleCaptions` to a device with
+/// the source version "600.20" or later or with none, and media control
+/// command 13 to an older device.
+#[tokio::test]
+async fn toggle_captions_uses_the_form_of_the_device() {
+    for (version, request) in [(Some("715.2"), true), (Some("600.3"), false), (None, true)] {
+        let (client, log) = connect_with(captions_log(version, Some(false))).await;
+        client.toggle_captions().await.unwrap();
+        client.close().await.unwrap();
+        log.assert_closes(1).await;
+        let (requests, commands): (&[_], &[_]) = if request {
+            (&[yes_no("YES")], &[])
+        } else {
+            (&[], &[(13, MediaForm::Status)])
+        };
+        assert_eq!(caption_requests(&log), requests, "{version:?}");
+        assert_eq!(media_commands(&log), commands, "{version:?}");
+    }
+}
+
+/// The form belongs to one connection: a new connection reads the source
+/// version again.
+#[tokio::test]
+async fn new_connection_gets_its_own_captions_form() {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(captions_log(None, Some(false)));
+    for version in ["550.1", "715.2"] {
+        log.lock().unwrap().source_version = Some(Value::Str(version.into()));
+        let (client_io, device_io) = tokio::io::duplex(8192);
+        tokio::spawn(device_session(device_io, controller.clone(), log.clone()));
+        let client = companion::Client::connect_stream(client_io, &creds, &options())
+            .await
+            .unwrap();
+        client.toggle_captions().await.unwrap();
+        client.close().await.unwrap();
+        let requests = usize::from(version == "715.2");
+        assert_eq!(caption_requests(&log).len(), requests, "{version}");
+    }
+    log.assert_closes(2).await;
+    assert_eq!(media_commands(&log), [(13, MediaForm::Status)]);
+    assert_eq!(caption_requests(&log), [yes_no("YES")]);
+}
+
+/// The captions request has the other state than the now playing value,
+/// as the string "YES" or "NO". The call does not change the value: it
+/// follows the now playing event of the device, and two calls before that
+/// event send the same state.
+#[tokio::test]
+async fn toggle_captions_sends_the_wanted_state() {
+    let (client, log) = connect_with(captions_log(Some("715.2"), Some(false))).await;
+    let captions = || client.now_playing().borrow().captions_enabled;
+    client.toggle_captions().await.unwrap();
+    assert_eq!(captions(), Some(false));
+    client.toggle_captions().await.unwrap();
+    assert_eq!(captions(), Some(false));
+    assert_eq!(caption_requests(&log), [yes_no("YES"), yes_no("YES")]);
+
+    log.lock().unwrap().captions_events.push(true);
+    wait_for_captions(&client, true).await;
+    client.toggle_captions().await.unwrap();
+    assert_eq!(captions(), Some(true));
+    log.lock().unwrap().captions_events.push(false);
+    wait_for_captions(&client, false).await;
+
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    let requests = [yes_no("YES"), yes_no("YES"), yes_no("NO")];
+    assert_eq!(caption_requests(&log), requests);
+    // Each request has only the one key.
+    for content in &log.lock().unwrap().toggle_captions {
+        assert_eq!(content.as_dict().map(<[_]>::len), Some(1));
+    }
+    assert_eq!(media_commands(&log), []);
+}
+
+/// Without a caption state from the device, the captions request is not
+/// sent: the call fails with `CaptionsUnknown`.
+#[tokio::test]
+async fn toggle_captions_without_a_caption_state_sends_nothing() {
+    let (client, log) = connect_with(captions_log(Some("715.2"), None)).await;
+    assert_eq!(client.now_playing().borrow().captions_enabled, None);
+    let err = client.toggle_captions().await.unwrap_err();
+    assert!(matches!(err, Error::CaptionsUnknown), "{err}");
+    assert!(err.is_not_sent());
+    assert!(!err.is_transient());
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(caption_requests(&log), []);
+    assert_eq!(media_commands(&log), []);
+    assert_eq!(count_of(&log, "_mcc"), 0);
+}
+
+/// An older device gets media control command 13 with the setting 4, in
+/// the media control form of the connection, also without a caption state.
+/// The library sends no command 12.
+#[tokio::test]
+async fn toggle_captions_sends_command_13_to_an_older_device() {
+    for (form, key) in [
+        (MediaForm::Legacy, "_mcs"),
+        (MediaForm::Status, "MediaCaptionSetting"),
+    ] {
+        let (client, log) = connect_with(Log {
+            source_version: Some(Value::Str("550.1".into())),
+            ..log_in(form)
+        })
+        .await;
+        assert_eq!(client.now_playing().borrow().captions_enabled, None);
+        client.toggle_captions().await.unwrap();
+        client.close().await.unwrap();
+        log.assert_closes(1).await;
+        assert_eq!(media_commands(&log), [(13, form)], "{form:?}");
+        let settings = [Some((key, Value::Int(4)))];
+        assert_eq!(log.lock().unwrap().caption_settings, settings, "{form:?}");
+        assert_eq!(caption_requests(&log), [], "{form:?}");
+        let other = match form {
+            MediaForm::Legacy => "MediaControlCommand",
+            MediaForm::Status => "_mcc",
+        };
+        assert_eq!(count_of(&log, other), 0, "{form:?}");
+    }
+}
+
+/// `media` sends the caption setting of the caller with command 13.
+#[tokio::test]
+async fn media_sends_the_caption_setting() {
+    use companion::{CaptionSetting, MediaControl};
+
+    for (form, key) in [
+        (MediaForm::Legacy, "_mcs"),
+        (MediaForm::Status, "MediaCaptionSetting"),
+    ] {
+        let (client, log) = connect_in(form).await;
+        let command = MediaControl::SetCaptionSettings(CaptionSetting::AlwaysOn);
+        client.media(command).await.unwrap();
+        client.close().await.unwrap();
+        log.assert_closes(1).await;
+        assert_eq!(media_commands(&log), [(13, form)], "{form:?}");
+        let settings = [Some((key, Value::Int(2)))];
+        assert_eq!(log.lock().unwrap().caption_settings, settings, "{form:?}");
+    }
+}
+
+/// On a closed connection the call fails with `Closed`, in both forms, also
+/// when the caption state is not known.
+#[tokio::test]
+async fn toggle_captions_after_close_sends_nothing() {
+    for version in ["715.2", "550.1"] {
+        let (client, log) = connect_with(captions_log(Some(version), None)).await;
+        client.close().await.unwrap();
+        let err = client.toggle_captions().await.unwrap_err();
+        assert!(matches!(err, Error::Closed), "{version}: {err}");
+        log.assert_closes(1).await;
+        assert_eq!(caption_requests(&log), [], "{version}");
+        assert_eq!(media_commands(&log), [], "{version}");
+    }
+}
+
+/// True for the error answer of a device that has no handler for a request.
+const fn is_no_handler(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Companion(ratv_companion::Error::Device { code: 58_822, .. })
+    )
+}
+
+/// An error answer of the device is the error of the call. The call is not
+/// sent again in the other form.
+#[tokio::test]
+async fn failed_toggle_captions_has_no_fallback() {
+    let (client, log) = connect_with(Log {
+        toggle_captions_answer: CaptionsAnswer::Error,
+        ..captions_log(Some("715.2"), Some(false))
+    })
+    .await;
+    let err = client.toggle_captions().await.unwrap_err();
+    assert!(is_no_handler(&err), "{err}");
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(caption_requests(&log), [yes_no("YES")]);
+    assert_eq!(media_commands(&log), []);
+
+    let (client, log) = connect_with(Log {
+        caption_command_error: true,
+        ..captions_log(Some("550.1"), Some(false))
+    })
+    .await;
+    let err = client.toggle_captions().await.unwrap_err();
+    assert!(is_no_handler(&err), "{err}");
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(media_commands(&log), [(13, MediaForm::Status)]);
+    assert_eq!(caption_requests(&log), []);
+}
+
+/// A `ToggleCaptions` without an answer fails with `NoAnswer` and counts
+/// as a silent timeout: with one allowed, the connection closes.
+#[tokio::test]
+async fn toggle_captions_without_answer_is_a_silent_timeout() {
+    let log = Log {
+        toggle_captions_answer: CaptionsAnswer::Silent,
+        ..captions_log(Some("715.2"), Some(false))
+    };
+    let (client, log) = connect_short(log, 1).await;
+    let err = client.toggle_captions().await.unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("ToggleCaptions")), "{err}");
+    assert!(!err.is_not_sent());
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason.as_deref(), Some(Error::NoAnswer("requests"))),
+        "{reason:?}"
+    );
+    log.assert_closes(1).await;
+    assert_eq!(caption_requests(&log), [yes_no("YES")]);
+    assert_eq!(media_commands(&log), []);
+}
+
+/// With a full outbox the call fails with `QueueFull` and the device gets
+/// no `ToggleCaptions`.
+#[tokio::test]
+async fn toggle_captions_not_queued_sends_nothing() {
+    let log = Fake::new(captions_log(Some("715.2"), Some(false)));
+    let mut opts = options();
+    opts.max_silent_timeouts = 0;
+    let (client, log, blocked) = connect_gated_options(log, opts).await;
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let err = client.toggle_captions().await.unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    assert!(err.is_not_sent());
+    unblock_writes(&blocked);
+    settle_full(&client).await;
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(caption_requests(&log), []);
+}

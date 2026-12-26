@@ -61,14 +61,16 @@ the new state follows about 0.6 s after the answer.
 
 Three points of the choice by source version are assumed, because the code read does not show them:
 that the iPhone compares `_sv` of the `_systemInfo` answer, how it compares two versions, and that
-a value that cannot be read counts as no source version (design.md D2). The change must be tested
-on a real Apple TV with tvOS 27.3 or later, and on the oldest tvOS version at hand for the form of
-older devices.
+a value that cannot be read counts as no source version (design.md D2). The change is tested on
+a real Apple TV with tvOS 27.3. No device with an older tvOS is at hand.
 
-Not known yet: what the device does when the string is equal to the present state, what
-`ToggleCaptions` does on the Home Screen, whether command 13 toggles captions, and how a device
-with an older tvOS answers. tasks.md checks these on a real Apple TV before the library code is
-written (phase 2).
+A probe on the same device on 2026-12-26 (tasks.md, phase 2) showed: the device follows the
+string, so a string equal to the present state changes nothing; on the Home Screen
+`ToggleCaptions` is answered and does nothing; command 13 with the setting 4 is answered and
+does not toggle captions on tvOS 27.3. Not known: whether command 13 toggles on a device with a
+source version before "600.20", and how such a device answers `ToggleCaptions`. The maintainer
+decided on 2026-12-26 to ship the form of older devices as the iPhone sends it, named as not
+tested (design.md D4).
 
 No new dependencies.
 

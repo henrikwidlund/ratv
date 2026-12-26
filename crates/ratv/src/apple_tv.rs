@@ -408,7 +408,7 @@ impl Scrubs {
 /// | seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, artwork, volume state, mute | MRP |
 /// | now playing | MRP, with Companion merged in, else Companion |
 /// | volume | MRP, else Companion |
-/// | power, apps, accounts, text input (`text`, `text_field`, `set_text`, `append_text`, `delete_text`, `clear_text`), swipe, swipe by direction, tap | Companion |
+/// | power, apps, accounts, text input (`text`, `text_field`, `set_text`, `append_text`, `delete_text`, `clear_text`), swipe, swipe by direction, tap, captions toggle | Companion |
 /// | Siri | Companion, else MRP |
 ///
 /// Clones share the connections. If one protocol closes, calls that the
@@ -1689,7 +1689,8 @@ impl AppleTv {
         }
     }
 
-    /// Turns off subtitles. Needs MRP.
+    /// Turns off subtitles. Needs MRP. For the captions button of the iPhone
+    /// remote, see [`toggle_captions`](Self::toggle_captions).
     pub async fn disable_subtitles(&self) -> Result<(), Error> {
         self.need_mrp()?.disable_subtitles().await
     }
@@ -1805,6 +1806,19 @@ impl AppleTv {
     /// Puts the device to sleep. Needs Companion.
     pub async fn turn_off(&self) -> Result<(), Error> {
         self.need_companion()?.turn_off().await
+    }
+
+    /// Turns the captions of the playing item on or off, as the captions
+    /// button of the iPhone remote does. Needs Companion.
+    ///
+    /// Reads the caption state from the Companion now playing value, not
+    /// from [`now_playing`](Self::now_playing), and fails with
+    /// [`Error::CaptionsUnknown`] when the device did not report one. See
+    /// [`companion::Client::toggle_captions`]. The subtitle calls, for
+    /// example [`disable_subtitles`](Self::disable_subtitles), use MRP and
+    /// can differ per app.
+    pub async fn toggle_captions(&self) -> Result<(), Error> {
+        self.need_companion()?.toggle_captions().await
     }
 
     /// Launches an app by bundle id. Needs Companion.

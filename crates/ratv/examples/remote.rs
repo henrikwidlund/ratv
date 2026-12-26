@@ -27,10 +27,10 @@
 //! only), `shuffle`, `repeat` (next mode), `shuffle=<off|songs|albums>`, `repeat=<off|one|all>`,
 //! `info` (print all now playing fields), `device_info` (print the MRP device info),
 //! `outputs=<uid>,...` (set the output devices), `languages` (list with tags), `audio=<tag>`,
-//! `subtitles=<tag>` (for example `sv`), `subtitles_off`, `queue`, `play_item=<n>` (number from
-//! `queue`), `chapters`, `next_chapter`, `previous_chapter`, `siri=<file.caf>` (ask Siri with 16
-//! kHz mono Opus audio), `siri_pcm=<file.wav>` (ask Siri with 16-bit 16 kHz mono PCM, feature
-//! `opus`), `siri_mrp_pcm=<file.wav>` (the same over MRP).
+//! `subtitles=<tag>` (for example `sv`), `subtitles_off`, `captions` (the captions toggle),
+//! `queue`, `play_item=<n>` (number from `queue`), `chapters`, `next_chapter`, `previous_chapter`,
+//! `siri=<file.caf>` (ask Siri with 16 kHz mono Opus audio), `siri_pcm=<file.wav>` (ask Siri with
+//! 16-bit 16 kHz mono PCM, feature `opus`), `siri_mrp_pcm=<file.wav>` (the same over MRP).
 //! `watch` prints changes until the connection ends or Ctrl+C.
 //! `progress` prints the position every second and marks updates from the device.
 //! Set `RUST_LOG=ratv=debug` to see which protocols connect.
@@ -163,6 +163,7 @@ async fn run(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std::error::Erro
         (None, "volume") => print_volume(tv, false).await?,
         (None, "watch_volume") => print_volume(tv, true).await?,
         (None, "mute") => tv.set_muted(true).await?,
+        (None, "captions") => tv.toggle_captions().await?,
         (None, "unmute") => tv.set_muted(false).await?,
         (None, "text") => println!("{:?}", tv.text().await?),
         (None, "text_field") => match tv.text_field().await? {

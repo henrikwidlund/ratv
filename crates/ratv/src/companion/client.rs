@@ -5,13 +5,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ratv_companion::message::{
-    self, Account, App, AppDetails, AttentionState, ButtonState, Event, FetchAccounts,
-    FetchAppDetails, FetchApps, FetchAttentionState, FetchMediaControlStatus, FetchSiriStatus,
-    FetchSupportedActions, Hid, HidClick, HidCommand, Interest, LaunchApp, LaunchAppById,
-    MediaControl, MediaControlCommand, MediaControlFlags, Message, MessageType, NoHandlerReply,
-    Outgoing, SessionStart, SessionStop, SiriStop, SwitchAccount, SystemInfo, TextInputStart,
-    TextInputStop, Touch, TouchPhase, TouchStart, TouchStop, TvRemoteSessionStart,
-    TvRemoteSessionStop, event,
+    self, Account, App, AppDetails, AttentionState, ButtonState, CaptionSetting, Event,
+    FetchAccounts, FetchAppDetails, FetchApps, FetchAttentionState, FetchMediaControlStatus,
+    FetchSiriStatus, FetchSupportedActions, Hid, HidClick, HidCommand, Interest, LaunchApp,
+    LaunchAppById, MediaControl, MediaControlCommand, MediaControlFlags, Message, MessageType,
+    NoHandlerReply, Outgoing, SessionStart, SessionStop, SiriStop, SwitchAccount, SystemInfo,
+    TextInputStart, TextInputStop, ToggleCaptions, Touch, TouchPhase, TouchStart, TouchStop,
+    TvRemoteSessionStart, TvRemoteSessionStop, event,
 };
 use ratv_companion::now_playing::{FetchNowPlaying, NowPlaying};
 use ratv_companion::text_input::{self, TextEdit, TextInputCommand, TextPayload};
@@ -700,6 +700,9 @@ struct Shared {
     /// `FetchMediaControlStatus` of the connect is answered or reaches its
     /// time limit, then [`FORM_STATUS`] or [`FORM_LEGACY`]. Set one time.
     media_form: AtomicU8,
+    /// True if the device has the request `ToggleCaptions`, from the
+    /// [`SystemInfo`] reply of the connect. Set one time.
+    has_toggle_captions: AtomicBool,
     /// `_x` of the one `FetchMediaControlStatus` whose answer the background
     /// task reads, see [`Shared::media_fetch_answered`]. 0 when none waits;
     /// no request has the `_x` 0. A newer fetch replaces the id.
@@ -1458,6 +1461,9 @@ impl Client {
         client.session_answered(session)?;
         let info = info.map_err(|err| client.connect_error(err))?;
         shared.siri_answered(&info, siri.as_deref().ok());
+        // A reply that cannot be read counts as one without a source version.
+        let has = Message::decode(&info).map_or(true, |m| message::has_toggle_captions(&m));
+        shared.has_toggle_captions.store(has, Ordering::Relaxed);
         // If the device sent the now playing event, it came before this reply.
         shared.fetches_answered(playing.is_ok(), actions.is_ok());
         shared.set_refresh_probe(unanswered(&playing), unanswered(&power));
@@ -2698,6 +2704,10 @@ impl Client {
     /// The answer is dropped, so `GetVolume` and `GetCaptionSettings` only
     /// check that the device answers. Read the volume with
     /// [`volume`](Self::volume).
+    /// `SetCaptionSettings` is command 13, with its setting as an integer in
+    /// `MediaCaptionSetting` or `_mcs`. tvOS 27.3 answers it with the
+    /// setting `Toggle` and does nothing; see
+    /// [`toggle_captions`](Self::toggle_captions).
     ///
     /// The command is sent in the media control form of the connection, see
     /// [`connect`](Self::connect): as `MediaControlCommand` in the status
@@ -2718,6 +2728,54 @@ impl Client {
             other => other,
         };
         self.media_request(command).await.map(drop)
+    }
+
+    /// Turns the captions of the playing item on or off, as the captions
+    /// button of the iPhone remote does.
+    ///
+    /// What is sent depends on the source version (`_sv`) that the device
+    /// gave at connect:
+    ///
+    /// - "600.20" or later, none, or one that cannot be read: the request `ToggleCaptions` with the
+    ///   other state than `captions_enabled` of [`now_playing`](Self::now_playing). When that value
+    ///   is `None`, the call fails with [`Error::CaptionsUnknown`] and sends nothing.
+    /// - Older: media control command 13 with the setting [`CaptionSetting::Toggle`], through
+    ///   [`media`](Self::media), also when `captions_enabled` is `None`. This form was not tested
+    ///   on a device.
+    ///
+    /// The call does not change `captions_enabled`. The value changes when
+    /// the device sends the next now playing event; tvOS 27.3 sends it about
+    /// 0.6 s after the answer. A second call before that event sends the
+    /// same state again, and tvOS 27.3 then changes nothing, because it
+    /// follows the state in the request.
+    ///
+    /// `Ok` does not mean that captions changed. On the Home Screen of
+    /// tvOS 27.3, with the last caption state still kept, the device
+    /// answers and does nothing.
+    ///
+    /// Fails at once with [`Error::Closed`] when the connection is closed,
+    /// else as [`request`](Self::request). A call that fails is not sent
+    /// again in the other form. The subtitle calls of MRP, for example
+    /// `mrp::Client::disable_subtitles`, use another protocol and can differ
+    /// per app.
+    pub async fn toggle_captions(&self) -> Result<(), Error> {
+        if !self.inner.link.is_open() {
+            return Err(Error::Closed);
+        }
+        if !self
+            .inner
+            .shared
+            .has_toggle_captions
+            .load(Ordering::Relaxed)
+        {
+            let command = MediaControl::SetCaptionSettings(CaptionSetting::Toggle);
+            return self.media(command).await;
+        }
+        let enabled = self.inner.now_playing.borrow().captions_enabled;
+        let enabled = enabled.ok_or(Error::CaptionsUnknown)?;
+        self.request(&ToggleCaptions { enabled: !enabled })
+            .await
+            .map(drop)
     }
 
     /// Sends `command` in the media control form of the connection, as

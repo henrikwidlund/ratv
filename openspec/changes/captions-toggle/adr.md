@@ -21,7 +21,7 @@ The ADRs that bind this change:
 - docs/adr/0014-apple-tv-picks-the-protocol-per-call.md - `toggle_captions` is Companion only; the rustdoc table and the README get the new call.
 - docs/adr/0015-errors-are-typed.md - the unknown caption state is a new typed variant, `Error::CaptionsUnknown`; no silent `Ok`.
 - docs/adr/0018-scope-is-a-remote-control-with-a-display.md - the captions button is a button of a remote control and belongs to playback, which is in scope. The features that stay out (Up Next, Top Shelf, playing a given item) are not touched.
-- docs/adr/0019-features-that-fail-on-the-device-are-not-shipped.md - a form that fails in the device test is not shipped; tasks.md stops then and the artifacts are updated first.
+- docs/adr/0019-features-that-fail-on-the-device-are-not-shipped.md - a form that fails in the device test is not shipped; tasks.md stops then and the artifacts are updated first. Command 13 had no effect on tvOS 27.3, a device that the iPhone does not send it to; the maintainer decided on 2026-12-26 to ship it for older devices as not tested (design.md D4).
 - docs/adr/0020-playback-follows-the-apps-command-list.md - not touched; the captions toggle does not use the MRP command list.
 - docs/adr/0022-now-playing-is-mrp-with-companion-merged.md - the merged value still takes `captions_enabled` from Companion; the call reads the Companion value itself.
 - docs/adr/0024-the-library-reports-facts-hosts-own-display-policy.md - `captions_enabled` stays what the device sent; the call does not write a guessed value (design.md D7).

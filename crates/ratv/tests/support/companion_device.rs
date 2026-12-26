@@ -289,6 +289,33 @@ struct Log {
     /// event with its text field and the session UUID of that event, if the
     /// session registered `_tiC`.
     echo_text_changes: bool,
+    /// `_sv` in the answer to `_systemInfo`. `None` leaves the key out. Read when each request
+    /// comes, so a test can change it between two connects.
+    source_version: Option<Value<'static>>,
+    /// Content of each `ToggleCaptions` request, in the order read: `Value::Null` for a request
+    /// without content. A request that the device answers with an error or not at all is in the
+    /// list too.
+    #[allow(dead_code, reason = "each test file reads only some of these")]
+    toggle_captions: Vec<Value<'static>>,
+    /// How the device answers `ToggleCaptions`. A test can change it after the connect.
+    toggle_captions_answer: CaptionsAnswer,
+    /// Setting of each media command 13, in the order read and in both forms: the name of its
+    /// setting key (`_mcs` or `MediaCaptionSetting`) and the value of that key, or `None` for a
+    /// command with neither key. The key of the form of the command comes first when it has
+    /// both. `media` and `media_forms` have the command too.
+    #[allow(dead_code, reason = "each test file reads only some of these")]
+    caption_settings: Vec<Option<(&'static str, Value<'static>)>>,
+    /// Answers media command 13 with the no-handler error, in both forms. The device logs the
+    /// command first. In the status form `media_command` is used when it is not
+    /// [`MediaCommandAnswer::Accept`].
+    caption_command_error: bool,
+    /// `captionsEnabled` in the now playing event that answers
+    /// `FetchCurrentNowPlayingInfoEvent`. `None` leaves the key out.
+    now_playing_captions: Option<bool>,
+    /// Now playing events that the device sends at once, in this order, each with this
+    /// `captionsEnabled`, the title "Nocturne" and the state of `paused`. The open session that
+    /// sees them first takes and sends them all, also when it did not register the event.
+    captions_events: Vec<bool>,
 }
 
 /// Names that an `_interest` event of the client can have, see [`interest`],
@@ -616,6 +643,20 @@ enum LaunchAppAnswer {
     Silent,
 }
 
+/// Answer of the fake device to `ToggleCaptions`. The device adds the request to
+/// [`Log::toggle_captions`] with each answer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum CaptionsAnswer {
+    /// An empty content, as a real device.
+    #[default]
+    Accept,
+    /// The no-handler error.
+    Error,
+    /// No answer.
+    Silent,
+}
+
 /// Answer of the fake device to `MediaControlCommand`. The device logs the
 /// command and stores its values with each answer.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -687,12 +728,14 @@ impl Log {
         self.released.push(which);
     }
 
-    /// Whether a device request, a text event or a media control event
-    /// waits, or a released answer is held for the session `connection`.
+    /// Whether a device request, a text event, a media control event or a
+    /// now playing event of `captions_events` waits, or a released answer is
+    /// held for the session `connection`.
     fn has_work(&self, connection: usize) -> bool {
         !self.device_requests.is_empty()
             || !self.text_events.is_empty()
             || !self.media_events.is_empty()
+            || !self.captions_events.is_empty()
             || self.released.iter().any(|w| {
                 self.held
                     .iter()
@@ -1417,24 +1460,35 @@ fn empty_now_playing_event() -> Vec<u8> {
     now_playing_event_with(&archive)
 }
 
-/// `NowPlayingInfo` event with a keyed archive, as the device sends it.
+/// `NowPlayingInfo` event with a keyed archive, as the device sends it,
+/// without `captionsEnabled`.
 fn now_playing_event(title: &str, state: i64) -> Vec<u8> {
+    now_playing_event_captions(title, state, None)
+}
+
+/// Like [`now_playing_event`], with `captions` as `captionsEnabled` in the root object. `None`
+/// leaves the key out.
+fn now_playing_event_captions(title: &str, state: i64, captions: Option<bool>) -> Vec<u8> {
     use ratv_codec::bplist::Value as P;
     let dict = |entries: Vec<(&'static str, P<'static>)>| -> P<'static> {
         P::Dict(entries.into_iter().map(|(k, v)| (k.into(), v)).collect())
     };
+    let mut root = vec![
+        ("playbackState", P::Uid(2)),
+        ("playbackRate", P::Uid(3)),
+        ("metadata", P::Uid(4)),
+        ("imageData", P::Uid(5)),
+    ];
+    if let Some(captions) = captions {
+        root.push(("captionsEnabled", P::Bool(captions)));
+    }
     let archive = dict(vec![
         ("$top", dict(vec![("root", P::Uid(1))])),
         (
             "$objects",
             P::Array(vec![
                 P::String("$null".into()),
-                dict(vec![
-                    ("playbackState", P::Uid(2)),
-                    ("playbackRate", P::Uid(3)),
-                    ("metadata", P::Uid(4)),
-                    ("imageData", P::Uid(5)),
-                ]),
+                dict(root),
                 P::Int(state),
                 P::Real(if state == 1 { 1.0 } else { 0.0 }),
                 dict(vec![
@@ -1505,8 +1559,8 @@ fn empty(e: &mut Encoder<'_>) {
 
 /// Fake device side of a session: pair-verify, then answers requests. Notes
 /// each message of the client in [`Log::seen`], and sends
-/// [`Log::device_requests`], [`Log::text_events`], [`Log::media_events`] and
-/// released held answers when the test asks for them. Counts the close of
+/// [`Log::device_requests`], [`Log::text_events`], [`Log::media_events`],
+/// [`Log::captions_events`] and released held answers when the test asks for them. Counts the close of
 /// the client in
 /// [`Log::closes`].
 #[allow(clippy::too_many_lines)]
@@ -1588,6 +1642,15 @@ async fn device_session(
             }
             let events = std::mem::take(&mut log.lock().unwrap().media_events);
             send_media_events(&mut s, &mut conn, &events).await;
+            let (captions, state) = {
+                let mut log = log.lock().unwrap();
+                let state = if log.paused { 2 } else { 1 };
+                (std::mem::take(&mut log.captions_events), state)
+            };
+            for captions in captions {
+                let ev = now_playing_event_captions("Nocturne", state, Some(captions));
+                send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
+            }
             continue;
         };
         let Some(frame) = frame else { break };
@@ -1825,8 +1888,11 @@ async fn device_session(
                 Some(response(xid, empty))
             }
             "FetchCurrentNowPlayingInfoEvent" => {
-                let state = if log.lock().unwrap().paused { 2 } else { 1 };
-                let ev = now_playing_event("Nocturne", state);
+                let (state, captions) = {
+                    let log = log.lock().unwrap();
+                    (if log.paused { 2 } else { 1 }, log.now_playing_captions)
+                };
+                let ev = now_playing_event_captions("Nocturne", state, captions);
                 send(&mut s, &mut conn, FrameType::E_OPACK, &ev).await;
                 Some(response(xid, empty))
             }
@@ -1857,6 +1923,19 @@ async fn device_session(
                     LaunchAppAnswer::Refuse => Some(no_handler_reply(xid)),
                     LaunchAppAnswer::Error => Some(error_response(xid, -6727, "Launch failed")),
                     LaunchAppAnswer::Silent => None,
+                }
+            }
+            "ToggleCaptions" => {
+                let content = msg.content().map_or(Value::Null, |v| v.clone().into_owned());
+                let answer = {
+                    let mut log = log.lock().unwrap();
+                    log.toggle_captions.push(content);
+                    log.toggle_captions_answer
+                };
+                match answer {
+                    CaptionsAnswer::Accept => Some(response(xid, empty)),
+                    CaptionsAnswer::Error => Some(no_handler_reply(xid)),
+                    CaptionsAnswer::Silent => None,
                 }
             }
             "_launchApp" => {
@@ -2457,14 +2536,21 @@ async fn device_pair_verify(
     true
 }
 
-/// Answer to `_systemInfo`. Logs the IDs of the client.
+/// Answer to `_systemInfo`, with [`Log::source_version`] as `_sv` if set. Logs the IDs of the
+/// client.
 fn system_info(log: &Watched<Log>, msg: &Message<'_>, xid: u32) -> Vec<u8> {
     let text = |k: &str| msg.field(k).and_then(Value::as_str).unwrap().to_owned();
     log.lock().unwrap().system_ids = Some((text("_i"), text("_pubID")));
-    let status = if log.lock().unwrap().siri_off { 2 } else { 1 };
+    let (status, version) = {
+        let log = log.lock().unwrap();
+        (if log.siri_off { 2 } else { 1 }, log.source_version.clone())
+    };
     let capability = siri_capability(status);
     response(xid, |e| {
-        e.dict(1, |e| {
+        e.dict(1 + usize::from(version.is_some()), |e| {
+            if let Some(version) = &version {
+                e.str("_sv").value(version);
+            }
             e.str("_siriInfo").dict(1, |e| {
                 e.str("deviceCapabilitiesV2").array(1, |e| {
                     e.data(&capability);
@@ -2555,7 +2641,9 @@ async fn hid_command(
 
 /// Answer to a media command in `form`: `_mcc` with `_skpS` and `_vol`, or
 /// `MediaControlCommand` with `MessageKeySkipSeconds` and `MessageKeyVolume`.
-/// Logs the command; for command 5 it logs only the form. The volume of
+/// Logs the command; for command 5 it logs only the form. For command 13 it also logs the
+/// setting in [`Log::caption_settings`], and answers with the no-handler error with
+/// [`Log::caption_command_error`]. The volume of
 /// command 5 is a 64-bit float in the legacy
 /// form. In the status form it is a 32-bit float, as a real device sends it,
 /// or a 64-bit float when the value is too large for a 32-bit float.
@@ -2592,11 +2680,27 @@ fn media_control(log: &Watched<Log>, msg: &Message<'_>, xid: u32, form: MediaFor
             response(xid, empty)
         }
         code => {
+            let setting = (code == 13).then(|| {
+                let keys = match form {
+                    MediaForm::Status => ["MediaCaptionSetting", "_mcs"],
+                    MediaForm::Legacy => ["_mcs", "MediaCaptionSetting"],
+                };
+                keys.into_iter()
+                    .find_map(|key| Some((key, msg.field(key)?.clone().into_owned())))
+            });
             let mut log = log.lock().unwrap();
             log.media.push(code);
             log.media_forms.push(form);
+            let error = setting.is_some() && log.caption_command_error;
+            if let Some(setting) = setting {
+                log.caption_settings.push(setting);
+            }
             drop(log);
-            response(xid, empty)
+            if error {
+                no_handler_reply(xid)
+            } else {
+                response(xid, empty)
+            }
         }
     }
 }

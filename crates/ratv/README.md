@@ -47,7 +47,8 @@ What you can do:
 - Playback: play, pause, play/pause (with Companion, wakes the device from
   the screensaver), stop, next, previous, seek, skip, fast forward,
   rewind, playback speed, shuffle, repeat, chapters, audio and subtitle
-  languages, rating, like and dislike.
+  languages, rating, like and dislike. `toggle_captions` turns captions on
+  or off, as the captions button of the iPhone remote does.
 - Now playing: title, artist, album, genre, age rating, season,
   episode, state, rate, position, duration, artwork, subtitles on or off, and the
   commands that the app supports. See [Now playing](#now-playing) for the
@@ -66,15 +67,15 @@ and B is open. When the app does not list a command over
 MRP, the calls in the second row use another way to do the same, for example
 Companion or a key press.
 
-| Feature                                                                                                   | Protocol                                      |
-|-----------------------------------------------------------------------------------------------------------|-----------------------------------------------|
-| buttons                                                                                                   | Companion, else MRP                           |
-| play, pause, play/pause, next, previous, skip, fast forward, rewind                                       | MRP, else Companion                           |
-| seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, artwork, volume state, mute | MRP                                           |
-| now playing                                                                                               | MRP, with Companion merged in, else Companion |
-| volume                                                                                                    | MRP, else Companion                           |
-| power, apps, accounts, text input (read, set, append, delete, clear), swipe, swipe by direction, tap      | Companion                                     |
-| Siri                                                                                                      | Companion, else MRP                           |
+| Feature                                                                                                               | Protocol                                      |
+|-----------------------------------------------------------------------------------------------------------------------|-----------------------------------------------|
+| buttons                                                                                                               | Companion, else MRP                           |
+| play, pause, play/pause, next, previous, skip, fast forward, rewind                                                   | MRP, else Companion                           |
+| seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, artwork, volume state, mute             | MRP                                           |
+| now playing                                                                                                           | MRP, with Companion merged in, else Companion |
+| volume                                                                                                                | MRP, else Companion                           |
+| power, apps, accounts, text input (read, set, append, delete, clear), swipe, swipe by direction, tap, captions toggle | Companion                                     |
+| Siri                                                                                                                  | Companion, else MRP                           |
 
 Some keys work with one protocol only: `Key::TopMenu` needs MRP.
 `Key::Guide`, `PageUp`, `PageDown`, `Power` and `Screensaver` need
@@ -465,15 +466,24 @@ level `ERROR`. See
   the media remote service of iOS: connect, now playing and the commands
   in the TV app, Music and HBO Max, a paused app in the background, Siri
   with `send` and with `push_pcm`, close and connect again.
+  `toggle_captions` with the request `ToggleCaptions` in the TV app and
+  HBO Max.
 
 ## Not tested
 
 - `AppleTv::open_url`.
 - `mrp::Client::set_output_volume`.
 - `AppleTv::set_rating`: no app on the test devices sent a rating range.
+- `toggle_captions` on a device with a source version before "600.20":
+  it gets media control command 13, as from the iPhone remote. No test
+  device has such a version. tvOS 27.3 answers command 13 and does nothing.
 
 ## Notes about the Apple TV
 
+- Captions: `toggle_captions` fails with `Error::CaptionsUnknown` while
+  the device reports no caption state. tvOS 27.3 follows the state in the
+  request: a second call before the next now playing event changes nothing.
+  On the Home Screen it answers and does nothing.
 - Power: tvOS 27 ignores a wake that comes less than about 5 s after the
   device starts to sleep. `turn_on` waits for this when it knows when the
   sleep started. The power state is `Awake` about 5 s after the wake.
@@ -568,6 +578,8 @@ The iPhone remote can also do these over Companion. ratv does not do them:
   `NowPlaying::up_next`.
 - Read the Top Shelf items of the app in focus.
 - Play a given movie, show or song.
+- Game controller input.
+- Find My Remote (find the Siri Remote).
 
 ## Networks
 

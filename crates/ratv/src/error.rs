@@ -117,6 +117,9 @@ pub enum Error {
     /// No text field has focus on the device.
     #[error("no text field has focus")]
     NoTextField,
+    /// The device did not say whether captions are on. Nothing was sent.
+    #[error("the caption state is not known")]
+    CaptionsUnknown,
     /// Another Siri session is active.
     #[error("Siri is already active")]
     SiriActive,
@@ -458,6 +461,7 @@ impl Error {
             Self::NoEndpoints
             | Self::InvalidArgument(_)
             | Self::NoTextField
+            | Self::CaptionsUnknown
             | Self::SiriDisabled
             | Self::SiriNotRecording
             | Self::SiriNoAudio
@@ -567,7 +571,8 @@ impl Error {
     /// [`Error::SendTimeout`], [`Error::QueueFull`],
     /// [`Error::NoEndpoints`], [`Error::InvalidArgument`],
     /// [`Error::VolumeNotAvailable`], [`Error::NoChapter`],
-    /// [`Error::NoTextField`], [`Error::SiriActive`], [`Error::SiriDisabled`],
+    /// [`Error::NoTextField`], [`Error::CaptionsUnknown`],
+    /// [`Error::SiriActive`], [`Error::SiriDisabled`],
     #[cfg_attr(feature = "mrp", doc = "[`Error::NotListed`],")]
     #[cfg_attr(
         all(feature = "companion", feature = "mrp"),
@@ -626,6 +631,7 @@ impl Error {
             | Self::VolumeNotAvailable
             | Self::NoChapter
             | Self::NoTextField
+            | Self::CaptionsUnknown
             | Self::SiriActive
             | Self::SiriDisabled => true,
             #[cfg(feature = "mrp")]
@@ -701,6 +707,7 @@ mod tests {
             Error::VolumeNotAvailable,
             Error::NoChapter,
             Error::NoTextField,
+            Error::CaptionsUnknown,
             Error::SiriActive,
             Error::SiriDisabled,
         ] {
@@ -1011,6 +1018,7 @@ mod tests {
             Error::SiriNoAudio,
             Error::SiriAsleep,
             Error::NoTextField,
+            Error::CaptionsUnknown,
             io(ErrorKind::PermissionDenied),
         ] {
             assert!(!e.is_transient(), "{e}");

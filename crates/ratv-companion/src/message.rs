@@ -5,6 +5,8 @@
 //! Requests also have `_btHP`. Responses use the `_x` of their request and have no `_i`.
 //! Errors use `_ec`, `_ed` and, in some answers, `_em`.
 
+use std::cmp::Ordering;
+
 use bytes::Bytes;
 use ratv_codec::bplist;
 use ratv_codec::opack::{self, Encoder, Value};
@@ -408,6 +410,27 @@ pub enum MediaControl {
     RewindBegin,
     RewindEnd,
     GetCaptionSettings,
+    /// Sets the caption setting.
+    ///
+    /// The setting goes in `MediaCaptionSetting` or `_mcs`, as an integer.
+    /// The iPhone remote and the library send only
+    /// [`CaptionSetting::Toggle`], to a device without the request
+    /// [`ToggleCaptions`]. No value was shown to work on a device: tvOS 27.3
+    /// answers `Toggle` and does nothing, and the other values were not
+    /// sent.
+    SetCaptionSettings(CaptionSetting),
+}
+
+/// Caption setting of [`MediaControl::SetCaptionSettings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum CaptionSetting {
+    Unknown = 0,
+    Auto = 1,
+    AlwaysOn = 2,
+    ForcedOnly = 3,
+    /// Turns captions on when they are off, and off when they are on.
+    Toggle = 4,
 }
 
 impl MediaControl {
@@ -425,6 +448,15 @@ impl MediaControl {
             Self::RewindBegin => 10,
             Self::RewindEnd => 11,
             Self::GetCaptionSettings => 12,
+            Self::SetCaptionSettings(_) => 13,
+        }
+    }
+
+    /// The caption setting of command 13.
+    const fn caption_setting(self) -> Option<i64> {
+        match self {
+            Self::SetCaptionSettings(setting) => Some(setting as i64),
+            _ => None,
         }
     }
 }
@@ -438,12 +470,19 @@ impl Outgoing for MediaControl {
             Self::SkipBy(s) => Some(("_skpS", s)),
             _ => None,
         };
-        e.dict(1 + usize::from(arg.is_some()), |e| {
-            e.str("_mcc").int(self.code());
-            if let Some((k, v)) = arg {
-                e.str(k).float(v);
-            }
-        });
+        let setting = self.caption_setting();
+        e.dict(
+            1 + usize::from(arg.is_some()) + usize::from(setting.is_some()),
+            |e| {
+                e.str("_mcc").int(self.code());
+                if let Some((k, v)) = arg {
+                    e.str(k).float(v);
+                }
+                if let Some(setting) = setting {
+                    e.str("_mcs").int(setting);
+                }
+            },
+        );
     }
 }
 
@@ -451,7 +490,8 @@ impl Outgoing for MediaControl {
 ///
 /// It has the codes of [`MediaControl`]. The volume goes in
 /// `MessageKeyVolume` and the seconds in `MessageKeySkipSeconds`, as 64-bit
-/// floats, sent as is.
+/// floats, sent as is. The caption setting goes in `MediaCaptionSetting`, as
+/// an integer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MediaControlCommand(pub MediaControl);
 
@@ -464,11 +504,40 @@ impl Outgoing for MediaControlCommand {
             MediaControl::SkipBy(s) => Some(("MessageKeySkipSeconds", s)),
             _ => None,
         };
-        e.dict(1 + usize::from(arg.is_some()), |e| {
-            e.str(Self::ID).int(self.0.code());
-            if let Some((k, v)) = arg {
-                e.str(k).float(v);
-            }
+        let setting = self.0.caption_setting();
+        e.dict(
+            1 + usize::from(arg.is_some()) + usize::from(setting.is_some()),
+            |e| {
+                e.str(Self::ID).int(self.0.code());
+                if let Some((k, v)) = arg {
+                    e.str(k).float(v);
+                }
+                if let Some(setting) = setting {
+                    e.str("MediaCaptionSetting").int(setting);
+                }
+            },
+        );
+    }
+}
+
+/// Request `ToggleCaptions` of the captions button of the iPhone remote.
+///
+/// `enabled` is the wanted state: it is sent in `CaptionsEnabled` as the
+/// string "YES" or "NO". tvOS 27.3 follows the string: a state that is equal
+/// to the present one changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToggleCaptions {
+    /// True turns captions on, false turns them off.
+    pub enabled: bool,
+}
+
+impl Outgoing for ToggleCaptions {
+    const ID: &str = "ToggleCaptions";
+
+    fn content(&self, e: &mut Encoder<'_>) {
+        e.dict(1, |e| {
+            e.str("CaptionsEnabled")
+                .str(if self.enabled { "YES" } else { "NO" });
         });
     }
 }
@@ -897,6 +966,44 @@ pub fn attention_response(msg: &Message<'_>) -> Result<AttentionState, Error> {
 #[must_use]
 pub fn siri_enabled(msg: &Message<'_>) -> Option<bool> {
     siri_info_enabled(msg.field("_siriInfo")?)
+}
+
+/// Reads from a [`SystemInfo`] response if the device has the request
+/// [`ToggleCaptions`].
+///
+/// True if its source version (`_sv`) is "600.20" or later, is missing, or
+/// cannot be read.
+///
+/// The version is split at each `.` and the parts are compared from the left
+/// as numbers; a missing part counts as 0. It cannot be read if it is not a
+/// string, or if a part is not made of the digits 0 to 9 only or does not fit
+/// in 32 bits.
+#[must_use]
+pub fn has_toggle_captions(msg: &Message<'_>) -> bool {
+    /// The first source version with the request: "600.20".
+    const FIRST: [u32; 2] = [600, 20];
+    let Some(version) = msg.field("_sv").and_then(Value::as_str) else {
+        return true;
+    };
+    let mut order = Ordering::Equal;
+    let mut count = 0;
+    for part in version.split('.') {
+        // `parse` alone would take a `+` sign.
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        let Ok(number) = part.parse::<u32>() else {
+            return true;
+        };
+        if order == Ordering::Equal {
+            order = number.cmp(FIRST.get(count).unwrap_or(&0));
+        }
+        count += 1;
+    }
+    if order == Ordering::Equal && FIRST.iter().skip(count).any(|&part| part > 0) {
+        order = Ordering::Less;
+    }
+    order != Ordering::Less
 }
 
 /// Requests the Siri setting. See [`siri_status_enabled`].
@@ -1674,6 +1781,109 @@ mod tests {
             Some(-10.0)
         );
         assert!(volume_response(&roundtrip(&MediaControl::Play)).is_err());
+    }
+
+    #[test]
+    fn caption_setting_command() {
+        let all = [
+            CaptionSetting::Unknown,
+            CaptionSetting::Auto,
+            CaptionSetting::AlwaysOn,
+            CaptionSetting::ForcedOnly,
+            CaptionSetting::Toggle,
+        ];
+        let keys = |m: &Message<'_>| m.content().and_then(Value::as_dict).map(<[_]>::len);
+        for (number, setting) in (0..).zip(all) {
+            let command = MediaControl::SetCaptionSettings(setting);
+            let m = roundtrip(&command);
+            assert_eq!(int(&m, "_mcc"), Some(13));
+            assert_eq!(m.field("_mcs"), Some(&Value::Int(number)));
+            assert_eq!(m.field("MediaCaptionSetting"), None);
+            assert_eq!(keys(&m), Some(2));
+
+            let m = roundtrip(&MediaControlCommand(command));
+            assert_eq!(int(&m, "MediaControlCommand"), Some(13));
+            assert_eq!(m.field("MediaCaptionSetting"), Some(&Value::Int(number)));
+            assert_eq!(m.field("_mcs"), None);
+            assert_eq!(keys(&m), Some(2));
+        }
+        // A command without a setting has no setting key.
+        let m = roundtrip(&MediaControl::GetCaptionSettings);
+        assert_eq!((m.field("_mcs"), keys(&m)), (None, Some(1)));
+        let m = roundtrip(&MediaControlCommand(MediaControl::GetCaptionSettings));
+        assert_eq!((m.field("MediaCaptionSetting"), keys(&m)), (None, Some(1)));
+    }
+
+    #[test]
+    fn toggle_captions() {
+        for (enabled, text) in [(true, "YES"), (false, "NO")] {
+            let m = roundtrip(&ToggleCaptions { enabled });
+            assert_eq!(
+                m.content().and_then(Value::as_dict).map(<[_]>::len),
+                Some(1)
+            );
+            assert_eq!(m.field("CaptionsEnabled"), Some(&Value::Str(text.into())));
+        }
+    }
+
+    /// A `_systemInfo` answer with the one field `_sv`.
+    fn source_version_response(version: &Value<'_>) -> Message<'static> {
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(2, |e| {
+            e.str("_t").int(3);
+            e.str("_c").dict(1, |e| {
+                e.str("_sv").value(version);
+            });
+        });
+        Message::decode(&out).unwrap().into_owned()
+    }
+
+    #[test]
+    fn has_toggle_captions_by_source_version() {
+        let cases = [
+            ("715.2", true),
+            ("600.20", true),
+            ("600.20.1", true),
+            ("600.20.0", true),
+            ("601", true),
+            ("600.3", false),
+            ("600", false),
+            ("600.19.9", false),
+            ("550.1", false),
+            ("599.99", false),
+            ("0600.020", true),
+            // Values that cannot be read.
+            ("", true),
+            (".", true),
+            ("600.", true),
+            ("abc", true),
+            ("600.x", true),
+            // A bad part after a part that would decide.
+            ("550.x", true),
+            ("+600.20", true),
+            ("550.+1", true),
+            ("-1.0", true),
+            ("550. 1", true),
+            // Does not fit in 32 bits.
+            ("550.4294967296", true),
+            ("4294967296.0", true),
+            ("550.4294967295", false),
+        ];
+        for (version, has) in cases {
+            let m = source_version_response(&Value::Str(version.into()));
+            assert_eq!(has_toggle_captions(&m), has, "{version:?}");
+        }
+        // Not a string.
+        assert!(has_toggle_captions(&source_version_response(&Value::Int(
+            550
+        ))));
+        // No `_sv`, and no content.
+        assert!(has_toggle_captions(&system_info_response(&[])));
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(1, |e| {
+            e.str("_t").int(3);
+        });
+        assert!(has_toggle_captions(&Message::decode(&out).unwrap()));
     }
 
     #[test]

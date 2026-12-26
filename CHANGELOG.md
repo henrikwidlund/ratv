@@ -203,6 +203,13 @@ First release, version 0.1.0.
   `Event::MediaControl`, so `media_controls` can be `None` right after
   `connect`. At commit `3be1bcb` the flags were usually there when
   `connect` returned.
+- `toggle_captions` on `AppleTv` and `companion::Client` turns the
+  captions of the playing item on or off, as the captions button of the
+  iPhone remote does. It needs Companion. It sends the request
+  `ToggleCaptions` with the other state than
+  `NowPlaying::captions_enabled` of Companion. A device with a source
+  version before "600.20" gets media control command 13 with the setting
+  "toggle"; this form was not tested on a device.
 
 **Power and now playing**
 
@@ -424,6 +431,9 @@ First release, version 0.1.0.
 - `Error::mrp_device_code` gives the code of an MRP device error.
   `mrp::ErrorCodes` names the codes, for example
   `CouldNotFindNowPlayingClient` from `artwork` when no app plays.
+- `Error::CaptionsUnknown`: `toggle_captions` sent nothing, because the
+  device did not say whether captions are on. `is_not_sent` is true for
+  it.
 
 **MRP as iOS**
 
@@ -479,6 +489,14 @@ First release, version 0.1.0.
 
 **Protocol crates**
 
+- **BREAKING** (`ratv-companion`, and its re-export
+  `ratv::companion::MediaControl`): `message::MediaControl` has the new
+  variant `SetCaptionSettings(CaptionSetting)`, command 13. Code that
+  matches every variant needs a new arm.
+- `ratv-companion`: new `message::ToggleCaptions`,
+  `message::CaptionSetting` (also as `ratv::companion::CaptionSetting`)
+  and `message::has_toggle_captions`, which reads from a `_systemInfo`
+  answer if the device has the request `ToggleCaptions`.
 - **BREAKING** (`ratv-companion`): `message::SiriAudio` has the public
   field `gain`, the level of the event, sent as a 32-bit float.
 - **BREAKING** (`ratv-companion`): `message::SiriEndpointReply` is
