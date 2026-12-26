@@ -10,7 +10,7 @@ mod siri;
 
 pub use crate::touch::SwipeDirection;
 pub use crate::{ClientOptions, MacAddress, PairOptions};
-pub use client::{ButtonHold, Client};
+pub use client::{ButtonHold, Client, TextField};
 pub use pairing::{PinPrompt, pair, pair_stream};
 /// OPACK, for own messages: [`Outgoing::content`] writes with
 /// [`opack::Encoder`], and [`Message::field`] returns an [`opack::Value`].

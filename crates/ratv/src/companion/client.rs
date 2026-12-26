@@ -13,12 +13,13 @@ use ratv_companion::message::{
     TvRemoteSessionStop, event,
 };
 use ratv_companion::now_playing::{FetchNowPlaying, NowPlaying};
-use ratv_companion::text_input::{self, TextInputCommand, TextSession};
+use ratv_companion::text_input::{self, TextEdit, TextInputCommand, TextPayload};
 use ratv_companion::{Connection, FrameType};
 use ratv_hap::{Credentials, SharedSecret, pair_verify};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{Notify, broadcast, oneshot, watch};
 use tracing::{Instrument, Span};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::io::{Step, flush, pairing_step};
 use crate::ClientOptions;
@@ -61,7 +62,9 @@ const WAKE_AFTER_SLEEP: Duration = Duration::from_secs(6);
 /// end of `swipe` and of each stroke of `swipe_direction`, the releases
 /// from the drop guards of these and of `double_tap`, the Siri stop, the answer to
 /// `_siriEndpoint`, and the close messages of `close` and of the drop of the
-/// last clone (at most 8, see [`Inner::queue_stops`]). Releases sent with
+/// last clone (at most 11, three of them the `_interest` events that remove
+/// the registrations of [`TEXT_EVENTS`], see [`Inner::queue_stops`]).
+/// Releases sent with
 /// the public `button` and `touch`, also the ones `double_tap` sends, do
 /// not. The answer to another request of the device does not either: it is
 /// dropped when the outbox is full.
@@ -78,10 +81,407 @@ const DEREGISTERED: [&str; 4] = [
     event::SIRI_STATUS,
     event::MEDIA_CONTROL,
 ];
+/// Text events that the connect registers right before its `_tiStart` and
+/// that the close removes after [`DEREGISTERED`], in this order, as the
+/// iPhone remote of iOS 27.3.1 registers them for its text session.
+const TEXT_EVENTS: [&str; 3] = [
+    event::TEXT_INPUT_STARTED,
+    event::TEXT_INPUT_STOPPED,
+    event::TEXT_INPUT_CHANGED,
+];
 
 /// Own session id of the next connect, see [`take_id`]. One counter for the
 /// process, as rapportd of tvOS 27.3.1 keeps one as a client.
 static SESSION_IDS: AtomicU32 = AtomicU32::new(1);
+
+/// High half of each `sourceRevision`, see [`revision_epoch`].
+static REVISION_EPOCH: OnceLock<u32> = OnceLock::new();
+
+/// Low half of the last `sourceRevision`. One counter for the process, as
+/// `RemoteTextInput` of iOS 27.3.1 keeps one.
+static REVISIONS: AtomicU32 = AtomicU32::new(0);
+
+/// The high half of each `sourceRevision` of the process: 32 random bits
+/// that are not 0, set on the first call, as `RemoteTextInput` of iOS 27.3.1
+/// sets them.
+fn revision_epoch() -> u32 {
+    *REVISION_EPOCH.get_or_init(|| {
+        loop {
+            let epoch = rng::u32();
+            if epoch != 0 {
+                break epoch;
+            }
+        }
+    })
+}
+
+/// The next `sourceRevision`: adds 1 to `counter`, with a wrap to 0 after
+/// `u32::MAX`, and joins `epoch` as the high half with the new count as the
+/// low half. The bits are kept, so an `epoch` with the top bit set gives a
+/// negative value.
+fn next_revision(epoch: u32, counter: &AtomicU32) -> i64 {
+    let count = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    ((u64::from(epoch) << 32) | u64::from(count)).cast_signed()
+}
+
+/// Removes the last `count` grapheme clusters of `text`, or all of them
+/// when there are fewer. A grapheme cluster is an extended grapheme cluster
+/// of Unicode UAX #29, which the Apple TV counts in `deletionCount`.
+fn remove_last_graphemes(text: &mut String, count: u32) {
+    let count = usize::try_from(count).unwrap_or(usize::MAX);
+    let kept = text
+        .grapheme_indices(true)
+        .rev()
+        .take(count)
+        .last()
+        .map_or(text.len(), |(at, _)| at);
+    text.truncate(kept);
+}
+
+/// Checks the bound of the kept text: `kept` bytes with `added` more must
+/// not be more than `limit`. Else the error has the length that the text
+/// would have.
+fn check_kept_len(kept: usize, added: usize, limit: usize) -> Result<(), Error> {
+    let len = kept.saturating_add(added);
+    if len > limit {
+        return Err(ratv_companion::Error::FrameTooLarge(len).into());
+    }
+    Ok(())
+}
+
+/// The step of [`Client::queue_text_change`] on the kept state `kept`.
+/// `limit` is the bound of the kept text in bytes, and `queue` queues the
+/// `_tiC` event. Over the bound, or when `queue` fails, nothing more is
+/// done: `kept` stays as it is.
+fn change_kept_text(
+    kept: &mut Kept,
+    change: TextChange<'_>,
+    limit: usize,
+    queue: impl FnOnce(&TextInputCommand<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let kept = kept.field()?.ok_or(Error::NoTextField)?;
+    let Some((delete, insert)) = change.planned(&kept.field) else {
+        return Ok(());
+    };
+    if let TextChange::Append(text) = change {
+        let field = &kept.field;
+        let len = field.text_before.len() + field.text_after.len();
+        check_kept_len(len, text.len(), limit)?;
+    }
+    // Taken under the lock, so the values are in the order of the events.
+    let revision = next_revision(revision_epoch(), &REVISIONS);
+    let edit = TextEdit {
+        delete,
+        insert,
+        revision,
+    };
+    let data = text_input::edit_text(&kept.uuid, &edit);
+    queue(&TextInputCommand { data: &data })?;
+    change.apply(&mut kept.field);
+    Ok(())
+}
+
+/// The focused text field of the device, from
+/// [`Client::text_field`].
+///
+/// `Debug` shows the lengths of the texts and of the title, not their
+/// content.
+///
+/// Only the library makes a value. Code outside the crate cannot build
+/// one with a struct literal:
+///
+/// ```compile_fail,E0639
+/// let _field = ratv::TextField {
+///     text_before: String::new(),
+///     text_after: String::new(),
+///     title: None,
+///     secure: None,
+/// };
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TextField {
+    /// Text before the cursor.
+    pub text_before: String,
+    /// Text after the cursor.
+    pub text_after: String,
+    /// Prompt of the field, else its title. `None` if the device sent
+    /// neither.
+    pub title: Option<String>,
+    /// True for a password field. `None` if the device does not say.
+    pub secure: Option<bool>,
+}
+
+/// Shows lengths only: the texts and the title are text input.
+impl std::fmt::Debug for TextField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextField")
+            .field("text_before_len", &self.text_before.len())
+            .field("text_after_len", &self.text_after.len())
+            .field("title_len", &self.title.as_deref().map(str::len))
+            .field("secure", &self.secure)
+            .finish()
+    }
+}
+
+/// Text session of a connection.
+#[derive(Debug, Default, Clone, Copy)]
+enum TextSession {
+    /// No `_tiStart` was queued, or the last one failed.
+    #[default]
+    NotStarted,
+    /// A `_tiStart` is queued and has no result yet.
+    Waiting(TextStartWait),
+    /// A `_tiStart` was answered in time without an error. Stays until the
+    /// connection closes.
+    Started,
+}
+
+/// A `_tiStart` that has no result yet.
+#[derive(Debug, Clone, Copy)]
+struct TextStartWait {
+    /// End of the wait for the answer.
+    deadline: tokio::time::Instant,
+    xid: u32,
+    /// Place of the request in the outbox.
+    queued: Queued,
+    /// Number of this `_tiStart`, see [`TextState::generation`].
+    generation: u64,
+    /// True for the `_tiStart` of the connect, which stays in the outbox
+    /// at its deadline.
+    connect: bool,
+}
+
+/// Why a `_tiStart` did not start the text session.
+#[derive(Debug, Clone)]
+enum TextStartError {
+    /// The error answer of the device.
+    Device(ratv_companion::Error),
+    /// No answer at the deadline.
+    NoAnswer,
+    /// The request was still in the outbox at the deadline and was removed.
+    SendTimeout,
+}
+
+impl From<TextStartError> for Error {
+    fn from(err: TextStartError) -> Self {
+        let id = <TextInputStart as Outgoing>::ID;
+        match err {
+            TextStartError::Device(err) => err.into(),
+            TextStartError::NoAnswer => Self::NoAnswer(id),
+            TextStartError::SendTimeout => Self::SendTimeout(id),
+        }
+    }
+}
+
+/// Text field that the library keeps, with the session UUID that its text
+/// operations name.
+struct KeptField {
+    field: TextField,
+    uuid: [u8; 16],
+}
+
+impl KeptField {
+    /// The field of a payload with the session UUID `uuid`, from the
+    /// payload alone: a missing text is empty, a missing title or secure
+    /// flag is `None`.
+    fn new(uuid: [u8; 16], payload: TextPayload) -> Self {
+        let (text_before, text_after) = payload
+            .document
+            .map_or_default(|document| (document.before, document.after));
+        let (title, secure) = payload
+            .traits
+            .map_or_default(|traits| (traits.title, traits.secure));
+        Self {
+            field: TextField {
+                text_before,
+                text_after,
+                title,
+                secure,
+            },
+            uuid,
+        }
+    }
+}
+
+/// What the library knows of the focused text field of the device.
+#[derive(Default)]
+enum Kept {
+    /// No text field has focus.
+    #[default]
+    None,
+    /// The focused text field.
+    Field(KeptField),
+    /// The last payload could not be read. Holds the name of the field
+    /// that failed.
+    Unreadable(&'static str),
+}
+
+/// Result of `text_input::payload` for a message of the device.
+type PayloadRead = Result<Option<TextPayload>, ratv_companion::Error>;
+
+impl Kept {
+    /// The state after a `_tiStart` answer or a `_tiStarted` event with the
+    /// payload `read`: a new field, from the payload alone.
+    fn started(read: PayloadRead) -> Self {
+        match read {
+            Ok(None) => Self::None,
+            Ok(Some(payload)) => match (payload.version, payload.uuid) {
+                (Some(version), _) if version != 1 => {
+                    tracing::debug!(version, "text payload not used");
+                    Self::None
+                }
+                (_, Some(uuid)) => Self::Field(KeptField::new(uuid, payload)),
+                (_, None) => Self::unreadable("sessionUUID"),
+            },
+            Err(err) => Self::unreadable(failed_field(&err)),
+        }
+    }
+
+    /// Applies the payload `read` of a `_tiC` event of the device. Each
+    /// part of the payload replaces the kept part. Without a kept field, a
+    /// payload with a session UUID gives a new field, and one without
+    /// changes nothing.
+    fn changed(&mut self, read: PayloadRead) {
+        let payload = match read {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return,
+            Err(err) => {
+                *self = Self::unreadable(failed_field(&err));
+                return;
+            }
+        };
+        if let Some(version) = payload.version
+            && version != 1
+        {
+            tracing::debug!(version, "text payload not used");
+            return;
+        }
+        let Self::Field(kept) = self else {
+            if let Some(uuid) = payload.uuid {
+                *self = Self::Field(KeptField::new(uuid, payload));
+            } else {
+                tracing::debug!("text payload not used: no kept field");
+            }
+            return;
+        };
+        if let Some(uuid) = payload.uuid {
+            kept.uuid = uuid;
+        }
+        if let Some(document) = payload.document {
+            kept.field.text_before = document.before;
+            kept.field.text_after = document.after;
+        }
+        if let Some(traits) = payload.traits {
+            kept.field.title = traits.title;
+            kept.field.secure = traits.secure;
+        }
+    }
+
+    /// The state for a payload whose field `name` could not be read.
+    fn unreadable(name: &'static str) -> Self {
+        tracing::debug!(field = name, "text payload not read");
+        Self::Unreadable(name)
+    }
+
+    /// The kept field, `None` without one. Fails while the last payload
+    /// could not be read.
+    fn field(&mut self) -> Result<Option<&mut KeptField>, Error> {
+        match self {
+            Self::None => Ok(None),
+            Self::Field(kept) => Ok(Some(kept)),
+            Self::Unreadable(name) => Err(ratv_companion::Error::InvalidField(name).into()),
+        }
+    }
+}
+
+/// Name of the field that made `text_input::payload` fail with `err`.
+const fn failed_field(err: &ratv_companion::Error) -> &'static str {
+    match err {
+        ratv_companion::Error::InvalidField(name) => name,
+        _ => "_tiD",
+    }
+}
+
+/// One change of the focused text field by a text call.
+#[derive(Clone, Copy)]
+enum TextChange<'a> {
+    /// Adds the text at the cursor.
+    Append(&'a str),
+    /// Replaces all text.
+    Set(&'a str),
+    /// Removes all text.
+    Clear,
+    /// Deletes this many grapheme clusters before the cursor.
+    Delete(u32),
+}
+
+impl<'a> TextChange<'a> {
+    /// `deletionCount` and `insertionText` of the `_tiC` event that makes
+    /// this change to `field`. `None` when there is nothing to send: no
+    /// count and no text.
+    ///
+    /// `Set` and `Clear` count the text before and after the cursor in
+    /// UTF-16 code units, as the iPhone remote of iOS 27.3.1 sends the
+    /// length of the text. The Apple TV (tvOS 27.3) counts grapheme
+    /// clusters and deletes all text before the cursor for a count above
+    /// their number, so this count is never too small.
+    fn planned(self, field: &TextField) -> Option<(u32, &'a str)> {
+        let all = || {
+            let units = |text: &str| text.encode_utf16().count();
+            let count = units(&field.text_before) + units(&field.text_after);
+            u32::try_from(count).unwrap_or(u32::MAX)
+        };
+        let (delete, insert) = match self {
+            Self::Append(text) => (0, text),
+            Self::Set(text) => (all(), text),
+            Self::Clear => (all(), ""),
+            Self::Delete(_) if field.text_before.is_empty() => (0, ""),
+            Self::Delete(count) => (count, ""),
+        };
+        (delete != 0 || !insert.is_empty()).then_some((delete, insert))
+    }
+
+    /// Makes this change to the kept `field`, as the device makes it.
+    fn apply(self, field: &mut TextField) {
+        match self {
+            Self::Append(text) => field.text_before.push_str(text),
+            Self::Set(text) => {
+                field.text_before.clear();
+                field.text_before.push_str(text);
+                field.text_after.clear();
+            }
+            Self::Clear => {
+                field.text_before.clear();
+                field.text_after.clear();
+            }
+            Self::Delete(count) => remove_last_graphemes(&mut field.text_before, count),
+        }
+    }
+}
+
+/// Text session and kept text field of a connection. Dropped when the
+/// background task ends: the field can hold a password.
+#[derive(Default)]
+struct TextState {
+    session: TextSession,
+    /// Number of the newest `_tiStart`. Grows by 1 with each one.
+    generation: u64,
+    /// Number and result of the last `_tiStart` that finished.
+    finished: Option<(u64, Result<(), TextStartError>)>,
+    kept: Kept,
+    /// Set when the background task ends.
+    closed: bool,
+}
+
+/// Shows only whether a field is kept: the state is text input.
+impl std::fmt::Debug for TextState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextState")
+            .field("field", &matches!(self.kept, Kept::Field(_)))
+            .finish_non_exhaustive()
+    }
+}
 
 /// `id`, or 1 for 0: the transaction id and the session id skip 0.
 const fn nonzero_id(id: u32) -> u32 {
@@ -111,6 +511,8 @@ fn take_id(counter: &AtomicU32) -> u32 {
 /// When the last clone is dropped, the task stops the session and closes the
 /// connection as `close` does, in the background, within 1 s, while the
 /// runtime runs: it sends the same close messages in the same order,
+/// with the three `_interest` events that remove the registrations of
+/// `_tiStarted`, `_tiStopped` and `_tiC` when the connect queued them, and
 /// `_sessionStop` last, without a wait for their answers. `close` waits for
 /// the close.
 #[derive(Debug, Clone)]
@@ -130,16 +532,8 @@ struct Inner {
     silent: SilentTimeouts,
     /// Silent timeouts after which the connection is treated as dead. 0 means never.
     max_silent_timeouts: u32,
-    session_id: AtomicU64,
     /// True while a [`Siri`](super::Siri) exists.
     siri_active: AtomicBool,
-    /// `_i` of the `_touchStart` answer that came before the connect
-    /// returned. The close sends `_touchStop` with it.
-    touch_id: OnceLock<i64>,
-    /// True when the newest `_tiStart` that finished, at connect or in a
-    /// text call, was answered in time without an error. The close then
-    /// sends `_tiStop`.
-    text_started: AtomicBool,
     span: Span,
 }
 
@@ -174,29 +568,38 @@ impl Inner {
 
     /// Queues the close messages before `_sessionStop`, in the order of the
     /// iPhone remote of iOS 27.3.1: `TVRCSessionStop`, one `_interest` event
-    /// for each of [`DEREGISTERED`], `_tiStop` when the text session is
-    /// started, and `_touchStop` when the touch id is known. With `wait`,
-    /// returns the waits for the answers of the requests. Queues them once
-    /// for a connection, and not without a session.
+    /// for each of [`DEREGISTERED`], one for each of [`TEXT_EVENTS`] when
+    /// the connect queued their registration, `_tiStop` when the text
+    /// session is started, and `_touchStop` when the touch id is kept. With
+    /// `wait`, returns the waits for the answers of the requests. Queues
+    /// them once for a connection, and not without a session.
+    ///
+    /// All that decides the messages is read from `out`, under its lock,
+    /// so a close sees the kept state of the session whole.
     fn queue_stops(&self, out: &mut Outbox, wait: bool) -> [StopWait; 3] {
-        if out.stop != Stop::None || !self.has_session() {
+        if out.stop != Stop::None || !self.has_session(out) {
             return [None, None, None];
         }
         out.stop = Stop::Requests;
         let tv_remote = self.push_stop(out, &TvRemoteSessionStop, wait);
-        for name in DEREGISTERED {
+        let text_events: &[&str] = if out.text_registered {
+            &TEXT_EVENTS
+        } else {
+            &[]
+        };
+        for name in DEREGISTERED.iter().chain(text_events) {
             let interest = Interest {
                 register: &[],
-                deregister: &[name],
+                deregister: &[*name],
             };
             self.push_stop(out, &interest, false);
         }
-        let text = if self.text_started.load(Ordering::Relaxed) {
+        let text = if out.text_started {
             self.push_stop(out, &TextInputStop, wait)
         } else {
             None
         };
-        let touch = self.touch_id.get().copied();
+        let touch = out.touch_id;
         let touch = touch.and_then(|id| self.push_stop(out, &TouchStop { id }, wait));
         [tv_remote, text, touch]
     }
@@ -204,17 +607,17 @@ impl Inner {
     /// Queues `_sessionStop` once for a connection, and not without a
     /// session. With `wait`, returns the wait for its answer.
     fn queue_session_stop(&self, out: &mut Outbox, wait: bool) -> StopWait {
-        if out.stop == Stop::Session || !self.has_session() {
+        if out.stop == Stop::Session || !self.has_session(out) {
             return None;
         }
         out.stop = Stop::Session;
-        let session_id = self.session_id.load(Ordering::Relaxed);
+        let session_id = out.session_id;
         self.push_stop(out, &SessionStop { session_id }, wait)
     }
 
     /// True if the session started and the task still reads the outbox.
-    fn has_session(&self) -> bool {
-        self.session_id.load(Ordering::Relaxed) != 0 && self.link.is_open()
+    fn has_session(&self, out: &Outbox) -> bool {
+        out.session_id != 0 && self.link.is_open()
     }
 
     /// Pushes a close message, which skips the outbox size limit. With
@@ -302,6 +705,12 @@ struct Shared {
     /// Last power state, see [`attention_code`] and [`WOKE`].
     /// [`NO_ATTENTION`] until the device says.
     attention: AtomicU8,
+    /// Text session and kept text field. Lock order: this lock first, then
+    /// `outbox`. Never held across an `await`.
+    text: Mutex<TextState>,
+    /// Notified with `notify_waiters` when a `_tiStart` finishes and when
+    /// the background task ends.
+    text_changed: Notify,
 }
 
 /// Stores an `Option<bool>` in an atomic: 0 unknown, 1 false, 2 true.
@@ -364,6 +773,8 @@ const fn attention_from(code: u8) -> AttentionState {
 const MEDIA_KNOWN: u64 = 1 << 32;
 
 #[derive(Default)]
+// Facts about the session for the close, not a state machine.
+#[allow(clippy::struct_excessive_bools)]
 struct Outbox {
     /// OPACK payloads to send, each after its length as `u32` little endian.
     buf: Vec<u8>,
@@ -377,6 +788,47 @@ struct Outbox {
     stop: Stop,
     /// Set when requests time out and nothing is received.
     stalled: bool,
+    /// Combined session id. The background task keeps it when it reads a
+    /// valid answer to the `_sessionStart` of the connect before the
+    /// deadline of that request. 0 until then. The close sends its
+    /// messages only with it.
+    session_id: u64,
+    /// Own session id in the `_sessionStart` of the connect.
+    own_session_id: u32,
+    /// The `_sessionStart` of the connect.
+    session_start: StartWait,
+    /// `_x` and deadline of the `_touchStart` of the connect, until the
+    /// background task reads its answer.
+    touch_start: Option<(u32, tokio::time::Instant)>,
+    /// `_i` of the `_touchStart` answer. The background task keeps it when
+    /// it reads the answer before the deadline of that request. The close
+    /// sends `_touchStop` with it.
+    touch_id: Option<i64>,
+    /// True when the connect queued the registration of [`TEXT_EVENTS`].
+    /// The close then removes them.
+    text_registered: bool,
+    /// `_x` of the `_tiStart` that waits for its answer, see
+    /// [`TextSession::Waiting`].
+    text_start: Option<u32>,
+    /// True when the text session is [`TextSession::Started`]. The close
+    /// then sends `_tiStop`. The background task sets it while it holds
+    /// the lock of [`Shared::text`], so the close needs only this lock.
+    text_started: bool,
+}
+
+/// The `_sessionStart` of the connect, as the background task sees it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum StartWait {
+    /// Not queued, or answered before its deadline.
+    #[default]
+    None,
+    /// Queued with this `_x`. The answer counts until `deadline`.
+    Waiting {
+        xid: u32,
+        deadline: tokio::time::Instant,
+    },
+    /// The answer came after the deadline.
+    Late,
 }
 
 /// Close messages of a connection that are queued, see [`Inner::queue_stops`].
@@ -433,6 +885,74 @@ impl Outbox {
             self.buf.truncate(len);
         }
         len.is_some()
+    }
+
+    /// For the response `msg` with the `_x` `xid`: takes the sender of the
+    /// request that waits for it, if any, and notes the answer with
+    /// [`start_answered`](Self::start_answered). Returns the sender, the
+    /// error of `start_answered`, and whether `msg` answers the `_tiStart`
+    /// that waits.
+    fn answered(
+        &mut self,
+        xid: u32,
+        msg: &Message<'_>,
+    ) -> (
+        Option<oneshot::Sender<Reply>>,
+        Option<ratv_companion::Error>,
+        bool,
+    ) {
+        let at = self.pending.iter().position(|(x, _)| *x == xid);
+        let reply = at.map(|i| self.pending.swap_remove(i).1);
+        let unreadable = self.start_answered(xid, msg);
+        (reply, unreadable, self.text_start == Some(xid))
+    }
+
+    /// Called by the background task for the response `msg` with `xid`.
+    /// Only the task decides here whether the session started and whether
+    /// the touch id is kept, under the lock that the close holds.
+    ///
+    /// For the answer to the `_sessionStart` of the connect: keeps the
+    /// combined session id when the answer has no error and a `_sid` that
+    /// can be read, and comes before the deadline. Returns the error to
+    /// pass on to the connect for an answer without an error whose `_sid`
+    /// cannot be read.
+    ///
+    /// For the answer to the `_touchStart` of the connect: keeps the touch
+    /// id by the same rule.
+    ///
+    /// Reads the clock only for these two answers.
+    fn start_answered(&mut self, xid: u32, msg: &Message<'_>) -> Option<ratv_companion::Error> {
+        if let StartWait::Waiting { xid: x, deadline } = self.session_start
+            && x == xid
+        {
+            let in_time = tokio::time::Instant::now() < deadline;
+            self.session_start = if in_time {
+                StartWait::None
+            } else {
+                StartWait::Late
+            };
+            if msg.error().is_some() {
+                return None;
+            }
+            return match message::session_start_response(msg) {
+                Ok(device) => {
+                    if in_time {
+                        self.session_id = message::combined_session_id(device, self.own_session_id);
+                    }
+                    None
+                }
+                Err(err) => Some(err),
+            };
+        }
+        if let Some((x, deadline)) = self.touch_start
+            && x == xid
+        {
+            self.touch_start = None;
+            if tokio::time::Instant::now() < deadline && msg.error().is_none() {
+                self.touch_id = message::touch_start_response(msg);
+            }
+        }
+        None
     }
 }
 
@@ -558,6 +1078,88 @@ impl Shared {
     fn outbox(&self) -> MutexGuard<'_, Outbox> {
         self.outbox.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Locks the text state. Take this lock before the one of the outbox
+    /// when both are needed.
+    fn text(&self) -> MutexGuard<'_, TextState> {
+        self.text.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Called by the background task for the response `msg` with the `_x`
+    /// of the `_tiStart` that waits. An answer in time without an error
+    /// starts the text session and sets the kept field from its payload.
+    /// An error answer in time ends the wait with that error. An answer
+    /// at or after the deadline, or to a `_tiStart` that does not wait
+    /// anymore, is dropped.
+    fn text_start_answered(&self, xid: u32, msg: &Message<'_>) {
+        // Decoded before the lock.
+        let answer = msg
+            .error()
+            .map_or_else(|| Ok(text_input::payload(msg)), Err);
+        let mut state = self.text();
+        let wait = match state.session {
+            TextSession::Waiting(wait)
+                if wait.xid == xid && tokio::time::Instant::now() < wait.deadline =>
+            {
+                wait
+            }
+            _ => {
+                tracing::debug!(xid, "late _tiStart answer dropped");
+                return;
+            }
+        };
+        let result = match answer {
+            Ok(read) => {
+                state.kept = Kept::started(read);
+                state.session = TextSession::Started;
+                Ok(())
+            }
+            Err(err) => {
+                state.session = TextSession::NotStarted;
+                tracing::debug!(xid, %err, "_tiStart failed");
+                Err(TextStartError::Device(err))
+            }
+        };
+        {
+            let mut out = self.outbox();
+            out.text_start = None;
+            out.text_started = result.is_ok();
+        }
+        state.finished = Some((wait.generation, result));
+        drop(state);
+        self.text_changed.notify_waiters();
+    }
+
+    /// Called by the background task for a text event of the device,
+    /// before the event is sent to the receivers. Sets the kept field from
+    /// the payload of `msg`.
+    fn text_event(&self, event: Event, msg: &Message<'_>) {
+        // Decoded before the lock.
+        let read = match event {
+            Event::TextInputStarted | Event::TextInputChanged => text_input::payload(msg),
+            _ => Ok(None),
+        };
+        let mut state = self.text();
+        match event {
+            Event::TextInputChanged => state.kept.changed(read),
+            // `_tiStarted` is a new field. `_tiStopped` has no payload: no field.
+            _ => state.kept = Kept::started(read),
+        }
+    }
+
+    /// Called when the background task ends. Drops the kept field and the
+    /// text session, and wakes the calls that wait for a `_tiStart`. The
+    /// result of the last finished `_tiStart` stays for the calls that
+    /// waited for it.
+    fn close_text(&self) {
+        {
+            let mut state = self.text();
+            state.kept = Kept::None;
+            state.session = TextSession::NotStarted;
+            state.closed = true;
+        }
+        self.text_changed.notify_waiters();
+    }
 }
 
 impl Client {
@@ -567,7 +1169,10 @@ impl Client {
     /// The start messages follow the order of the iPhone remote of iOS
     /// 27.3.1. The connect registers for the events `_iMC`, `SiriStatus`,
     /// `TVSystemStatus`, `SystemStatus`, `SupportedActions` and
-    /// `NowPlayingInfo`, one `_interest` event for each. It returns when
+    /// `NowPlayingInfo`, one `_interest` event for each. It registers for
+    /// the text events `_tiStarted`, `_tiStopped` and `_tiC` in the same
+    /// way, right before `_tiStart`, when `TVRCSessionStart` is answered
+    /// or its time limit passed. It returns when
     /// each start request is answered or the time limit of a connect step
     /// passed, counted once for all of them. Only `_systemInfo` and
     /// `_sessionStart` must work; the connect fails when one of them fails.
@@ -575,7 +1180,19 @@ impl Client {
     /// The TV closes an open connection that uses the same credentials.
     ///
     /// If this future is dropped before it ends, the connection closes: at
-    /// once during pair-verify, else as when the client is dropped.
+    /// once during pair-verify, else as when the client is dropped. The
+    /// session counts as started when the library read a `_sessionStart`
+    /// answer without an error and with a session id, within the time limit
+    /// of a connect step. A drop after that sends the close messages of
+    /// [`close`](Self::close) for the state at the drop, with no wait for
+    /// answers: `TVRCSessionStop`, the `_interest` events that remove the
+    /// registrations (the ones for `_tiStarted`, `_tiStopped` and `_tiC`
+    /// only when their registration was queued), `_tiStop` when the text
+    /// session is started, `_touchStop` when the library read a touch id,
+    /// and `_sessionStop`. A drop before that sends no close message.
+    ///
+    /// A `_sessionStart` answer that the library reads after that time
+    /// limit makes the connect fail with [`Error::Timeout`].
     pub async fn connect(
         addr: SocketAddr,
         credentials: &Credentials,
@@ -601,7 +1218,8 @@ impl Client {
     /// `stall_timeout` still fails with [`Error::InvalidArgument`].
     ///
     /// If this future is dropped before it ends, the connection closes: at
-    /// once during pair-verify, else as when the client is dropped.
+    /// once during pair-verify, else as when the client is dropped. See
+    /// [`Client::connect`] for the close messages that the drop sends.
     pub async fn connect_stream<S>(
         stream: S,
         credentials: &Credentials,
@@ -659,10 +1277,7 @@ impl Client {
                 timeout: options.timeout,
                 silent: SilentTimeouts::default(),
                 max_silent_timeouts: options.max_silent_timeouts,
-                session_id: AtomicU64::new(0),
                 siri_active: AtomicBool::new(false),
-                touch_id: OnceLock::new(),
-                text_started: AtomicBool::new(false),
                 span,
             }),
         };
@@ -687,12 +1302,17 @@ impl Client {
         };
         // One limit for all start requests. The messages below are queued
         // here, in the order of the iPhone remote, with no wait;
-        // `_touchStart` and `_tiStart` follow in `touch_text`. Replies are
-        // matched by xid. An optional request that gets no answer does not
-        // fail the connect.
+        // `_touchStart`, the text registrations and `_tiStart` follow in
+        // `touch_text`. Replies are matched by xid. An optional request
+        // that gets no answer does not fail the connect.
         let deadline = deadline_after(step);
         let info = client.start_request(&info, deadline);
-        let session = client.start_request(&session, deadline);
+        // The background task reads the answer first and keeps the session
+        // id, so a drop of this future still stops the session.
+        let session = client.start_request_noted(&session, deadline, |out, xid| {
+            out.own_session_id = ours;
+            out.session_start = StartWait::Waiting { xid, deadline };
+        });
         let tv_remote = client.start_request(&TvRemoteSessionStart, deadline);
         let media = register(event::MEDIA_CONTROL);
         let siri_status = register(event::SIRI_STATUS);
@@ -712,19 +1332,15 @@ impl Client {
         // older device that does not know it still gets its touch session.
         let touch_text = async {
             let tv_remote = tv_remote.await;
-            let touch = client.start_request(&TouchStart::default(), deadline);
-            // Makes the device send keyboard focus events.
-            let text = client.start_request(&TextInputStart, deadline);
-            let (touch, text) = tokio::join!(touch, text);
-            (tv_remote, touch, text)
+            let (touch, text, text_interest) = client.start_touch_and_text(deadline).await;
+            (tv_remote, touch, text, text_interest)
         };
-        let (info, session, (tv_remote, touch_start, text_input), siri, power, actions, playing) =
+        let (info, session, touch_text, siri, power, actions, playing) =
             tokio::join!(info, session, touch_text, siri, power, actions, playing);
-        // Before the other replies, so a later error still stops the session.
-        let session = session.map_err(|err| client.connect_error(err))?;
-        let device = message::session_start_response(&Message::decode(&session)?)?;
-        let id = message::combined_session_id(device, ours);
-        client.session_started(id, &touch_start, &text_input);
+        let (tv_remote, touch_start, text_input, text_interest) = touch_text;
+        // First: the error of `_sessionStart` is the error of the connect,
+        // also when another start request failed.
+        client.session_answered(session)?;
         let info = info.map_err(|err| client.connect_error(err))?;
         shared.siri_answered(&info, siri.as_deref().ok());
         // If the device sent the now playing event, it came before this reply.
@@ -735,36 +1351,298 @@ impl Client {
         log_failed(&[
             ("_touchStart", touch_start),
             ("TVRCSessionStart", tv_remote),
-            ("_tiStart", text_input),
             ("FetchSupportedActionsEvent", actions),
             ("FetchCurrentNowPlayingInfoEvent", playing),
             ("FetchSiriStatus", siri),
         ]);
+        log_failed(&[("_tiStart", text_input)]);
         media
             .and(siri_status)
             .and(tv_status)
             .and(status)
             .and(actions_interest)
             .and(playing_interest)
+            .and(text_interest)
             .map_err(|err| client.connect_error(err))?;
         tracing::debug!("connected");
         Ok(client)
     }
 
-    /// Keeps what the close needs after the session started: the combined
-    /// session id `id`, the touch id of the `_touchStart` answer `touch`,
-    /// and whether the `_tiStart` answer `text` started the text session.
-    fn session_started(&self, id: u64, touch: &Result<Bytes, Error>, text: &Result<Bytes, Error>) {
-        self.inner.session_id.store(id, Ordering::Relaxed);
-        let id = touch
-            .as_deref()
-            .ok()
-            .and_then(|reply| message::touch_start_response(&Message::decode(reply).ok()?));
-        if let Some(id) = id {
-            let _ = self.inner.touch_id.set(id);
+    /// Queues `_touchStart`, the registration of the text events and
+    /// `_tiStart` for the connect, in this order, and waits for the two
+    /// answers until `deadline`. Returns the results of `_touchStart`, of
+    /// `_tiStart` and of the registration.
+    async fn start_touch_and_text(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> (Result<Bytes, Error>, Result<(), Error>, Result<(), Error>) {
+        // The background task keeps the touch id of the answer.
+        let touch = self.start_request_noted(&TouchStart::default(), deadline, |out, xid| {
+            out.touch_start = Some((xid, deadline));
+        });
+        // The device sends its text events only after their registration,
+        // which the iPhone remote sends before `_tiStart`.
+        let text_interest = self.register_text_events();
+        // Starts the text session. The answer has the focused field.
+        let text = self.start_text(deadline);
+        let (touch, text) = tokio::join!(touch, text);
+        (touch, text, text_interest)
+    }
+
+    /// Result of the `_sessionStart` of the connect, after all start
+    /// requests ended. `reply` is what the wait for its answer gave. The
+    /// background task alone decides whether the session started: it is
+    /// started only when the task kept the session id. Else this fails
+    /// with [`Error::Timeout`] for an answer that the task read after the
+    /// deadline, else with the error that the task passed on, or with the
+    /// error of the request when no answer came.
+    fn session_answered(&self, reply: Result<Bytes, Error>) -> Result<(), Error> {
+        let late = {
+            let out = self.inner.shared.outbox();
+            if out.session_id != 0 {
+                return Ok(());
+            }
+            out.session_start == StartWait::Late
+        };
+        if late {
+            return Err(Error::Timeout);
         }
-        let started = &self.inner.text_started;
-        started.store(text.is_ok(), Ordering::Relaxed);
+        Err(reply.map_or_else(|err| self.connect_error(err), |_| Error::Timeout))
+    }
+
+    /// Queues the registration of [`TEXT_EVENTS`] for the connect, one
+    /// `_interest` event for each name, and notes under the same lock that
+    /// the close must remove them. Returns the first error.
+    fn register_text_events(&self) -> Result<(), Error> {
+        let mut result = Ok(());
+        {
+            let mut out = self.inner.shared.outbox();
+            // Checked while locked: the task clears `pending` after the link closes.
+            if !self.inner.link.is_open() {
+                return Err(Error::Closed);
+            }
+            for name in TEXT_EVENTS {
+                let interest = Interest {
+                    register: &[name],
+                    deregister: &[],
+                };
+                let xid = self.next_xid();
+                let id = <Interest<'_> as Outgoing>::ID;
+                tracing::trace!(parent: &self.inner.span, id, xid, "event");
+                match out.push(&interest, xid, false) {
+                    Ok(_) => out.text_registered = true,
+                    Err(err) => result = result.and(Err(err)),
+                }
+            }
+        }
+        self.inner.shared.wake.notify_one();
+        result
+    }
+
+    /// Queues the `_tiStart` of the connect at once and returns the wait
+    /// for its result, which ends at `deadline`. The background task reads
+    /// the answer. Without an answer at `deadline` the request stays
+    /// queued, and the text session is not started.
+    fn start_text(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> impl Future<Output = Result<(), Error>> + use<'_> {
+        let queued = self.queue_text_start(&mut self.inner.shared.text(), deadline, true);
+        async move {
+            let generation = queued?;
+            let result = self.text_start_result(generation, deadline).await;
+            result.unwrap_or(Err(Error::Timeout))
+        }
+    }
+
+    /// Queues `_tiStart` and sets the text session to "waiting" until
+    /// `deadline`. `connect` is true for the one of the connect. Call it
+    /// with the lock of the text state, when no `_tiStart` waits. Returns
+    /// the number of this `_tiStart`. Fails when the request cannot be
+    /// queued; the text session then stays as it is.
+    fn queue_text_start(
+        &self,
+        state: &mut TextState,
+        deadline: tokio::time::Instant,
+        connect: bool,
+    ) -> Result<u64, Error> {
+        let xid = self.next_xid();
+        let id = <TextInputStart as Outgoing>::ID;
+        tracing::trace!(parent: &self.inner.span, id, xid, "request");
+        let queued = {
+            let mut out = self.inner.shared.outbox();
+            // Checked while locked: the task takes nothing after the link closes.
+            if !self.inner.link.is_open() {
+                return Err(Error::Closed);
+            }
+            let queued = out.push(&TextInputStart, xid, false)?;
+            out.text_start = Some(xid);
+            queued
+        };
+        self.inner.shared.wake.notify_one();
+        state.generation += 1;
+        let generation = state.generation;
+        state.session = TextSession::Waiting(TextStartWait {
+            deadline,
+            xid,
+            queued,
+            generation,
+            connect,
+        });
+        Ok(generation)
+    }
+
+    /// Ends the wait for the `_tiStart` of `wait`, whose deadline passed:
+    /// the text session is not started. A `_tiStart` of a text call that
+    /// is still in the outbox is removed. The background task then drops
+    /// a late answer as a response without a request. This timeout does
+    /// not count toward [`ClientOptions::max_silent_timeouts`].
+    fn text_start_timed_out(&self, state: &mut TextState, wait: TextStartWait) {
+        let removed = {
+            let mut out = self.inner.shared.outbox();
+            if out.text_start == Some(wait.xid) {
+                out.text_start = None;
+            }
+            !wait.connect && out.remove(wait.queued)
+        };
+        let id = <TextInputStart as Outgoing>::ID;
+        let xid = wait.xid;
+        tracing::debug!(parent: &self.inner.span, id, xid, removed, "request timed out");
+        state.session = TextSession::NotStarted;
+        let err = if removed {
+            // Never sent.
+            TextStartError::SendTimeout
+        } else {
+            TextStartError::NoAnswer
+        };
+        state.finished = Some((wait.generation, Err(err)));
+        self.inner.shared.text_changed.notify_waiters();
+    }
+
+    /// Waits for the result of the `_tiStart` with the number
+    /// `generation`, at most until its `deadline`. Each call that waits
+    /// for one `_tiStart` gets the same result:
+    ///
+    /// - `Ok`: the text session is started.
+    /// - The error answer of the device.
+    /// - [`Error::NoAnswer`] without an answer at the deadline.
+    /// - [`Error::SendTimeout`] when the request was still in the outbox at the deadline; it is
+    ///   removed.
+    /// - [`Error::Disconnected`] when the connection closed during the wait.
+    ///
+    /// `None` when a newer `_tiStart` finished before this call read the
+    /// result: the caller starts again.
+    async fn text_start_result(
+        &self,
+        generation: u64,
+        deadline: tokio::time::Instant,
+    ) -> Option<Result<(), Error>> {
+        let shared = &self.inner.shared;
+        loop {
+            let mut changed = std::pin::pin!(shared.text_changed.notified());
+            // Registered before the check, so a change after the check
+            // still wakes this call.
+            changed.as_mut().enable();
+            {
+                let mut state = shared.text();
+                match &state.finished {
+                    Some((finished, result)) if *finished == generation => {
+                        return Some(result.clone().map_err(Error::from));
+                    }
+                    Some((finished, _)) if *finished > generation => return None,
+                    _ => {}
+                }
+                if state.closed {
+                    return Some(Err(Error::Disconnected));
+                }
+                match state.session {
+                    TextSession::Waiting(wait) if wait.generation == generation => {
+                        if tokio::time::Instant::now() >= wait.deadline {
+                            self.text_start_timed_out(&mut state, wait);
+                            continue;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            let _ = tokio::time::timeout_at(deadline, changed).await;
+        }
+    }
+
+    /// Start of each text call. Runs `call` with the text state of a
+    /// started text session, under the lock of the text state.
+    ///
+    /// Fails with [`Error::Closed`] on a closed connection. While the text
+    /// session is not started, it waits for the `_tiStart` that waits, or
+    /// queues one when none waits, with the timeout from now as its limit,
+    /// and fails with the error of that wait, see
+    /// [`text_start_result`](Self::text_start_result). A `_tiStart` whose
+    /// deadline passed with no call that waited for it is ended first. A
+    /// `_tiStart` that cannot be queued fails only this call.
+    async fn with_text<T>(
+        &self,
+        call: impl FnOnce(&mut TextState) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        loop {
+            if !self.inner.link.is_open() {
+                return Err(Error::Closed);
+            }
+            let (generation, deadline) = {
+                let mut state = self.inner.shared.text();
+                if state.closed {
+                    return Err(Error::Closed);
+                }
+                let session = state.session;
+                match session {
+                    TextSession::Started => return call(&mut state),
+                    TextSession::Waiting(wait) if tokio::time::Instant::now() < wait.deadline => {
+                        (wait.generation, wait.deadline)
+                    }
+                    TextSession::Waiting(wait) => {
+                        self.text_start_timed_out(&mut state, wait);
+                        let deadline = self.deadline();
+                        (
+                            self.queue_text_start(&mut state, deadline, false)?,
+                            deadline,
+                        )
+                    }
+                    TextSession::NotStarted => {
+                        let deadline = self.deadline();
+                        (
+                            self.queue_text_start(&mut state, deadline, false)?,
+                            deadline,
+                        )
+                    }
+                }
+            };
+            if let Some(result) = self.text_start_result(generation, deadline).await {
+                result?;
+            }
+        }
+    }
+
+    /// Makes `change` to the focused text field as one step, under the
+    /// lock of the text state `state`: builds one `_tiC` event from the
+    /// kept field, queues it, and makes the same change to the kept field.
+    /// Sends nothing and returns `Ok` when there is nothing to send. When
+    /// the event cannot be queued, the kept field stays as it is.
+    fn queue_text_change(
+        &self,
+        state: &mut TextState,
+        change: TextChange<'_>,
+    ) -> Result<(), Error> {
+        change_kept_text(
+            &mut state.kept,
+            change,
+            ratv_companion::MAX_MESSAGE_LEN,
+            |event| self.queue_event(event, false),
+        )
+    }
+
+    /// Runs a text call that makes `change`.
+    async fn change_text(&self, change: TextChange<'_>) -> Result<(), Error> {
+        self.with_text(|state| self.queue_text_change(state, change))
+            .await
     }
 
     /// Error of a connect request. If it only says that the connection
@@ -800,11 +1678,23 @@ impl Client {
         msg: &M,
         deadline: tokio::time::Instant,
     ) -> impl Future<Output = Result<Bytes, Error>> + use<'a, M> {
+        self.start_request_noted(msg, deadline, |_, _| {})
+    }
+
+    /// As [`start_request`](Self::start_request). When the request is
+    /// queued, `note` gets the outbox and the `_x` of the request, under
+    /// the lock that queued it.
+    fn start_request_noted<'a, M: Outgoing, N: FnOnce(&mut Outbox, u32)>(
+        &'a self,
+        msg: &M,
+        deadline: tokio::time::Instant,
+        note: N,
+    ) -> impl Future<Output = Result<Bytes, Error>> + use<'a, M, N> {
         let xid = self.next_xid();
         tracing::trace!(parent: &self.inner.span, id = M::ID, xid, "request");
         let start = Instant::now();
         let (reply, rx) = oneshot::channel();
-        let queued = self.queue(msg, xid, Some(reply), false);
+        let queued = self.queue_noted(msg, xid, Some(reply), false, |out| note(out, xid));
         async move {
             let queued = queued?;
             let reply = tokio::time::timeout_at(deadline, rx).await?;
@@ -948,29 +1838,6 @@ impl Client {
         let xid = self.next_xid();
         tracing::trace!(parent: &self.inner.span, id = M::ID, xid, release, "event");
         self.queue(msg, xid, None, release).map(drop)
-    }
-
-    /// Queues two events, or neither: if the second one does not fit, the
-    /// first one is removed again.
-    fn queue_events<M: Outgoing>(&self, first: &M, second: &M) -> Result<(), Error> {
-        let (x1, x2) = (self.next_xid(), self.next_xid());
-        tracing::trace!(parent: &self.inner.span, id = M::ID, x1, x2, "events");
-        {
-            let mut out = self.inner.shared.outbox();
-            // Checked while locked: the task clears `pending` after the link closes.
-            if !self.inner.link.is_open() {
-                return Err(Error::Closed);
-            }
-            let queued = out.push(first, x1, false)?;
-            if let Err(err) = out.push(second, x2, false) {
-                // The task cannot take the first one while the outbox is locked.
-                let removed = out.remove(queued);
-                debug_assert!(removed);
-                return Err(err);
-            }
-        }
-        self.inner.shared.wake.notify_one();
-        Ok(())
     }
 
     /// Flag that is true while a [`Siri`](super::Siri) exists.
@@ -1206,6 +2073,19 @@ impl Client {
         reply: Option<oneshot::Sender<Reply>>,
         release: bool,
     ) -> Result<Queued, Error> {
+        self.queue_noted(msg, xid, reply, release, |_| {})
+    }
+
+    /// As [`queue`](Self::queue). When the message is queued, `note` gets
+    /// the outbox, under the lock that queued it.
+    fn queue_noted<M: Outgoing>(
+        &self,
+        msg: &M,
+        xid: u32,
+        reply: Option<oneshot::Sender<Reply>>,
+        release: bool,
+        note: impl FnOnce(&mut Outbox),
+    ) -> Result<Queued, Error> {
         let queued = {
             let mut out = self.inner.shared.outbox();
             // Checked while locked: the task clears `pending` after the link closes.
@@ -1217,14 +2097,20 @@ impl Client {
                 out.pending.retain(|(_, tx)| !tx.is_closed());
                 out.pending.push((xid, reply));
             }
+            note(&mut out);
             queued
         };
         self.inner.shared.wake.notify_one();
         Ok(queued)
     }
 
-    /// Receives device events: media controls, Siri status, power state and
-    /// screen changes, which the connect registers, and keyboard focus.
+    /// Receives device events: media controls, Siri status, power state,
+    /// screen changes and the text events `_tiStarted`, `_tiStopped` and
+    /// `_tiC`, which the connect registers.
+    /// The text events ([`Event::TextInputStarted`],
+    /// [`Event::TextInputStopped`] and [`Event::TextInputChanged`]) carry
+    /// no text: read it with [`text`](Self::text) or
+    /// [`text_field`](Self::text_field) after the event.
     /// [`Event::SiriEndpoint`] comes only when the device sends the
     /// `_siriEndpoint` request; the connect does not register it, as the
     /// iPhone remote does not.
@@ -1293,7 +2179,7 @@ impl Client {
     /// Combined session id.
     #[must_use]
     pub fn session_id(&self) -> u64 {
-        self.inner.session_id.load(Ordering::Relaxed)
+        self.inner.shared.outbox().session_id
     }
 
     /// True until the connection closes.
@@ -1799,73 +2685,104 @@ impl Client {
         let _ = flag.compare_exchange(WOKE, screensaver, Ordering::Relaxed, Ordering::Relaxed);
     }
 
-    /// Text before the cursor of the focused text field. `None` if no text
-    /// field has focus.
-    /// Do not call the text methods at the same time: each call starts the
-    /// text session again.
+    /// The whole text of the focused text field: the text before the
+    /// cursor, followed by the text after it. `None` if no text field has
+    /// focus.
+    ///
+    /// This is the text that the device reports. On tvOS 27.3, the Search
+    /// screen of the TV app sometimes reported old text right after the
+    /// screen was opened, while the screen showed other text.
+    ///
+    /// The library keeps the text field from what the device sends, so
+    /// this sends no request. Only while the text session is not started
+    /// (the device did not answer the `_tiStart` of the connect in time
+    /// without an error), the call waits for the `_tiStart` that waits for
+    /// its answer, or sends one, at most the timeout. This holds for all
+    /// text calls, which can run at the same time.
+    ///
+    /// Fails with [`Error::Closed`] on a closed connection; with the error
+    /// answer of the device, [`Error::NoAnswer`], [`Error::SendTimeout`],
+    /// [`Error::QueueFull`] or [`Error::Disconnected`] when the text
+    /// session could not be started; and with [`Error::Companion`] while
+    /// the last text field data of the device could not be read.
     pub async fn text(&self) -> Result<Option<String>, Error> {
-        Ok(self.text_session().await?.map(|s| s.text))
-    }
-
-    /// Replaces the text of the focused text field. Fails with
-    /// [`Error::NoTextField`] if no text field has focus. If it fails, for
-    /// example with text that is too large ([`Error::is_too_large`]), the old
-    /// text stays. See [`text`](Self::text) for calls at the same time.
-    pub async fn set_text(&self, text: &str) -> Result<(), Error> {
-        self.edit_text(text, true).await
-    }
-
-    /// Adds text at the cursor of the focused text field. Fails with
-    /// [`Error::NoTextField`] if no text field has focus.
-    /// See [`text`](Self::text) for calls at the same time.
-    pub async fn append_text(&self, text: &str) -> Result<(), Error> {
-        self.edit_text(text, false).await
-    }
-
-    /// Removes all text of the focused text field. Fails with
-    /// [`Error::NoTextField`] if no text field has focus.
-    /// See [`text`](Self::text) for calls at the same time.
-    pub async fn clear_text(&self) -> Result<(), Error> {
-        self.edit_text("", true).await
-    }
-
-    async fn edit_text(&self, text: &str, clear: bool) -> Result<(), Error> {
-        let session = self.text_session().await?.ok_or(Error::NoTextField)?;
-        let cleared = clear.then(|| text_input::clear_text(&session.uuid));
-        let inserted = (!text.is_empty()).then(|| text_input::insert_text(&session.uuid, text));
-        match (&cleared, &inserted) {
-            (Some(c), Some(i)) => {
-                self.queue_events(&TextInputCommand { data: c }, &TextInputCommand { data: i })
-            }
-            (Some(data), None) | (None, Some(data)) => {
-                self.send_event(&TextInputCommand { data }).await
-            }
-            (None, None) => Ok(()),
-        }
-    }
-
-    /// Restarts the text input session to get the current text field.
-    async fn text_session(&self) -> Result<Option<TextSession>, Error> {
-        let start = async {
-            let start = self.request(&TextInputStart).await;
-            // Not reached when this future is dropped first: the state then
-            // stays as it was.
-            let started = &self.inner.text_started;
-            started.store(start.is_ok(), Ordering::Relaxed);
-            start
-        };
-        let (stop, start) = tokio::join!(self.request(&TextInputStop), start);
-        if let Err(err) = stop {
-            tracing::debug!(parent: &self.inner.span, %err, "_tiStop failed");
-        }
-        let reply = start?;
-        let msg = Message::decode(&reply)?;
-        text_input::session(&msg).map_err(|err| {
-            tracing::debug!(parent: &self.inner.span, %err, "unknown text input data");
-            #[cfg(feature = "sensitive-logs")]
-            tracing::trace!(parent: &self.inner.span, data = ?msg.field("_tiD"), "unknown text input data");
-            err.into()
+        self.with_text(|state| {
+            Ok(state.kept.field()?.map(|kept| {
+                let field = &kept.field;
+                let mut text =
+                    String::with_capacity(field.text_before.len() + field.text_after.len());
+                text.push_str(&field.text_before);
+                text.push_str(&field.text_after);
+                text
+            }))
         })
+        .await
+    }
+
+    /// The focused text field: the text before and after the cursor, the
+    /// title and the secure flag. `None` if no text field has focus. Sends
+    /// no request, and waits and fails as [`text`](Self::text) does.
+    pub async fn text_field(&self) -> Result<Option<TextField>, Error> {
+        self.with_text(|state| Ok(state.kept.field()?.map(|kept| kept.field.clone())))
+            .await
+    }
+
+    /// Replaces the text of the focused text field, with one `_tiC` event
+    /// that deletes the text that the library keeps for the field and
+    /// inserts `text`. `Ok` means that the event was queued; the device
+    /// does not answer it. Sends nothing when the field is empty and
+    /// `text` is empty.
+    ///
+    /// Fails with [`Error::NoTextField`] if no text field has focus, and
+    /// else as [`text`](Self::text) does. If the event cannot be queued,
+    /// for example with text that is too large ([`Error::is_too_large`])
+    /// or with a full outbox ([`Error::QueueFull`]), nothing is sent and
+    /// the old text stays.
+    pub async fn set_text(&self, text: &str) -> Result<(), Error> {
+        self.change_text(TextChange::Set(text)).await
+    }
+
+    /// Adds text at the cursor of the focused text field, with one `_tiC`
+    /// event. `Ok` means that the event was queued. Sends nothing for an
+    /// empty `text`.
+    ///
+    /// Fails with [`Error::NoTextField`] if no text field has focus, and
+    /// else as [`set_text`](Self::set_text) does. Fails with an error
+    /// where [`Error::is_too_large`] is true, and sends nothing, when the
+    /// text of the field would be larger than the largest Companion
+    /// message.
+    pub async fn append_text(&self, text: &str) -> Result<(), Error> {
+        self.change_text(TextChange::Append(text)).await
+    }
+
+    /// Removes all text of the focused text field, with one `_tiC` event
+    /// that deletes the text that the library keeps for the field. `Ok`
+    /// means that the event was queued. Sends nothing when the field is
+    /// empty.
+    ///
+    /// Fails with [`Error::NoTextField`] if no text field has focus, and
+    /// else as [`set_text`](Self::set_text) does.
+    pub async fn clear_text(&self) -> Result<(), Error> {
+        self.change_text(TextChange::Clear).await
+    }
+
+    /// Deletes `count` characters before the cursor of the focused text
+    /// field, with one `_tiC` event. A character is one grapheme cluster
+    /// (Unicode UAX #29), what a user sees as one character, as the Apple
+    /// TV counts it. A count above the number of characters before the
+    /// cursor deletes all of them. Text after the cursor stays. `Ok` means
+    /// that the event was queued. Sends nothing for a count of 0 and when
+    /// no text is before the cursor.
+    ///
+    /// In some tvOS fields (seen in the password dialog of Settings on tvOS
+    /// 27.3), a delete of an emoji or of a combined character removes only
+    /// a part of it. The text that the library keeps then differs from the
+    /// field. Plain letters and digits are not affected.
+    ///
+    /// Fails with [`Error::NoTextField`] if no text field has focus, and
+    /// else as [`set_text`](Self::set_text) does.
+    pub async fn delete_text(&self, count: u32) -> Result<(), Error> {
+        self.change_text(TextChange::Delete(count)).await
     }
 
     /// Sends one touch event. `x` and `y` range from 0.0 to 1.0. Other values
@@ -2053,7 +2970,9 @@ impl Client {
     /// Sends the close messages of the iPhone remote of iOS 27.3.1, with no
     /// wait between them: `TVRCSessionStop`; one `_interest` event that
     /// removes each of the registrations `SupportedActions`,
-    /// `NowPlayingInfo`, `SiriStatus` and `_iMC`; `_tiStop` when the newest
+    /// `NowPlayingInfo`, `SiriStatus` and `_iMC`; one that removes each of
+    /// the text registrations `_tiStarted`, `_tiStopped` and `_tiC`, when
+    /// the connect queued them; `_tiStop` when the newest
     /// `_tiStart` that finished got an answer without an error in time; and
     /// `_touchStop` when the connect got a touch id. Then it waits for their
     /// answers, at most 2 s, sends `_sessionStop` and waits for its answer.
@@ -2238,7 +3157,7 @@ fn deadline_after(limit: Duration) -> tokio::time::Instant {
 }
 
 /// Logs each optional connect request that failed, with its message ID.
-fn log_failed(results: &[(&str, Result<Bytes, Error>)]) {
+fn log_failed<T>(results: &[(&str, Result<T, Error>)]) {
     for (id, result) in results {
         if let Err(err) = result {
             tracing::debug!(%err, "{id} failed");
@@ -2302,8 +3221,11 @@ async fn run_session<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // Waiting requests fail at once.
-    let mut guard = CloseGuard::new(link, || shared.outbox().pending.clear());
+    // Waiting requests fail at once. The text state can hold a password.
+    let mut guard = CloseGuard::new(link, || {
+        shared.outbox().pending.clear();
+        shared.close_text();
+    });
     // Swapped with the outbox buffer, so both keep their capacity.
     let mut batch = Vec::new();
     let result: Result<(), Error> = async {
@@ -2431,6 +3353,11 @@ fn dispatch(
                     Event::MediaControl(flags) => shared
                         .media_controls
                         .store(MEDIA_KNOWN | u64::from(flags.0), Ordering::Relaxed),
+                    // The state is set before the event is sent, so a read
+                    // after the event sees it.
+                    Event::TextInputStarted | Event::TextInputStopped | Event::TextInputChanged => {
+                        shared.text_event(event, &msg);
+                    }
                     _ => {}
                 }
                 let _ = events.send(event);
@@ -2441,15 +3368,13 @@ fn dispatch(
         }
         Some(MessageType::Response) | None => {
             let Some(xid) = msg.xid() else { return };
-            let reply = {
-                let mut out = shared.outbox();
-                out.pending
-                    .iter()
-                    .position(|(x, _)| *x == xid)
-                    .map(|i| out.pending.swap_remove(i).1)
-            };
-            if let Some(reply) = reply {
-                let _ = reply.send(msg.error().map_or(Ok(payload), Err));
+            let (reply, unreadable, text_start) = shared.outbox().answered(xid, &msg);
+            // After the outbox lock is released: the text state is locked first.
+            if text_start {
+                shared.text_start_answered(xid, &msg);
+            } else if let Some(reply) = reply {
+                let error = msg.error().or(unreadable);
+                let _ = reply.send(error.map_or(Ok(payload), Err));
             } else {
                 tracing::debug!(xid, "response without request");
             }
@@ -3002,6 +3927,227 @@ mod tests {
             assert_eq!(state(&shared), expected, "{id} {code}");
             assert_eq!(rx.try_recv().unwrap(), Event::SystemStatus(expected));
         }
+    }
+
+    /// A field with `before` and `after` as the text on each side of the
+    /// cursor.
+    fn field(before: &str, after: &str) -> TextField {
+        TextField {
+            text_before: before.into(),
+            text_after: after.into(),
+            title: None,
+            secure: None,
+        }
+    }
+
+    #[test]
+    fn next_revision_joins_epoch_and_count() {
+        // The first low half is 1, and each take gives one more.
+        let counter = AtomicU32::new(0);
+        assert_eq!(next_revision(7, &counter), (7 << 32) | 1);
+        assert_eq!(next_revision(7, &counter), (7 << 32) | 2);
+        assert_eq!(next_revision(7, &counter), (7 << 32) | 3);
+        assert_eq!(counter.load(Ordering::Relaxed), 3);
+        // After the largest count, the low half is 0.
+        let counter = AtomicU32::new(u32::MAX);
+        assert_eq!(next_revision(7, &counter), 7 << 32);
+        assert_eq!(next_revision(7, &counter), (7 << 32) | 1);
+        // The high half is the epoch that was passed.
+        let counter = AtomicU32::new(4);
+        assert_eq!(next_revision(0x1234_5678, &counter) >> 32, 0x1234_5678);
+        // An epoch with the top bit set gives a negative value with the
+        // same bits.
+        let counter = AtomicU32::new(0);
+        let revision = next_revision(0x8000_0001, &counter);
+        assert!(revision < 0, "{revision}");
+        assert_eq!(revision.cast_unsigned(), 0x8000_0001_0000_0001);
+    }
+
+    #[test]
+    fn revision_epoch_is_set_once() {
+        let epoch = revision_epoch();
+        assert_ne!(epoch, 0);
+        assert_eq!(revision_epoch(), epoch);
+    }
+
+    #[test]
+    fn removes_last_graphemes() {
+        let removed = |text: &str, count| {
+            let mut text = text.to_owned();
+            remove_last_graphemes(&mut text, count);
+            text
+        };
+        assert_eq!(removed("abc", 0), "abc");
+        assert_eq!(removed("abc", 1), "ab");
+        assert_eq!(removed("abc", 2), "a");
+        assert_eq!(removed("abc", 3), "");
+        // A count above the number of clusters.
+        assert_eq!(removed("abc", 4), "");
+        assert_eq!(removed("abc", u32::MAX), "");
+        assert_eq!(removed("", 0), "");
+        assert_eq!(removed("", 1), "");
+        // Each of these is one cluster: "e" with U+0301, a flag of two
+        // regional indicators, an emoji with a skin tone and a ZWJ family
+        // emoji.
+        for cluster in [
+            "e\u{301}",
+            "\u{1F1F8}\u{1F1EA}",
+            "\u{1F44D}\u{1F3FD}",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+        ] {
+            assert_eq!(removed(&format!("a{cluster}"), 1), "a", "{cluster:?}");
+            assert_eq!(removed(&format!("a{cluster}b"), 2), "a", "{cluster:?}");
+        }
+        // A combining mark after an ASCII letter at the end of the text.
+        assert_eq!(removed("abn\u{303}", 1), "ab");
+    }
+
+    #[test]
+    fn remove_last_graphemes_allocations() {
+        let mut text = String::from("abc e\u{301}\u{1F1F8}\u{1F1EA}\u{1F44D}\u{1F3FD}");
+        let before = text.len();
+        let info = allocation_counter::measure(|| remove_last_graphemes(&mut text, 2));
+        assert_eq!(info.count_total, 0, "{info:?}");
+        assert_eq!(text, "abc e\u{301}");
+        assert!(text.len() < before);
+    }
+
+    #[test]
+    fn kept_text_is_bounded() {
+        // At the limit.
+        check_kept_len(6, 4, 10).unwrap();
+        check_kept_len(0, 10, 10).unwrap();
+        // Over the limit: the error has the length that the text would have.
+        let err = check_kept_len(6, 5, 10).unwrap_err();
+        assert!(err.is_too_large(), "{err}");
+        assert!(
+            matches!(
+                err,
+                Error::Companion(ratv_companion::Error::FrameTooLarge(11))
+            ),
+            "{err}"
+        );
+        let err = check_kept_len(usize::MAX, 1, 10).unwrap_err();
+        assert!(err.is_too_large(), "{err}");
+    }
+
+    #[test]
+    fn change_over_the_bound_queues_nothing() {
+        let shared = Shared::default();
+        let mut kept = Kept::Field(KeptField {
+            field: field("abcd", "ef"),
+            uuid: [0x5A; 16],
+        });
+        let texts = |kept: &Kept| match kept {
+            Kept::Field(kept) => (
+                kept.field.text_before.clone(),
+                kept.field.text_after.clone(),
+            ),
+            _ => panic!("no kept field"),
+        };
+        let queue = |event: &TextInputCommand<'_>| shared.outbox().push(event, 1, false).map(drop);
+        let queued = || shared.outbox().buf.len();
+
+        // One byte over the limit: nothing queued, the kept field stays.
+        let err = change_kept_text(&mut kept, TextChange::Append("ghijk"), 10, queue).unwrap_err();
+        assert!(err.is_too_large(), "{err}");
+        assert!(
+            matches!(
+                err,
+                Error::Companion(ratv_companion::Error::FrameTooLarge(11))
+            ),
+            "{err}"
+        );
+        assert_eq!(queued(), 0);
+        assert_eq!(texts(&kept), ("abcd".to_owned(), "ef".to_owned()));
+
+        // At the limit: one event queued, and the kept field has the text.
+        change_kept_text(&mut kept, TextChange::Append("ghij"), 10, queue).unwrap();
+        let event = queued_message(&shared, 0);
+        assert_eq!(event.id(), Some("_tiC"));
+        assert_eq!(texts(&kept), ("abcdghij".to_owned(), "ef".to_owned()));
+    }
+
+    #[test]
+    fn text_change_with_nothing_to_send() {
+        let empty = field("", "");
+        let cursor_at_start = field("", "cd");
+        let held = field("ab", "cd");
+        // Nothing to send: no count and no text.
+        assert_eq!(TextChange::Append("").planned(&held), None);
+        assert_eq!(TextChange::Clear.planned(&empty), None);
+        assert_eq!(TextChange::Set("").planned(&empty), None);
+        assert_eq!(TextChange::Delete(0).planned(&held), None);
+        assert_eq!(TextChange::Delete(1).planned(&cursor_at_start), None);
+        // One event.
+        assert_eq!(TextChange::Append("d").planned(&held), Some((0, "d")));
+        assert_eq!(TextChange::Set("x").planned(&empty), Some((0, "x")));
+        // The count covers the text on both sides of the cursor.
+        assert_eq!(TextChange::Set("x").planned(&held), Some((4, "x")));
+        assert_eq!(TextChange::Set("").planned(&held), Some((4, "")));
+        assert_eq!(TextChange::Clear.planned(&cursor_at_start), Some((2, "")));
+        // In UTF-16 code units: an emoji outside the BMP has two.
+        let emoji = field("a\u{1F600}", "e\u{301}");
+        assert_eq!(TextChange::Clear.planned(&emoji), Some((5, "")));
+        // As given, also above the length.
+        assert_eq!(TextChange::Delete(10).planned(&held), Some((10, "")));
+    }
+
+    #[test]
+    fn text_change_is_applied_to_kept_field() {
+        let changed = |change: TextChange<'_>| {
+            let mut field = field("ab", "cd");
+            change.apply(&mut field);
+            (field.text_before, field.text_after)
+        };
+        let texts = |before: &str, after: &str| (before.to_owned(), after.to_owned());
+        assert_eq!(changed(TextChange::Append("x")), texts("abx", "cd"));
+        assert_eq!(changed(TextChange::Set("x")), texts("x", ""));
+        assert_eq!(changed(TextChange::Clear), texts("", ""));
+        assert_eq!(changed(TextChange::Delete(1)), texts("a", "cd"));
+        assert_eq!(changed(TextChange::Delete(9)), texts("", "cd"));
+    }
+
+    #[test]
+    fn text_field_debug_shows_lengths_only() {
+        let field = TextField {
+            text_before: "typed secret".into(),
+            text_after: String::new(),
+            title: Some("Search".into()),
+            secure: Some(true),
+        };
+        assert_eq!(
+            format!("{field:?}"),
+            "TextField { text_before_len: 12, text_after_len: 0, title_len: Some(6), \
+             secure: Some(true) }"
+        );
+    }
+
+    #[test]
+    fn text_state_debug_shows_only_whether_a_field_is_kept() {
+        let shared = Shared::default();
+        let text = format!("{shared:?}");
+        assert!(text.contains("TextState { field: false, .. }"), "{text}");
+        shared.text().kept = Kept::Field(KeptField {
+            field: TextField {
+                text_before: "typed secret".into(),
+                text_after: "after it".into(),
+                title: Some("Search".into()),
+                secure: Some(true),
+            },
+            uuid: [0x5A; 16],
+        });
+        let text = format!("{shared:?}");
+        assert!(text.contains("TextState { field: true, .. }"), "{text}");
+        for hidden in ["typed secret", "after it", "Search"] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+        // The task ended: the state is gone.
+        shared.close_text();
+        let text = format!("{shared:?}");
+        assert!(text.contains("TextState { field: false, .. }"), "{text}");
+        assert!(matches!(shared.text().kept, Kept::None));
+        assert!(shared.text().closed);
     }
 
     #[test]

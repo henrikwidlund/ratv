@@ -9,7 +9,9 @@
 //! `left`, `right`, `select`, `menu`, `home`, `top_menu`, `guide`, `control_center`, `play`,
 //! `pause`, `toggle`, `next`, `previous`, `stop`, `on`, `off`, `power` (print the power state),
 //! `seek=<s>`, `skip=<s>`, `volume=<0..1>`, `launch=<bundle id>`, `artwork=<file>`, `watch`,
-//! `text` (print the focused text field), `text=<text>`, `append=<text>`, `clear_text`,
+//! `text` (print the text of the focused text field), `text_field` (print its text before and
+//! after the cursor, its title and its secure flag), `text=<text>`, `append=<text>`,
+//! `delete=<count>` (delete characters before the cursor), `clear_text`,
 //! `swipe_up`, `swipe_down`, `swipe_left`, `swipe_right`, `progress`,
 //! `volume` (print volume and mute), `watch_volume`, `mute`, `unmute`, `page_up`, `page_down`,
 //! `mute_key`, `power_key`, `screensaver`, `siri`, `tap`,
@@ -163,6 +165,13 @@ async fn run(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std::error::Erro
         (None, "mute") => tv.set_muted(true).await?,
         (None, "unmute") => tv.set_muted(false).await?,
         (None, "text") => println!("{:?}", tv.text().await?),
+        (None, "text_field") => match tv.text_field().await? {
+            Some(field) => println!(
+                "before {:?}, after {:?}, title {:?}, secure {:?}",
+                field.text_before, field.text_after, field.title, field.secure
+            ),
+            None => println!("None"),
+        },
         (None, "clear_text") => tv.clear_text().await?,
         (None, _) => run_value(tv, command).await?,
     }
@@ -325,6 +334,8 @@ async fn run_input_value(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std:
         tv.set_text(v).await?;
     } else if let Some(v) = value("append=") {
         tv.append_text(v).await?;
+    } else if let Some(v) = value("delete=") {
+        tv.delete_text(v.parse()?).await?;
     } else if let Some(v) = value("launch=") {
         tv.launch_app(v).await?;
     } else if let Some(path) = value("artwork=") {

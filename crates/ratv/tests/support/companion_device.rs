@@ -176,14 +176,14 @@ struct Log {
     /// connect. `Answer::Accept` and `Answer::Held` use `text_data` and
     /// `no_text_field` as they are when the request comes.
     text_start: Answer,
-    /// Answers `_sessionStart` with the no-handler error.
-    fail_session_start: bool,
+    /// How the device answers `_sessionStart`.
+    session_start: SessionStartAnswer,
     /// With `fail_system_info`: the error answer to `_systemInfo` is sent
     /// only after the device answered `_tiStart`, also when that answer was
     /// held. No error answer is sent while `_tiStart` has no answer.
     late_system_info_error: bool,
     /// Answers none of `TVRCSessionStop`, `_tiStop`, `_touchStop` and
-    /// `_sessionStop`, also not the `_tiStop` before a text call.
+    /// `_sessionStop`.
     silent_close: bool,
     /// Closes the connection when it gets `TVRCSessionStop`, without an
     /// answer. This close of the device is not counted in `closes`.
@@ -198,17 +198,56 @@ struct Log {
     /// Requests that the device sends at once, in this order, on an open
     /// session. Taken when sent.
     device_requests: Vec<DeviceRequest>,
+    /// Focused text field of the device. All sessions share it.
+    text_field: DeviceText,
+    /// Text operation of each `_tiC` event of the client, in the order read.
+    text_operations: Vec<TextOperation>,
+    /// Answers to `_tiStart` by request number: the entry `(2, answer)` is
+    /// the answer to the second `_tiStart` of each session. A request
+    /// without an entry gets the answer of `text_start`.
+    text_start_answers: Vec<(usize, TextStart)>,
+    /// Number of `_tiStart` requests, of all sessions.
+    text_starts: usize,
+    /// Number of `_tiStop` requests, of all sessions.
+    text_stops: usize,
+    /// Text events that the device sends at once, in this order. The open
+    /// session that sees them first takes them all. It sends each event
+    /// whose name it registered and has not removed, see
+    /// [`Seen::registered`], and drops the others.
+    text_events: Vec<TextEvent>,
+    /// `_i` of each text event that the device sent, in the order sent.
+    sent_text_events: Vec<&'static str>,
+    /// After each `_tiC` event of the client, the device sends a `_tiC`
+    /// event with its text field and the session UUID of that event, if the
+    /// session registered `_tiC`.
+    echo_text_changes: bool,
 }
 
 /// Names that an `_interest` event of the client can have, see [`interest`].
-const REGISTERED_EVENTS: [&str; 6] = [
+const REGISTERED_EVENTS: [&str; 9] = [
     "_iMC",
     "SiriStatus",
     "TVSystemStatus",
     "SystemStatus",
     "SupportedActions",
     "NowPlayingInfo",
+    "_tiStarted",
+    "_tiStopped",
+    "_tiC",
 ];
+
+/// Names of the text events of the device.
+const TEXT_EVENTS: [&str; 3] = ["_tiStarted", "_tiStopped", "_tiC"];
+
+/// Session UUID in the payloads that the device builds from its text field.
+const TEXT_SESSION_UUID: [u8; 16] = [7; 16];
+
+/// `flags` in `tiTraits` of a `_tiD` archive for a field that is not secure,
+/// as tvOS 27.3 sends them for a search field.
+const TEXT_FLAGS: i64 = 0x5480_4a86;
+
+/// Bit of the secure flag in `flags` when `version` of `tiTraits` is 2.
+const TEXT_SECURE_FLAG: i64 = 0x0100_0000;
 
 /// `_i` in the content of the answer to `_touchStart`: the touch id.
 const TOUCH_ID: i64 = 0x2A51;
@@ -239,6 +278,26 @@ impl Seen {
     /// [`Received::label`] of each message, in the order read.
     fn labels(&self) -> Vec<String> {
         self.messages.iter().map(Received::label).collect()
+    }
+
+    /// Whether the session `connection` registered the event `name` with
+    /// `_interest` and has not removed it.
+    fn registered(&self, connection: usize, name: &str) -> bool {
+        let has = |names: Option<&[String]>| names.is_some_and(|n| n.iter().any(|n| n == name));
+        self.messages
+            .iter()
+            .rev()
+            .filter(|m| m.connection == connection)
+            .find_map(|m| {
+                if has(m.register.as_deref()) {
+                    Some(true)
+                } else if has(m.deregister.as_deref()) {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(false)
     }
 }
 
@@ -316,10 +375,28 @@ enum TouchStartAnswer {
     Held,
 }
 
+/// Answer of the fake device to `_sessionStart`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum SessionStartAnswer {
+    /// `_sid` 77 in the content.
+    #[default]
+    Id,
+    /// An empty content.
+    NoId,
+    /// The answer with the id is held until the test releases it, see
+    /// [`Log::release`].
+    Held,
+    /// The no-handler error.
+    Error,
+}
+
 /// An answer that the fake device can hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code, reason = "each test file uses only some of these")]
 enum Held {
+    /// The answer to `_sessionStart`.
+    Session,
     /// The answer to `TVRCSessionStart`.
     TvRemote,
     /// The answer to `_touchStart`.
@@ -352,10 +429,11 @@ impl Log {
         self.released.push(which);
     }
 
-    /// Whether a device request waits, or a released answer is held for
-    /// the session `connection`.
+    /// Whether a device request or a text event waits, or a released answer
+    /// is held for the session `connection`.
     fn has_work(&self, connection: usize) -> bool {
         !self.device_requests.is_empty()
+            || !self.text_events.is_empty()
             || self.released.iter().any(|w| {
                 self.held
                     .iter()
@@ -449,34 +527,344 @@ fn siri_audio(msg: &Message<'_>) -> (String, f64) {
     (sizes.join("+"), level)
 }
 
-/// `_tiD` archive of a focused text field, shaped like the one tvOS sends.
-fn text_field_archive(text: &str) -> Vec<u8> {
-    use ratv_codec::bplist::Value;
-    Value::Dict(vec![
-        (
-            "$top".into(),
-            Value::Dict(vec![
-                ("sessionUUID".into(), Value::Uid(1)),
-                ("documentState".into(), Value::Uid(2)),
-            ]),
-        ),
-        (
-            "$objects".into(),
-            Value::Array(vec![
-                Value::from("$null"),
-                Value::from(&[7u8; 16][..]),
-                Value::Dict(vec![("docSt".into(), Value::Uid(3))]),
-                Value::Dict(vec![("contextBeforeInput".into(), Value::Uid(4))]),
-                Value::from(text),
-            ]),
-        ),
-    ])
-    .encode()
+/// Focused text field of the fake device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeviceText {
+    /// Text before the cursor.
+    before: String,
+    /// Text after the cursor.
+    after: String,
+    /// `title` in the document traits.
+    title: String,
+    /// Secure flag in the document traits: true for a password field.
+    secure: bool,
 }
 
-/// Applies an archived `RTITextOperations` from `_tiC` to `text`.
-fn apply_text_operation(data: &[u8], text: &mut String) {
+impl Default for DeviceText {
+    fn default() -> Self {
+        Self {
+            before: "hel".into(),
+            after: String::new(),
+            title: "Search".into(),
+            secure: false,
+        }
+    }
+}
+
+/// A text in the document state of a [`DevicePayload`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum Text {
+    /// The key is left out.
+    Missing,
+    /// `$null`.
+    Null,
+    /// The text.
+    Set(String),
+}
+
+/// `_tiD` of a [`DevicePayload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum PayloadData {
+    /// No `_tiD`.
+    Missing,
+    /// Bytes that are not a binary plist.
+    NotPlist,
+    /// The archive with the parts of the payload.
+    Archive,
+}
+
+/// Document state in the archive of a [`DevicePayload`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeviceDocument {
+    /// `contextBeforeInput`.
+    before: Text,
+    /// `contextAfterInput`.
+    after: Text,
+}
+
+/// Document traits in the archive of a [`DevicePayload`]. `None` leaves a
+/// key out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeviceTraits {
+    /// `prompt`.
+    prompt: Option<String>,
+    /// `title`.
+    title: Option<String>,
+    /// The secure flag: `tiTraits` with `version` 2 and with
+    /// [`TEXT_SECURE_FLAG`] in `flags`. `None` leaves `tiTraits` out.
+    secure: Option<bool>,
+}
+
+/// `_tiV` and `_tiD` of a `_tiStart` answer or of a text event of the fake
+/// device, as a test chooses them. [`DevicePayload::of`] gives every part;
+/// a test changes the fields that it needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DevicePayload {
+    /// `_tiV`. `None` leaves it out.
+    version: Option<i64>,
+    /// `_tiD`. The three fields below are used only with
+    /// [`PayloadData::Archive`].
+    data: PayloadData,
+    /// `sessionUUID`, of any length. `None` leaves it out.
+    uuid: Option<Vec<u8>>,
+    /// `documentState`. `None` leaves it out.
+    document: Option<DeviceDocument>,
+    /// `documentTraits`. `None` leaves it out.
+    traits: Option<DeviceTraits>,
+}
+
+#[allow(dead_code, reason = "each test file uses only some of these")]
+impl DevicePayload {
+    /// No `_tiV` and no `_tiD`.
+    const EMPTY: Self = Self {
+        version: None,
+        data: PayloadData::Missing,
+        uuid: None,
+        document: None,
+        traits: None,
+    };
+
+    /// The payload of `field` with every part: `_tiV` 1,
+    /// [`TEXT_SESSION_UUID`], both texts, the title as `title` and the
+    /// secure flag.
+    fn of(field: &DeviceText) -> Self {
+        Self {
+            version: Some(1),
+            data: PayloadData::Archive,
+            uuid: Some(TEXT_SESSION_UUID.to_vec()),
+            document: Some(DeviceDocument {
+                before: Text::Set(field.before.clone()),
+                after: Text::Set(field.after.clone()),
+            }),
+            traits: Some(DeviceTraits {
+                prompt: None,
+                title: Some(field.title.clone()),
+                secure: Some(field.secure),
+            }),
+        }
+    }
+
+    /// The `_tiD` archive with the parts of the payload, in the form that
+    /// tvOS sends.
+    fn archive(&self) -> Vec<u8> {
+        use ratv_codec::bplist::Value as P;
+        let mut objects = vec![P::from("$null")];
+        let mut top = Vec::new();
+        if let Some(uuid) = &self.uuid {
+            let uuid = archive_object(&mut objects, P::from(uuid.as_slice()));
+            top.push(("sessionUUID".into(), uuid));
+        }
+        if let Some(document) = &self.document {
+            let mut texts = Vec::new();
+            for (key, text) in [
+                ("contextBeforeInput", &document.before),
+                ("contextAfterInput", &document.after),
+            ] {
+                let text = match text {
+                    Text::Missing => continue,
+                    Text::Null => P::Uid(0),
+                    Text::Set(text) => archive_object(&mut objects, P::from(text.as_str())),
+                };
+                texts.push((key.into(), text));
+            }
+            let texts = archive_object(&mut objects, P::Dict(texts));
+            let state = P::Dict(vec![("docSt".into(), texts)]);
+            let state = archive_object(&mut objects, state);
+            top.push(("documentState".into(), state));
+        }
+        if let Some(traits) = &self.traits {
+            let mut dict = Vec::new();
+            for (key, text) in [("prompt", &traits.prompt), ("title", &traits.title)] {
+                if let Some(text) = text {
+                    let text = archive_object(&mut objects, P::from(text.as_str()));
+                    dict.push((key.into(), text));
+                }
+            }
+            if let Some(secure) = traits.secure {
+                let flags = TEXT_FLAGS | if secure { TEXT_SECURE_FLAG } else { 0 };
+                let ti = P::Dict(vec![
+                    ("version".into(), P::from(2)),
+                    ("flags".into(), P::from(flags)),
+                ]);
+                dict.push(("tiTraits".into(), archive_object(&mut objects, ti)));
+            }
+            let traits = archive_object(&mut objects, P::Dict(dict));
+            top.push(("documentTraits".into(), traits));
+        }
+        P::Dict(vec![
+            ("$top".into(), P::Dict(top)),
+            ("$objects".into(), P::Array(objects)),
+        ])
+        .encode()
+    }
+
+    /// Writes the content of a message with this payload.
+    fn content(&self, e: &mut Encoder<'_>) {
+        let data = match self.data {
+            PayloadData::Missing => None,
+            PayloadData::NotPlist => Some(b"not a plist".to_vec()),
+            PayloadData::Archive => Some(self.archive()),
+        };
+        let len = usize::from(self.version.is_some()) + usize::from(data.is_some());
+        e.dict(len, |e| {
+            if let Some(version) = self.version {
+                e.str("_tiV").int(version);
+            }
+            if let Some(data) = &data {
+                e.str("_tiD").data(data);
+            }
+        });
+    }
+}
+
+/// Adds `value` to the objects of a keyed archive. Returns the reference to
+/// it.
+fn archive_object<'a>(
+    objects: &mut Vec<ratv_codec::bplist::Value<'a>>,
+    value: ratv_codec::bplist::Value<'a>,
+) -> ratv_codec::bplist::Value<'a> {
+    objects.push(value);
+    ratv_codec::bplist::Value::Uid(u64::try_from(objects.len()).unwrap() - 1)
+}
+
+/// Session UUID of a `_tiD` archive, if it has one of 16 bytes.
+fn archive_uuid(data: &[u8]) -> Option<[u8; 16]> {
+    use ratv_codec::bplist;
+    let archive = bplist::decode(data).ok()?;
+    let objects = archive.get("$objects")?.as_array()?;
+    let uuid = bplist::resolve(objects, archive.get("$top")?.get("sessionUUID")?)?;
+    uuid.as_bytes()?.try_into().ok()
+}
+
+/// A text event of the device with `payload` as its content.
+fn text_event(id: &str, payload: &DevicePayload) -> Vec<u8> {
+    let mut ev = Vec::new();
+    Encoder::new(&mut ev).dict(4, |e| {
+        e.str("_i").str(id);
+        e.str("_x").int(7);
+        e.str("_t").int(MessageType::Event as i64);
+        e.str("_c");
+        payload.content(e);
+    });
+    ev
+}
+
+/// A text event that the fake device sends on its own, see
+/// [`Log::text_events`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextEvent {
+    /// `_i`: a name from [`TEXT_EVENTS`].
+    id: &'static str,
+    /// The content.
+    payload: DevicePayload,
+}
+
+/// Answer of the fake device to one `_tiStart`, see
+/// [`Log::text_start_answers`].
+///
+/// An answer without an error that the device sends counts as in time,
+/// unless `late` is set. The device does not know the limit of the client,
+/// so a test sets `late` when the answer comes after that limit. The device
+/// fails the test when a `_tiStart` comes after one that it answered in
+/// time without an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum TextStart {
+    /// The answer with this payload.
+    Payload(DevicePayload),
+    /// The no-handler error.
+    Error,
+    /// The answer with this payload, sent `delay` after the request.
+    Delayed {
+        payload: DevicePayload,
+        delay: Duration,
+        late: bool,
+    },
+    /// The answer with this payload, held until the test releases it with
+    /// [`Held::Text`], see [`Log::release`].
+    Held { payload: DevicePayload, late: bool },
+    /// No answer.
+    Silent,
+}
+
+/// The text operation of a `_tiC` event of the client. `None` if the
+/// archive does not have the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextOperation {
+    /// `deletionCount`.
+    delete: Option<i64>,
+    /// `insertionText`.
+    insert: Option<String>,
+    /// `sourceRevision`.
+    revision: Option<i64>,
+    /// `isExplicitAutoFillInvocation`.
+    explicit_autofill: Option<bool>,
+    /// `isAutoFillTextOperation`.
+    autofill: Option<bool>,
+}
+
+/// Text input state of one session of the fake device.
+#[derive(Default)]
+struct TextState {
+    /// Session UUID of the last payload that the device sent with one of
+    /// 16 bytes.
+    uuid: Option<[u8; 16]>,
+    /// Number of `_tiStart` requests.
+    starts: usize,
+    /// `_x` of each `_tiStart` whose answer is not sent yet and counts as in
+    /// time and without an error.
+    in_time: Vec<u32>,
+    /// The device sent an answer to `_tiStart` in time and without an error.
+    started: bool,
+    /// The device read `TVRCSessionStop`: the client closes the session.
+    closing: bool,
+    /// Answers to `_tiStart` that the device sends at these times.
+    delayed: Vec<(tokio::time::Instant, Vec<u8>)>,
+}
+
+impl TextState {
+    /// Notes a `_tiStart` answer or a text event that the device sent.
+    fn sent(&mut self, message: &[u8]) {
+        let msg = Message::decode(message).unwrap();
+        if msg.kind() == Some(MessageType::Response)
+            && let Some(xid) = msg.xid()
+            && let Some(at) = self.in_time.iter().position(|x| *x == xid)
+        {
+            self.in_time.swap_remove(at);
+            self.started = true;
+        }
+        let data = msg.field("_tiD").and_then(Value::as_bytes);
+        if let Some(uuid) = data.and_then(archive_uuid) {
+            self.uuid = Some(uuid);
+        }
+    }
+
+    /// Time of the first answer in `delayed`, if any.
+    fn next_delayed(&self) -> Option<tokio::time::Instant> {
+        self.delayed.iter().map(|(at, _)| *at).min()
+    }
+
+    /// Takes the answers in `delayed` whose time has come.
+    fn take_delayed(&mut self) -> Vec<Vec<u8>> {
+        let now = tokio::time::Instant::now();
+        let due = self.delayed.extract_if(.., |(at, _)| *at <= now);
+        due.map(|(_, answer)| answer).collect()
+    }
+}
+
+/// Checks the archived `RTITextOperations` object of a `_tiC` event and
+/// applies it to [`Log::text_field`]. `deletionCount` counts grapheme
+/// clusters before the cursor; a count above their number deletes all of
+/// them. Records the operation in [`Log::text_operations`].
+///
+/// Fails the test when the archive has `inputSourceState` or
+/// `textToAssert`, and when `targetSessionUUID` is not `uuid`, the session
+/// UUID of the last payload that the device sent with one of 16 bytes.
+fn apply_text_operation(data: &[u8], uuid: Option<[u8; 16]>, log: &Watched<Log>) {
     use ratv_codec::bplist::{self, Value};
+    use unicode_segmentation::UnicodeSegmentation;
     let v = bplist::decode(data).unwrap();
     let objects = v.get("$objects").and_then(Value::as_array).unwrap();
     let object = |v: &Value<'_>| -> Value<'static> {
@@ -489,15 +877,36 @@ fn apply_text_operation(data: &[u8], text: &mut String) {
     let target = object(ops.get("targetSessionUUID").unwrap());
     assert_eq!(
         target.get("NS.uuidbytes").and_then(Value::as_bytes),
-        Some(&[7u8; 16][..])
+        uuid.as_ref().map(<[u8; 16]>::as_slice),
+        "targetSessionUUID"
     );
-    if ops.get("textToAssert").is_some() {
-        text.clear();
-    }
+    assert!(ops.get("inputSourceState").is_none(), "inputSourceState");
+    assert!(ops.get("textToAssert").is_none(), "textToAssert");
     let output = object(ops.get("keyboardOutput").unwrap());
-    if let Some(insert) = output.get("insertionText") {
-        text.push_str(object(insert).as_str().unwrap());
+    let insert = output.get("insertionText");
+    let operation = TextOperation {
+        delete: output.get("deletionCount").and_then(Value::as_i64),
+        insert: insert.map(|text| object(text).as_str().unwrap().to_owned()),
+        revision: ops.get("sourceRevision").and_then(Value::as_i64),
+        explicit_autofill: ops
+            .get("isExplicitAutoFillInvocation")
+            .and_then(Value::as_bool),
+        autofill: ops.get("isAutoFillTextOperation").and_then(Value::as_bool),
+    };
+    let count = usize::try_from(operation.delete.unwrap_or(0)).unwrap();
+    // No check fails from here on, so the lock is not poisoned.
+    let mut log = log.lock().unwrap();
+    let field = &mut log.text_field;
+    let graphemes = field.before.grapheme_indices(true).rev();
+    let kept = graphemes
+        .take(count)
+        .last()
+        .map_or(field.before.len(), |(at, _)| at);
+    field.before.truncate(kept);
+    if let Some(text) = &operation.insert {
+        field.before.push_str(text);
     }
+    log.text_operations.push(operation);
 }
 
 /// The next frame. `None` at the end of the stream, or after a read error
@@ -815,8 +1224,9 @@ fn empty(e: &mut Encoder<'_>) {
 
 /// Fake device side of a session: pair-verify, then answers requests. Notes
 /// each message of the client in [`Log::seen`], and sends
-/// [`Log::device_requests`] and released held answers when the test asks for
-/// them. Counts the close of the client in [`Log::closes`].
+/// [`Log::device_requests`], [`Log::text_events`] and released held answers
+/// when the test asks for them. Counts the close of the client in
+/// [`Log::closes`].
 #[allow(clippy::too_many_lines)]
 async fn device_session(mut s: impl DeviceIo, controller: PairedController, log: Arc<Watched<Log>>) {
     let mut conn = Connection::new();
@@ -833,8 +1243,8 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
 
     // A real device ends the session when another app is launched.
     let mut session_gone = false;
-    // Focused text field on the device.
-    let mut text = String::from("hel");
+    // Text input state of the session.
+    let mut text = TextState::default();
     // tvOS 26 ignores `Fetch*` requests until a TV Remote session is started.
     let mut tv_remote = false;
     // `_x` of a `_siriStart` that is answered when the Siri key up arrives.
@@ -847,19 +1257,31 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
     let mut asked = Vec::new();
     let mut device_closed = false;
     loop {
+        let delayed = text.next_delayed();
+        let delayed_due = async {
+            if let Some(at) = delayed {
+                tokio::time::sleep_until(at).await;
+            }
+        };
         let next = tokio::select! {
             frame = read_frame(&mut s, &mut conn) => Some(frame),
             // No limit: the fake waits for the client or for the test.
             () = log.until(|l| l.has_work(connection)) => None,
+            () = delayed_due, if delayed.is_some() => None,
         };
         let Some(frame) = next else {
-            let (requests, answers) = take_work(&log, connection);
+            let (requests, mut answers) = take_work(&log, connection);
             for request in requests {
                 let request = ask(&mut asked, request);
                 send(&mut s, &mut conn, FrameType::E_OPACK, &request).await;
             }
+            let delayed = text.take_delayed();
+            answers.extend(delayed.into_iter().map(|answer| (Held::Text, answer)));
             for (which, answer) in answers {
                 send(&mut s, &mut conn, FrameType::E_OPACK, &answer).await;
+                if which == Held::Text {
+                    text.sent(&answer);
+                }
                 text_answered |= which == Held::Text;
                 if which == Held::Text
                     && let Some(xid) = late_system_info.take()
@@ -867,6 +1289,11 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                     let error = no_handler_reply(xid);
                     send(&mut s, &mut conn, FrameType::E_OPACK, &error).await;
                 }
+            }
+            let events = std::mem::take(&mut log.lock().unwrap().text_events);
+            for TextEvent { id, payload } in events {
+                send_text_event(&mut s, &mut conn, &log, connection, &mut text, id, &payload)
+                    .await;
             }
             continue;
         };
@@ -906,6 +1333,13 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
         }
         if id == "FetchAttentionState" {
             log.lock().unwrap().attention_fetches += 1;
+        }
+        if id == "_tiStop" {
+            log.lock().unwrap().text_stops += 1;
+            assert!(text.closing, "_tiStop before the close");
+        }
+        if id == "TVRCSessionStop" {
+            text.closing = true;
         }
         let reply = match id.as_str() {
             "_interest" => interest(&log, &msg),
@@ -951,14 +1385,20 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                 drop(log);
                 None
             }
-            "_sessionStart" if log.lock().unwrap().fail_session_start => {
-                Some(no_handler_reply(xid))
-            }
-            "_sessionStart" => Some(response(xid, |e| {
-                e.dict(1, |e| {
-                    e.str("_sid").int(77);
+            "_sessionStart" => {
+                let with_id = response(xid, |e| {
+                    e.dict(1, |e| {
+                        e.str("_sid").int(77);
+                    });
                 });
-            })),
+                let answer = log.lock().unwrap().session_start;
+                match answer {
+                    SessionStartAnswer::Id => Some(with_id),
+                    SessionStartAnswer::NoId => Some(response(xid, empty)),
+                    SessionStartAnswer::Held => hold(&log, connection, Held::Session, with_id),
+                    SessionStartAnswer::Error => Some(no_handler_reply(xid)),
+                }
+            }
             "TVRCSessionStart" => {
                 assert_eq!(
                     msg.field("ProtocolVersionKey").and_then(Value::as_str),
@@ -1082,21 +1522,69 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
                 }
             }
             "_tiStart" => {
-                let answer = log.lock().unwrap().text_start;
+                text.starts += 1;
+                let (planned, answer) = {
+                    let mut log = log.lock().unwrap();
+                    log.text_starts += 1;
+                    let mut planned = log.text_start_answers.iter();
+                    let planned = planned
+                        .find(|(number, _)| *number == text.starts)
+                        .map(|(_, answer)| answer.clone());
+                    (planned, log.text_start)
+                };
+                assert!(!text.started, "_tiStart after an answered one");
+                let (answer, payload, delay, late) = match planned {
+                    None => (answer, None, Duration::ZERO, false),
+                    Some(TextStart::Payload(payload)) => {
+                        (Answer::Accept, Some(payload), Duration::ZERO, false)
+                    }
+                    Some(TextStart::Error) => (Answer::Refuse, None, Duration::ZERO, false),
+                    Some(TextStart::Delayed { payload, delay, late }) => {
+                        (Answer::Accept, Some(payload), delay, late)
+                    }
+                    Some(TextStart::Held { payload, late }) => {
+                        (Answer::Held, Some(payload), Duration::ZERO, late)
+                    }
+                    Some(TextStart::Silent) => (Answer::Silent, None, Duration::ZERO, false),
+                };
                 match answer {
-                    Answer::Accept => Some(text_start_reply(&log, xid, &text)),
                     Answer::Refuse => Some(no_handler_reply(xid)),
                     Answer::Silent => None,
-                    Answer::Held => {
-                        let reply = text_start_reply(&log, xid, &text);
-                        hold(&log, connection, Held::Text, reply)
+                    Answer::Accept | Answer::Held => {
+                        let reply = payload.map_or_else(
+                            || text_start_reply(&log, xid),
+                            |payload| response(xid, |e| payload.content(e)),
+                        );
+                        if !late {
+                            text.in_time.push(xid);
+                        }
+                        if answer == Answer::Held {
+                            hold(&log, connection, Held::Text, reply)
+                        } else if delay.is_zero() {
+                            Some(reply)
+                        } else {
+                            let at = tokio::time::Instant::now() + delay;
+                            text.delayed.push((at, reply));
+                            None
+                        }
                     }
                 }
             }
             "_tiC" => {
                 assert_eq!(int("_tiV"), Some(1));
                 let data = msg.field("_tiD").and_then(Value::as_bytes).unwrap();
-                apply_text_operation(data, &mut text);
+                apply_text_operation(data, text.uuid, &log);
+                let echo = {
+                    let log = log.lock().unwrap();
+                    log.echo_text_changes.then(|| DevicePayload {
+                        uuid: text.uuid.map(Vec::from),
+                        ..DevicePayload::of(&log.text_field)
+                    })
+                };
+                if let Some(echo) = echo {
+                    send_text_event(&mut s, &mut conn, &log, connection, &mut text, "_tiC", &echo)
+                        .await;
+                }
                 None
             }
             "_siriStart" | "_siriStop" => {
@@ -1199,6 +1687,9 @@ async fn device_session(mut s: impl DeviceIo, controller: PairedController, log:
         };
         if let Some(reply) = reply {
             send(&mut s, &mut conn, FrameType::E_OPACK, &reply).await;
+            if id == "_tiStart" {
+                text.sent(&reply);
+            }
             text_answered |= id == "_tiStart";
             if id == "_tiStart"
                 && let Some(xid) = late_system_info.take()
@@ -1302,21 +1793,48 @@ fn touch_start_reply(xid: u32) -> Vec<u8> {
     })
 }
 
-/// Answer to `_tiStart` from a device that knows the request.
-fn text_start_reply(log: &Watched<Log>, xid: u32, text: &str) -> Vec<u8> {
-    let (no_field, data) = {
+/// Answer to `_tiStart` from a device that knows the request: without a
+/// `_tiD` with [`Log::no_text_field`], else with [`Log::text_data`] as the
+/// `_tiD`, else the payload of [`Log::text_field`] with every part.
+fn text_start_reply(log: &Watched<Log>, xid: u32) -> Vec<u8> {
+    let (no_field, data, field) = {
         let log = log.lock().unwrap();
-        (log.no_text_field, log.text_data.clone())
+        let field = DevicePayload::of(&log.text_field);
+        (log.no_text_field, log.text_data.clone(), field)
     };
     if no_field {
         return response(xid, empty);
     }
-    let archive = data.unwrap_or_else(|| text_field_archive(text));
+    let Some(archive) = data else {
+        return response(xid, |e| field.content(e));
+    };
     response(xid, |e| {
         e.dict(1, |e| {
             e.str("_tiD").data(&archive);
         });
     })
+}
+
+/// Sends the text event `id` with `payload` on the session `connection`, if
+/// the session registered `id` and has not removed it. Notes a sent event in
+/// [`Log::sent_text_events`].
+async fn send_text_event(
+    s: &mut impl DeviceIo,
+    conn: &mut Connection,
+    log: &Watched<Log>,
+    connection: usize,
+    text: &mut TextState,
+    id: &'static str,
+    payload: &DevicePayload,
+) {
+    assert!(TEXT_EVENTS.contains(&id), "no text event: {id}");
+    if !log.lock().unwrap().seen.registered(connection, id) {
+        return;
+    }
+    let event = text_event(id, payload);
+    send(s, conn, FrameType::E_OPACK, &event).await;
+    text.sent(&event);
+    log.lock().unwrap().sent_text_events.push(id);
 }
 
 /// Checks an `_interest` event in the form of the iPhone remote: one name

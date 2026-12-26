@@ -150,6 +150,31 @@ First release, version 0.1.0.
   example with HDMI-CEC audio. Before, they showed 0.0.
 - The bit layout of the volume capability flags in the rustdoc of
   `ratv_mrp::proto::VolumeControlAvailabilityMessage` is fixed.
+- **BREAKING**: `text` on `AppleTv` and `companion::Client` returns the
+  whole text of the focused text field, before and after the cursor.
+  Before, it returned only the text before the cursor. The new
+  `text_field` gives both parts.
+- `text_field` on `AppleTv` and `companion::Client` returns the new
+  `TextField`: the text before and after the cursor, the title and the
+  secure flag of the focused text field. The new `delete_text(count)`
+  deletes characters before the cursor; it counts grapheme clusters, as
+  the Apple TV does. In the password dialog of Settings (tvOS 27.3), a
+  delete of an emoji or of a combined character removes only a part of
+  it. The new `Event::TextInputChanged` tells that the
+  focused text field changed. The text events carry no text.
+- New dependency `unicode-segmentation`, with the feature `companion`.
+- The Companion connect registers `_tiStarted`, `_tiStopped` and `_tiC`,
+  each with its own `_interest` event, right before `_tiStart`, and the
+  close removes them. So `Event::TextInputStarted` and
+  `Event::TextInputStopped` come on tvOS 27.3, which sends the text
+  events only after their registration.
+- The Companion text calls keep one text session for a connection. No
+  text call sends `_tiStop`, and a text call sends `_tiStart` only while
+  the session is not started. The library keeps the focused text field
+  from what the device sends, so `text` and `text_field` send no request.
+  Each change sends one `_tiC` event; `set_text` and `clear_text` send a
+  delete count with the length of the kept text, and no `textToAssert`.
+  The text calls can run at the same time.
 
 **Power and now playing**
 
@@ -316,9 +341,10 @@ First release, version 0.1.0.
 - An empty frame on an encrypted Companion connection is accepted.
 - The Companion connect sends its start messages in the order of the
   iPhone remote: `_systemInfo`, `_sessionStart`, `TVRCSessionStart`, then
-  each event registration next to its fetch. `_touchStart` and `_tiStart`
-  follow the `TVRCSessionStart` answer, an error answer, or the end of the
-  connect step limit. One limit holds for all start requests.
+  each event registration next to its fetch. `_touchStart`, the text
+  registrations and `_tiStart` follow the `TVRCSessionStart` answer, an
+  error answer, or the end of the connect step limit. One limit holds for
+  all start requests.
 - The Companion connect registers each event with its own `_interest`
   event, with one name. It registers `SiriStatus` too. It does not
   register `_siriEndpoint`, as the iPhone remote does not;
@@ -341,6 +367,15 @@ First release, version 0.1.0.
   without a wait. `_sessionStop` has no `_srvT` and has `_btHP` 0. The
   close messages are sent once for a connection, also when `close` is
   called twice.
+- The Companion close messages remove seven registrations: the four
+  above, then `_tiStarted`, `_tiStopped` and `_tiC`, right before the
+  place of `_tiStop`, when the connect queued their registration.
+- A `connect` future of `companion::Client` that is dropped after the
+  library read a valid `_sessionStart` answer (no error, with a session
+  id) within the connect step limit sends the close messages of the state
+  at the drop, so the device session ends. A `_sessionStart` answer that
+  the library reads after that limit makes `connect` fail with
+  `Error::Timeout`.
 
 **Errors**
 
@@ -431,6 +466,13 @@ First release, version 0.1.0.
   for the five touch phases: `Began` (1, was `Press`), `Moved` (2, new),
   `Stationary` (3, was `Hold`), `Ended` (4, was `Release`) and `Canceled`
   (5, was `Click`). The values on the wire are the same.
+- **BREAKING** (`ratv-companion`): `text_input::payload` and
+  `TextPayload` (with `TextDocument` and `TextTraits`) replace `session`
+  and `TextSession`. `payload` reads the `_tiStart` answer and the
+  `_tiStarted` and `_tiC` events. `text_input::edit_text` with `TextEdit`
+  replaces `insert_text` and `clear_text`. New
+  `message::event::TEXT_INPUT_CHANGED` and
+  `message::Event::TextInputChanged`.
 - `ratv_companion::message::encode` writes `_btHP` false for a request, as
   the iPhone remote does. Events and responses get none.
 - `ratv_companion::message`: `TvRemoteSessionStop` (`TVRCSessionStop`) and
@@ -478,7 +520,7 @@ First release, version 0.1.0.
 - `Debug` of `ratv_companion::Connection`, `ratv_airplay::Channel` and
   `ratv_airplay::DataStream` shows buffer lengths, not content.
 - `Debug` of `ratv_companion::Account` and
-  `ratv_companion::text_input::TextSession` shows the lengths of their
+  `ratv_companion::text_input::TextPayload` shows the lengths of their
   fields, not the account data or text.
 
 [Unreleased]: https://github.com/henrikwidlund/ratv/commits/main

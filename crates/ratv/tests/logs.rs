@@ -241,6 +241,40 @@ mod mrp_device {
                 personal_data_logs().await;
             }
 
+            /// Makes the fake device send three text events: a `_tiC` that
+            /// the client reads, a `_tiStarted` whose `_tiD` is not a plist
+            /// and a `_tiC` with another version.
+            async fn device_text_events(client: &companion::Client, log: &companion_fake::Fake) {
+                let typed = companion_fake::DeviceText {
+                    before: "Typed words".into(),
+                    title: "Field title".into(),
+                    ..Default::default()
+                };
+                let typed = companion_fake::DevicePayload::of(&typed);
+                let other = companion_fake::DeviceText {
+                    before: "Other version".into(),
+                    ..Default::default()
+                };
+                let other = companion_fake::DevicePayload {
+                    version: Some(2),
+                    ..companion_fake::DevicePayload::of(&other)
+                };
+                let no_plist = companion_fake::DevicePayload {
+                    data: companion_fake::PayloadData::NotPlist,
+                    ..typed.clone()
+                };
+                let event = |id, payload| companion_fake::TextEvent { id, payload };
+                log.lock().unwrap().text_events = vec![
+                    event("_tiC", typed),
+                    event("_tiStarted", no_plist),
+                    event("_tiC", other),
+                ];
+                log.wait(|l| l.text_events.is_empty()).await;
+                // Its answer comes after the events.
+                client.accounts().await.unwrap();
+                assert_eq!(log.lock().unwrap().sent_text_events.len(), 3);
+            }
+
             /// Titles, account names, text input, data that the client cannot
             /// read and messages sent during Siri are in the logs only with
             /// the feature `sensitive-logs`. Without the feature, the device
@@ -261,8 +295,8 @@ mod mrp_device {
                 assert_eq!(accounts[0].name, "Anna");
                 client.set_text("Quiet words").await.unwrap();
                 assert_eq!(client.text().await.unwrap().as_deref(), Some("Quiet words"));
-                // Text input data that the client cannot read.
-                log.lock().unwrap().text_data = Some(b"Hidden field".to_vec());
+                device_text_events(&client, &log).await;
+                // The last text field data could not be read.
                 client.text().await.unwrap_err();
                 // A frame that is no message comes before the answer.
                 log.lock().unwrap().invalid_payload = Some("Stray frame".into());
@@ -308,15 +342,34 @@ mod mrp_device {
                         "Nocturne",
                         "Anna",
                         "Ben",
-                        "Quiet words",
-                        "Hidden field",
                         "Stray frame",
                         "Song",
                         "Siri note",
                         "Siri answer",
+                        // The text of a text payload of the device.
+                        "Typed words",
                     ],
                     cfg!(feature = "sensitive-logs"),
                 );
+                // Without the feature, no line has the text of a text call,
+                // or the text, the title or the bytes of a text payload of
+                // the device, and a `debug` line names what was not used.
+                if !cfg!(feature = "sensitive-logs") {
+                    let hidden = [
+                        "Quiet words",
+                        "Typed words",
+                        "Field title",
+                        "Other version",
+                        "not a plist",
+                    ];
+                    assert_in_logs(&logs, &hidden, false);
+                    for line in [
+                        "text payload not read field=\"_tiD\"",
+                        "text payload not used version=2",
+                    ] {
+                        assert!(logs.text().contains(line), "{line}: {}", logs.text());
+                    }
+                }
                 // Logged without its fields when the feature is off.
                 assert!(logs.text().contains("sent during Siri"), "{}", logs.text());
                 assert!(

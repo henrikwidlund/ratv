@@ -399,6 +399,57 @@ mod mrp_device {
                 assert_eq!(log.commands, []);
             }
 
+            /// `text_field` and `delete_text` need Companion. On a handle
+            /// with only MRP they fail, and nothing is sent.
+            #[tokio::test]
+            async fn text_field_and_delete_text_without_companion_fail() {
+                use ratv::{Error, Protocol};
+
+                let (mrp_log, tv) = connect_mrp_only().await;
+                let err = tv.text_field().await.unwrap_err();
+                assert!(
+                    matches!(err, Error::NotConnected(Protocol::Companion)),
+                    "{err}"
+                );
+                let err = tv.delete_text(1).await.unwrap_err();
+                assert!(
+                    matches!(err, Error::NotConnected(Protocol::Companion)),
+                    "{err}"
+                );
+                tv.close().await.unwrap();
+                mrp_log.assert_closes(3).await;
+                let log = mrp_log.lock().unwrap();
+                assert_eq!(log.buttons, []);
+                assert_eq!(log.commands, []);
+            }
+
+            /// With both protocols open, `text_field` gives the focused
+            /// text field of Companion, and `delete_text` sends one `_tiC`
+            /// event with the count. MRP gets nothing.
+            #[tokio::test]
+            async fn text_field_and_delete_text_use_companion() {
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                let field = tv.text_field().await.unwrap().unwrap();
+                assert_eq!(field.text_before, "hel");
+                assert_eq!(field.text_after, "");
+                assert_eq!(field.title.as_deref(), Some("Search"));
+                assert_eq!(field.secure, Some(false));
+                tv.delete_text(1).await.unwrap();
+                let field = tv.text_field().await.unwrap().unwrap();
+                assert_eq!(field.text_before, "he");
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_sent(&mrp_log, &comp_log, &[], &[], &[]);
+                assert_eq!(mrp_log.lock().unwrap().buttons, []);
+                let log = comp_log.lock().unwrap();
+                assert_eq!(log.text_field.before, "he");
+                let [operation] = log.text_operations.as_slice() else {
+                    panic!("{:?}", log.text_operations);
+                };
+                assert_eq!(operation.delete, Some(1));
+                assert_eq!(operation.insert, None);
+            }
+
             /// With both protocols open, `click` goes over Companion as
             /// one `_hidC` message, and MRP gets no button event.
             #[tokio::test]
@@ -706,17 +757,17 @@ mod mrp_device {
                 let (mrp_log, comp_log, tv) = connect(|_| {}).await;
                 let requests = mrp_log.lock().unwrap().item_requests;
                 let fetches = comp_log.lock().unwrap().now_playing_fetches;
-                assert_eq!(comp_log.lock().unwrap().interests, 6);
+                assert_eq!(comp_log.lock().unwrap().interests, 9);
                 tv.refresh().await.unwrap();
-                assert_eq!(comp_log.lock().unwrap().interests, 7);
+                assert_eq!(comp_log.lock().unwrap().interests, 10);
                 assert_eq!(comp_log.lock().unwrap().now_playing_fetches, fetches + 1);
                 assert_eq!(mrp_log.lock().unwrap().item_requests, requests + 1);
                 tv.companion().unwrap().close().await.unwrap();
                 let err = tv.refresh().await.unwrap_err();
                 assert!(matches!(err, ratv::Error::Closed), "{err}");
                 assert_eq!(mrp_log.lock().unwrap().item_requests, requests + 2);
-                // With the four `_interest` events of the close.
-                assert_eq!(comp_log.lock().unwrap().interests, 11);
+                // With the seven `_interest` events of the close.
+                assert_eq!(comp_log.lock().unwrap().interests, 17);
                 assert_eq!(comp_log.lock().unwrap().now_playing_fetches, fetches + 1);
                 tv.close().await.unwrap();
                 assert_graceful(&mrp_log, &comp_log).await;
@@ -725,11 +776,11 @@ mod mrp_device {
                 let (mrp_log, comp_log, tv) = connect(|_| {}).await;
                 let requests = mrp_log.lock().unwrap().item_requests;
                 let fetches = comp_log.lock().unwrap().now_playing_fetches;
-                assert_eq!(comp_log.lock().unwrap().interests, 6);
+                assert_eq!(comp_log.lock().unwrap().interests, 9);
                 tv.mrp().unwrap().close().await.unwrap();
                 let err = tv.refresh().await.unwrap_err();
                 assert!(matches!(err, ratv::Error::Closed), "{err}");
-                assert_eq!(comp_log.lock().unwrap().interests, 7);
+                assert_eq!(comp_log.lock().unwrap().interests, 10);
                 assert_eq!(comp_log.lock().unwrap().now_playing_fetches, fetches + 1);
                 assert_eq!(mrp_log.lock().unwrap().item_requests, requests);
                 tv.close().await.unwrap();

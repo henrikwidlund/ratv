@@ -6,6 +6,7 @@
 #![no_main]
 
 mod chunks;
+mod text_payload;
 
 use libfuzzer_sys::fuzz_target;
 use ratv_companion::message::{self, Event, Message};
@@ -89,7 +90,10 @@ fuzz_target!(|data: &[u8]| {
         };
         let _ = (msg.id(), msg.kind(), msg.xid(), msg.error());
         let _ = Event::parse(&msg);
-        let _ = text_input::session(&msg);
+        // The texts of a payload fit the frame that held them.
+        if let Ok(Some(payload)) = text_input::payload(&msg) {
+            text_payload::check(&payload, frame.payload.len());
+        }
         let _ = message::session_start_response(&msg);
         // A volume that is not finite is an error.
         assert!(message::volume_response(&msg).map_or(true, f64::is_finite));

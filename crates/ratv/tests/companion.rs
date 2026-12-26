@@ -221,8 +221,12 @@ async fn session_commands() {
     assert_eq!(client.text().await.unwrap().as_deref(), Some("hello"));
     client.set_text("abc").await.unwrap();
     assert_eq!(client.text().await.unwrap().as_deref(), Some("abc"));
+    client.delete_text(1).await.unwrap();
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("ab"));
     client.clear_text().await.unwrap();
     assert_eq!(client.text().await.unwrap().as_deref(), Some(""));
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().text_field.before, "");
 
     client
         .swipe((0.8, 0.5), (0.2, 0.5), Duration::from_millis(48))
@@ -297,6 +301,24 @@ mod own_message {
         fn content(&self, e: &mut ratv::companion::opack::Encoder<'_>) {
             e.dict(1, |e| {
                 e.str("_mcc").int(5);
+            });
+        }
+    }
+
+    /// `_interest` event with the one name `name` under `key`.
+    pub(super) struct Interest {
+        pub(super) key: &'static str,
+        pub(super) name: &'static str,
+    }
+
+    impl ratv::companion::Outgoing for Interest {
+        const ID: &str = "_interest";
+        const TYPE: ratv::companion::MessageType = ratv::companion::MessageType::Event;
+        fn content(&self, e: &mut ratv::companion::opack::Encoder<'_>) {
+            e.dict(1, |e| {
+                e.str(self.key).array(1, |e| {
+                    e.str(self.name);
+                });
             });
         }
     }
@@ -472,13 +494,16 @@ async fn connect_gated() -> (companion::Client, Fake, Blocked) {
 async fn connect_gated_with(max_silent_timeouts: u32) -> (companion::Client, Fake, Blocked) {
     let mut opts = options();
     opts.max_silent_timeouts = max_silent_timeouts;
-    connect_gated_options(opts).await
+    connect_gated_options(Fake::default(), opts).await
 }
 
-/// Connects through a [`Gate`] with `opts` and a timeout of 100 ms.
-async fn connect_gated_options(mut opts: ClientOptions) -> (companion::Client, Fake, Blocked) {
+/// Connects through a [`Gate`] to the fake device `log`, with `opts` and a
+/// timeout of 100 ms.
+async fn connect_gated_options(
+    log: Fake,
+    mut opts: ClientOptions,
+) -> (companion::Client, Fake, Blocked) {
     let (creds, controller) = pair().await;
-    let log = Fake::default();
     let (client_io, device_io) = tokio::io::duplex(8192);
     tokio::spawn(device_session(device_io, controller, log.clone()));
     let blocked = Blocked::default();
@@ -869,8 +894,9 @@ async fn siri_audio_kept_when_outbox_full() {
     log.assert_closes(1).await;
 }
 
-/// Without a focused text field, `text` gives `None` and the text edits fail
-/// with `NoTextField`.
+/// Without a focused text field, the reads give `None`, and the text edits
+/// fail with `NoTextField` and send nothing, also the ones that would send
+/// nothing with a field.
 #[tokio::test]
 async fn no_text_field() {
     let (client, log) = connect_with(Log {
@@ -879,13 +905,473 @@ async fn no_text_field() {
     })
     .await;
     assert_eq!(client.text().await.unwrap(), None);
-    let err = client.set_text("a").await.unwrap_err();
-    assert!(matches!(err, Error::NoTextField), "{err}");
-    let err = client.append_text("a").await.unwrap_err();
-    assert!(matches!(err, Error::NoTextField), "{err}");
-    let err = client.clear_text().await.unwrap_err();
-    assert!(matches!(err, Error::NoTextField), "{err}");
+    assert_eq!(client.text_field().await.unwrap(), None);
+    for result in [
+        client.set_text("a").await,
+        client.append_text("a").await,
+        client.append_text("").await,
+        client.clear_text().await,
+        client.delete_text(1).await,
+        client.delete_text(0).await,
+    ] {
+        let err = result.unwrap_err();
+        assert!(matches!(err, Error::NoTextField), "{err}");
+        assert!(err.is_not_sent());
+    }
+    settle(&client).await;
+    assert_eq!(text_labels(&log), [""; 0]);
     drop(client);
+    log.assert_closes(1).await;
+}
+
+/// A payload of the fake device has the parts that the test chooses, as
+/// `text_input::payload` reads them from a text event and from a `_tiStart`
+/// answer.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn fake_text_payload_has_the_chosen_parts() {
+    use ratv_companion::text_input::{TextPayload, payload};
+
+    let field = DeviceText {
+        before: "ab".into(),
+        after: "cd".into(),
+        title: "Name".into(),
+        secure: true,
+    };
+    let full = DevicePayload::of(&field);
+    let read = |chosen: &DevicePayload| {
+        let event = text_event("_tiC", chosen);
+        let event = payload(&Message::decode(&event).unwrap());
+        let answer = response(1, |e| chosen.content(e));
+        assert_eq!(event, payload(&Message::decode(&answer).unwrap()));
+        event
+    };
+    let parts = |chosen: &DevicePayload| read(chosen).unwrap().unwrap();
+    let texts = |p: &TextPayload| {
+        let document = p.document.as_ref();
+        document.map(|d| format!("{}|{}", d.before, d.after))
+    };
+    let title = |p: &TextPayload| p.traits.as_ref().map(|t| t.title.clone());
+    let secure = |chosen: &DevicePayload| parts(chosen).traits.and_then(|t| t.secure);
+
+    // Every part.
+    let p = parts(&full);
+    assert_eq!(p.version, Some(1));
+    assert_eq!(p.uuid, Some(TEXT_SESSION_UUID));
+    assert_eq!(texts(&p).as_deref(), Some("ab|cd"));
+    assert_eq!(title(&p), Some(Some("Name".into())));
+    assert_eq!(secure(&full), Some(true));
+    assert_eq!(archive_uuid(&full.archive()), Some(TEXT_SESSION_UUID));
+
+    // `_tiV` 2 and no `_tiV`.
+    let chosen = DevicePayload {
+        version: Some(2),
+        ..full.clone()
+    };
+    let p = parts(&chosen);
+    assert_eq!((p.version, p.uuid, texts(&p)), (Some(2), None, None));
+    let chosen = DevicePayload {
+        version: None,
+        ..full.clone()
+    };
+    let p = parts(&chosen);
+    assert_eq!(p.version, None);
+    assert_eq!(texts(&p).as_deref(), Some("ab|cd"));
+
+    // No `_tiD`, and a `_tiD` that is not a plist.
+    assert_eq!(read(&DevicePayload::EMPTY), Ok(None));
+    let chosen = DevicePayload {
+        data: PayloadData::Missing,
+        ..full.clone()
+    };
+    assert_eq!(read(&chosen), Ok(None));
+    let chosen = DevicePayload {
+        data: PayloadData::NotPlist,
+        ..full.clone()
+    };
+    assert_eq!(
+        read(&chosen),
+        Err(ratv_companion::Error::InvalidField("_tiD"))
+    );
+
+    // The session UUID: missing, of 15 bytes, and another one of 16 bytes.
+    for (uuid, expected) in [
+        (None, None),
+        (Some(vec![7; 15]), None),
+        (Some(vec![9; 16]), Some([9; 16])),
+    ] {
+        let chosen = DevicePayload {
+            uuid,
+            ..full.clone()
+        };
+        let p = parts(&chosen);
+        assert_eq!(p.uuid, expected);
+        assert_eq!(archive_uuid(&chosen.archive()), expected);
+        assert_eq!(texts(&p).as_deref(), Some("ab|cd"));
+    }
+
+    // The document state: missing, a `$null` text, no text after the cursor.
+    let document = |document| DevicePayload {
+        document,
+        ..full.clone()
+    };
+    let p = parts(&document(None));
+    assert_eq!(texts(&p), None);
+    assert_eq!(p.uuid, Some(TEXT_SESSION_UUID));
+    let p = parts(&document(Some(DeviceDocument {
+        before: Text::Null,
+        after: Text::Set("cd".into()),
+    })));
+    assert_eq!(texts(&p).as_deref(), Some("|cd"));
+    let p = parts(&document(Some(DeviceDocument {
+        before: Text::Set("ab".into()),
+        after: Text::Missing,
+    })));
+    assert_eq!(texts(&p).as_deref(), Some("ab|"));
+
+    // The document traits: missing, `prompt` and `title`, only `prompt`,
+    // neither, and no secure flag.
+    let traits = |prompt: Option<&str>, name: Option<&str>, flag| DevicePayload {
+        traits: Some(DeviceTraits {
+            prompt: prompt.map(str::to_owned),
+            title: name.map(str::to_owned),
+            secure: flag,
+        }),
+        ..full.clone()
+    };
+    let chosen = DevicePayload {
+        traits: None,
+        ..full.clone()
+    };
+    assert_eq!(title(&parts(&chosen)), None);
+    let chosen = traits(Some("Prompt"), Some("Name"), Some(false));
+    assert_eq!(title(&parts(&chosen)), Some(Some("Prompt".into())));
+    assert_eq!(secure(&chosen), Some(false));
+    let chosen = traits(Some("Prompt"), None, None);
+    assert_eq!(title(&parts(&chosen)), Some(Some("Prompt".into())));
+    assert_eq!(secure(&chosen), None);
+    assert_eq!(title(&parts(&traits(None, None, None))), Some(None));
+}
+
+/// The fake device deletes grapheme clusters before the cursor, all of them
+/// for a count above their number, inserts at the cursor, and records each
+/// operation.
+#[test]
+fn fake_applies_text_operations() {
+    use ratv_companion::text_input::{TextEdit, edit_text};
+
+    let log = Fake::new(Log {
+        text_field: DeviceText {
+            before: "ae\u{301}\u{1F600}".into(),
+            after: "xy".into(),
+            ..DeviceText::default()
+        },
+        ..Log::default()
+    });
+    // Applies one edit. Returns the texts before and after the cursor.
+    let apply = |delete, insert, revision| {
+        let edit = TextEdit {
+            delete,
+            insert,
+            revision,
+        };
+        let data = edit_text(&TEXT_SESSION_UUID, &edit);
+        apply_text_operation(&data, Some(TEXT_SESSION_UUID), &log);
+        let log = log.lock().unwrap();
+        format!("{}|{}", log.text_field.before, log.text_field.after)
+    };
+    // An emoji of two UTF-16 code units is one cluster.
+    assert_eq!(apply(1, "", 5), "ae\u{301}|xy");
+    // "e" with U+0301 is one cluster.
+    assert_eq!(apply(1, "", 6), "a|xy");
+    // The delete comes before the insert.
+    assert_eq!(apply(1, "bcd", -7), "bcd|xy");
+    assert_eq!(apply(2, "", 8), "b|xy");
+    // A count above the length deletes only the text before the cursor.
+    assert_eq!(apply(10, "", 9), "|xy");
+    assert_eq!(apply(3, "", 10), "|xy");
+    // No count and no revision.
+    assert_eq!(apply(0, "e", 0), "e|xy");
+
+    let operation = |delete, insert: Option<&str>, revision| TextOperation {
+        delete,
+        insert: insert.map(str::to_owned),
+        revision,
+        explicit_autofill: Some(false),
+        autofill: Some(false),
+    };
+    assert_eq!(
+        log.lock().unwrap().text_operations,
+        [
+            operation(Some(1), None, Some(5)),
+            operation(Some(1), None, Some(6)),
+            operation(Some(1), Some("bcd"), Some(-7)),
+            operation(Some(2), None, Some(8)),
+            operation(Some(10), None, Some(9)),
+            operation(Some(3), None, Some(10)),
+            operation(None, Some("e"), None),
+        ]
+    );
+}
+
+/// The fake device fails a text operation whose `targetSessionUUID` is not
+/// the session UUID that it sent.
+#[test]
+#[should_panic(expected = "targetSessionUUID")]
+fn fake_fails_text_operation_of_another_session() {
+    use ratv_companion::text_input::{TextEdit, edit_text};
+
+    let edit = TextEdit {
+        delete: 1,
+        insert: "",
+        revision: 1,
+    };
+    let data = edit_text(&[9; 16], &edit);
+    apply_text_operation(&data, Some(TEXT_SESSION_UUID), &Fake::default());
+}
+
+/// Archive of a text operation for the session of the fake device, whose
+/// `RTITextOperations` object also has `key`.
+fn text_operation_with(key: &'static str) -> Vec<u8> {
+    use ratv_codec::bplist::{self, Value};
+    use ratv_companion::text_input::{TextEdit, edit_text};
+
+    let edit = TextEdit {
+        delete: 1,
+        insert: "",
+        revision: 1,
+    };
+    let data = edit_text(&TEXT_SESSION_UUID, &edit);
+    let Value::Dict(mut archive) = bplist::decode(&data).unwrap() else {
+        panic!("archive is no dictionary");
+    };
+    let objects = archive.iter_mut().find(|(name, _)| name == "$objects");
+    let Some((_, Value::Array(objects))) = objects else {
+        panic!("no $objects array");
+    };
+    // Object 1 is the root, the `RTITextOperations` object.
+    let Value::Dict(ops) = &mut objects[1] else {
+        panic!("root is no dictionary");
+    };
+    assert!(ops.iter().any(|(name, _)| name == "keyboardOutput"));
+    // UID 0 is `$null`.
+    ops.push((key.into(), Value::Uid(0)));
+    Value::Dict(archive).encode()
+}
+
+/// The fake device fails a text operation with `inputSourceState`.
+#[test]
+#[should_panic(expected = "inputSourceState")]
+fn fake_fails_text_operation_with_input_source_state() {
+    let data = text_operation_with("inputSourceState");
+    apply_text_operation(&data, Some(TEXT_SESSION_UUID), &Fake::default());
+}
+
+/// The fake device fails a text operation with `textToAssert`.
+#[test]
+#[should_panic(expected = "textToAssert")]
+fn fake_fails_text_operation_with_text_to_assert() {
+    let data = text_operation_with("textToAssert");
+    apply_text_operation(&data, Some(TEXT_SESSION_UUID), &Fake::default());
+}
+
+/// Connects to a fake device, sends `request` and panics with the panic of
+/// the device task.
+async fn panic_of_device_after<M: companion::Outgoing + Sync>(request: &M) {
+    let (creds, controller) = pair().await;
+    let log = Fake::default();
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    let device = tokio::spawn(device_session(device_io, controller, log.clone()));
+    let client = companion::Client::connect_stream(client_io, &creds, &options())
+        .await
+        .unwrap();
+    // The request ends when the device task ends and drops its stream.
+    let (_, device) = tokio::join!(
+        client.request(request),
+        tokio::time::timeout(WAIT_LIMIT, device)
+    );
+    let err = device.unwrap().unwrap_err();
+    std::panic::resume_unwind(err.into_panic());
+}
+
+/// The fake device fails a `_tiStop` that comes before the close.
+#[tokio::test]
+#[should_panic(expected = "_tiStop before the close")]
+async fn fake_fails_ti_stop_before_the_close() {
+    panic_of_device_after(&ratv_companion::message::TextInputStop).await;
+}
+
+/// The fake device fails a `_tiStart` that comes after one that it answered
+/// in time: the one of the connect.
+#[tokio::test]
+#[should_panic(expected = "_tiStart after an answered one")]
+async fn fake_fails_ti_start_after_an_answered_one() {
+    panic_of_device_after(&ratv_companion::message::TextInputStart).await;
+}
+
+/// The fake device answers each `_tiStart` as the test plans it for the
+/// number of the request, and counts the `_tiStart` and `_tiStop` requests.
+/// The first `_tiStart` is the one of the connect.
+#[tokio::test]
+async fn fake_answers_ti_start_by_request_number() {
+    let payload = |before: &str| field_payload(before, "");
+    // The answer of the connect.
+    let (client, log) = connect_with_field(payload("one")).await;
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("one"));
+    client.close().await.unwrap();
+    assert_eq!(log.lock().unwrap().text_starts, 1);
+    assert_eq!(log.lock().unwrap().text_stops, 1);
+    log.assert_closes(1).await;
+
+    let (client, log) = connect_with(Log {
+        text_start_answers: vec![
+            (1, TextStart::Error),
+            (2, TextStart::Error),
+            (3, TextStart::Silent),
+            (
+                4,
+                TextStart::Held {
+                    payload: payload("four"),
+                    late: true,
+                },
+            ),
+            (
+                5,
+                TextStart::Delayed {
+                    payload: payload("five"),
+                    delay: Duration::from_secs(1),
+                    late: false,
+                },
+            ),
+        ],
+        ..Log::default()
+    })
+    .await;
+    pause_clock();
+    let err = client.text().await.unwrap_err();
+    assert!(matches!(err, Error::Companion(_)), "{err}");
+    let err = client.text().await.unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("_tiStart")), "{err}");
+
+    // Held until after the limit of the client.
+    let err = client.text().await.unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("_tiStart")), "{err}");
+    log.lock().unwrap().release(Held::Text);
+    log.wait(|l| l.held.is_empty() && l.released.is_empty())
+        .await;
+
+    let start = tokio::time::Instant::now();
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("five"));
+    let waited = start.elapsed();
+    assert!(
+        (Duration::from_secs(1)..Duration::from_secs(2)).contains(&waited),
+        "{waited:?}"
+    );
+    {
+        let log = log.lock().unwrap();
+        assert_eq!((log.text_starts, log.text_stops), (5, 0));
+    }
+    client.close().await.unwrap();
+    assert_eq!(log.lock().unwrap().text_stops, 1);
+    log.assert_closes(1).await;
+
+    // A request without a planned answer gets the text field of the device.
+    let (client, log) = connect_with(failed_start(vec![])).await;
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("hel"));
+    assert_eq!(log.lock().unwrap().text_starts, 2);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// The fake device sends a text event only on a session that registered
+/// its name and has not removed it. It expects the session UUID of the last
+/// payload that it sent, and sends a `_tiC` event after a `_tiC` event of
+/// the client only with `echo_text_changes`.
+#[tokio::test]
+async fn fake_sends_text_events_to_registered_sessions() {
+    use ratv_companion::text_input::{TextEdit, TextInputCommand, edit_text};
+
+    let (client, log) = connect().await;
+    // Makes the device send `events`, and waits until it handled them.
+    let send = async |events: Vec<TextEvent>| {
+        log.lock().unwrap().text_events = events;
+        log.wait(|l| l.text_events.is_empty()).await;
+        // The device answers after it handled the events.
+        client.accounts().await.unwrap();
+    };
+    let event = |id| TextEvent {
+        id,
+        payload: DevicePayload::EMPTY,
+    };
+    let delivered = || log.lock().unwrap().sent_text_events.clone();
+    let interest = async |key, registered| {
+        let name = "_tiC";
+        let message = own_message::Interest { key, name };
+        client.send_event(&message).await.unwrap();
+        log.wait(|l| l.seen.registered(1, name) == registered).await;
+    };
+    // Sends an edit of the session `uuid` that adds `insert`.
+    let edit = async |uuid, insert| {
+        let edit = TextEdit {
+            delete: 0,
+            insert,
+            revision: 1,
+        };
+        let data = edit_text(&uuid, &edit);
+        client
+            .send_event(&TextInputCommand { data: &data })
+            .await
+            .unwrap();
+        client.accounts().await.unwrap();
+    };
+
+    // The connect registered the three names.
+    send(TEXT_EVENTS.map(event).to_vec()).await;
+    assert_eq!(delivered(), TEXT_EVENTS);
+    log.lock().unwrap().sent_text_events.clear();
+
+    // No name is registered.
+    for name in TEXT_EVENTS {
+        let key = "_deregEvents";
+        let message = own_message::Interest { key, name };
+        client.send_event(&message).await.unwrap();
+        log.wait(|l| !l.seen.registered(1, name)).await;
+    }
+    send(TEXT_EVENTS.map(event).to_vec()).await;
+    assert_eq!(delivered(), [""; 0]);
+
+    // Only `_tiC` is registered. Its payload has another session UUID.
+    interest("_regEvents", true).await;
+    let other = DevicePayload {
+        uuid: Some(vec![9; 16]),
+        ..DevicePayload::of(&DeviceText::default())
+    };
+    let changed = TextEvent {
+        id: "_tiC",
+        payload: other,
+    };
+    send(vec![event("_tiStarted"), changed, event("_tiStopped")]).await;
+    assert_eq!(delivered(), ["_tiC"]);
+
+    // The device expects the session UUID of that payload, and sends no
+    // event back.
+    edit([9; 16], "p").await;
+    assert_eq!(log.lock().unwrap().text_field.before, "help");
+    assert_eq!(delivered(), ["_tiC"]);
+    // With the option, it sends a `_tiC` event with the same session UUID.
+    log.lock().unwrap().echo_text_changes = true;
+    edit([9; 16], "s").await;
+    edit([9; 16], "!").await;
+    assert_eq!(log.lock().unwrap().text_field.before, "helps!");
+    assert_eq!(delivered(), ["_tiC"; 3]);
+
+    // The name is removed.
+    interest("_deregEvents", false).await;
+    send(vec![event("_tiC")]).await;
+    edit([9; 16], "?").await;
+    assert_eq!(delivered(), ["_tiC"; 3]);
+
+    client.close().await.unwrap();
     log.assert_closes(1).await;
 }
 
@@ -948,7 +1434,7 @@ async fn write_ends_at_the_write_timeout() {
     let mut opts = options();
     // Not the default, so the test shows that the option is used.
     opts.write_timeout = Duration::from_secs(3);
-    let (client, log, blocked) = connect_gated_options(opts).await;
+    let (client, log, blocked) = connect_gated_options(Fake::default(), opts).await;
     pause_clock();
     let start = tokio::time::Instant::now();
     block_writes(&client, &blocked).await;
@@ -1666,14 +2152,18 @@ async fn too_large_message_fails_and_connection_stays() {
         }
         other => panic!("unexpected {other}"),
     }
-    // Text that is too large: the old text is not cleared first.
-    match client.set_text(&url).await.unwrap_err() {
+    // Text that is too large: nothing is sent, and the kept field stays.
+    let err = client.set_text(&url).await.unwrap_err();
+    assert!(err.is_too_large(), "{err}");
+    match err {
         Error::Companion(ratv_companion::Error::FrameTooLarge(len)) => {
             assert!(len > ratv_companion::MAX_MESSAGE_LEN);
         }
         other => panic!("unexpected {other}"),
     }
     assert_eq!(client.text().await.unwrap().as_deref(), Some("hel"));
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().text_operations, []);
     client.double_tap(HidCommand::Home).await.unwrap();
     assert_eq!(log.lock().unwrap().hid.len(), 4);
     drop(client);
@@ -2050,8 +2540,9 @@ async fn connect_with(log: Log) -> (companion::Client, Fake) {
 }
 
 /// Labels of the start messages: the order of the iPhone remote, then the
-/// touch and text start after the `TVRCSessionStart` answer.
-const START: [&str; 15] = [
+/// touch start, the three text registrations and the text start after the
+/// `TVRCSessionStart` answer.
+const START: [&str; 18] = [
     "_systemInfo",
     "_sessionStart",
     "TVRCSessionStart",
@@ -2066,6 +2557,9 @@ const START: [&str; 15] = [
     "_interest +NowPlayingInfo",
     "FetchCurrentNowPlayingInfoEvent",
     "_touchStart",
+    "_interest +_tiStarted",
+    "_interest +_tiStopped",
+    "_interest +_tiC",
     "_tiStart",
 ];
 
@@ -2110,7 +2604,7 @@ async fn start_messages_follow_iphone_order() {
             .iter()
             .any(|m| m.xid.is_some_and(|x| x > 0xFFFF));
         assert!(high, "{:?}", l.seen.messages);
-        assert_eq!(interests.len(), 6);
+        assert_eq!(interests.len(), 9);
         for m in interests {
             let names = m.register.as_deref().unwrap();
             assert_eq!(names.len(), 1, "{m:?}");
@@ -2297,7 +2791,7 @@ async fn late_touch_and_text_answers_are_dropped() {
     let (creds, controller) = pair().await;
     let log = Fake::new(Log {
         touch_start: TouchStartAnswer::Held,
-        text_start: Answer::Held,
+        text_start_answers: vec![(1, late_text_start())],
         ..Log::default()
     });
     let (client_io, device_io) = tokio::io::duplex(8192);
@@ -2363,7 +2857,7 @@ async fn failed_required_start_request_fails_connect() {
     for (log, close) in [
         (
             Log {
-                fail_session_start: true,
+                session_start: SessionStartAnswer::Error,
                 ..Log::default()
             },
             &[][..],
@@ -2496,12 +2990,15 @@ async fn request_known_only_as_event_gets_no_handler_answer() {
 
 /// Labels of the close messages of a connection whose touch and text
 /// sessions started.
-const CLOSE: [&str; 8] = [
+const CLOSE: [&str; 11] = [
     "TVRCSessionStop",
     "_interest -SupportedActions",
     "_interest -NowPlayingInfo",
     "_interest -SiriStatus",
     "_interest -_iMC",
+    "_interest -_tiStarted",
+    "_interest -_tiStopped",
+    "_interest -_tiC",
     "_tiStop",
     "_touchStop",
     "_sessionStop",
@@ -2610,7 +3107,7 @@ async fn late_touch_and_text_answers_give_no_stops() {
     let log = Fake::new(Log {
         tv_remote_start: Answer::Silent,
         touch_start: TouchStartAnswer::Held,
-        text_start: Answer::Held,
+        text_start_answers: vec![(1, late_text_start())],
         ..Log::default()
     });
     let (client_io, device_io) = tokio::io::duplex(8192);
@@ -2635,6 +3132,7 @@ async fn late_touch_and_text_answers_give_no_stops() {
         .await;
     // Its answer comes after the late ones.
     client.press(HidCommand::Select).await.unwrap();
+    assert!(!field_kept(&client));
     client.close().await.unwrap();
     assert_eq!(labels(&log)[..START.len()], START);
     assert_eq!(
@@ -2676,75 +3174,117 @@ async fn close_after_text(
     (result, close_labels(&log))
 }
 
-/// `close` sends `_tiStop` only when the newest `_tiStart`, of the connect
-/// or of a text call, got an answer without an error in time.
+/// `close` sends `_tiStop` only when a `_tiStart`, of the connect or of a
+/// text call, got an answer without an error in time. The three text
+/// registrations are removed in both cases.
 #[tokio::test]
 async fn close_sends_ti_stop_for_a_started_text_session() {
     let no_ti_stop = close_without(&["_tiStop"]);
     // The connect alone.
+    let (_, labels) = close_after_text(Answer::Accept, None).await;
+    assert_eq!(labels, CLOSE);
     for connect in [Answer::Refuse, Answer::Silent] {
         let (_, labels) = close_after_text(connect, None).await;
         assert_eq!(labels, no_ti_stop, "{connect:?}");
     }
-    // A text call that got an error after a good connect.
-    let (result, labels) = close_after_text(Answer::Accept, Some(Answer::Refuse)).await;
+    // A text call that started the session after a failed connect start.
+    for connect in [Answer::Refuse, Answer::Silent] {
+        let (result, labels) = close_after_text(connect, Some(Answer::Accept)).await;
+        assert_eq!(result.unwrap().unwrap().as_deref(), Some("hel"));
+        assert_eq!(labels, CLOSE, "{connect:?}");
+    }
+    // Only failed starts: an error answer, and no answer in time.
+    let (result, labels) = close_after_text(Answer::Refuse, Some(Answer::Refuse)).await;
     let err = result.unwrap().unwrap_err();
     assert!(matches!(err, Error::Companion(_)), "{err}");
     assert_eq!(labels, no_ti_stop);
-    // A text call that worked after a failed connect start.
-    let (result, labels) = close_after_text(Answer::Refuse, Some(Answer::Accept)).await;
-    assert_eq!(result.unwrap().unwrap().as_deref(), Some("hel"));
-    assert_eq!(labels, CLOSE);
-    // A text call without an answer in time after a good connect.
-    let (result, labels) = close_after_text(Answer::Accept, Some(Answer::Silent)).await;
+    let (result, labels) = close_after_text(Answer::Refuse, Some(Answer::Silent)).await;
     let err = result.unwrap().unwrap_err();
     assert!(matches!(err, Error::NoAnswer("_tiStart")), "{err}");
     assert_eq!(labels, no_ti_stop);
 }
 
-/// A text call whose `_tiStart` was not sent ends the text session for the
-/// close: after a good connect, `close` sends no `_tiStop`.
+/// A text call whose `_tiStart` was not sent leaves the text session not
+/// started: `close` sends no `_tiStop`, and the device never gets the
+/// `_tiStart` of that call.
 #[tokio::test]
 async fn text_call_not_sent_gives_no_ti_stop() {
-    let (client, log, blocked) = connect_gated().await;
+    let log = Fake::new(failed_start(vec![]));
+    let mut opts = options();
+    opts.max_silent_timeouts = 0;
+    let (client, log, blocked) = connect_gated_options(log, opts).await;
     pause_clock();
     block_writes(&client, &blocked).await;
     let err = client.text().await.unwrap_err();
     assert!(matches!(err, Error::SendTimeout("_tiStart")), "{err}");
+    assert!(err.is_not_sent());
     unblock_writes(&blocked);
     client.close().await.unwrap();
     let labels = labels(&log);
     assert_eq!(labels[..START.len()], START);
-    // The `_tiStop` of the text call was not sent either.
     let close = close_without(&["_tiStop"]);
     assert_eq!(labels[START.len()..], [&["silent"][..], &close].concat());
     log.assert_closes(1).await;
 }
 
 /// A text call whose future is dropped before its `_tiStart` is answered
-/// leaves the text session as it was.
+/// changes nothing. While the `_tiStart` waits, the text session counts as
+/// not started for the close, and the call that waits fails with
+/// `Disconnected`. An answer within the limit starts the text session, also
+/// with no call that waits.
 #[tokio::test]
 async fn dropped_text_call_keeps_text_session_state() {
-    for (connect, expected) in [
-        (Answer::Accept, close_without(&[])),
-        (Answer::Refuse, close_without(&["_tiStop"])),
-    ] {
-        let (client, log) = connect_with(Log {
-            text_start: connect,
-            ..Log::default()
-        })
-        .await;
-        log.lock().unwrap().text_start = Answer::Held;
-        let held = |l: &Log| l.held.iter().any(|(_, h, _)| *h == Held::Text);
-        tokio::select! {
-            biased;
-            () = log.wait(held) => {}
-            result = client.text() => panic!("text call ended: {result:?}"),
-        }
-        client.close().await.unwrap();
-        assert_eq!(close_labels(&log), expected, "{connect:?}");
-        log.assert_closes(1).await;
+    let held = || TextStart::Held {
+        payload: field_payload("two", ""),
+        late: false,
+    };
+    let is_held = |l: &Log| l.held.iter().any(|(_, h, _)| *h == Held::Text);
+
+    // The `_tiStart` of the dropped call still waits at the close.
+    let (client, log) = connect_with(failed_start(vec![(2, held())])).await;
+    tokio::select! {
+        biased;
+        () = log.wait(is_held) => {}
+        result = client.text() => panic!("text call ended: {result:?}"),
     }
+    client.close().await.unwrap();
+    assert_eq!(close_labels(&log), close_without(&["_tiStop"]));
+    log.assert_closes(1).await;
+
+    // A call waits at the close.
+    let (client, log) = connect_with(failed_start(vec![(2, held())])).await;
+    let call = tokio::spawn({
+        let client = client.clone();
+        async move { client.text().await }
+    });
+    log.wait(is_held).await;
+    client.close().await.unwrap();
+    let result = tokio::time::timeout(WAIT_LIMIT, call).await.unwrap();
+    let err = result.unwrap().unwrap_err();
+    assert!(matches!(err, Error::Disconnected), "{err}");
+    assert!(!err.is_not_sent());
+    assert_eq!(close_labels(&log), close_without(&["_tiStop"]));
+    log.assert_closes(1).await;
+
+    // The answer comes in time, after the call was dropped.
+    let (client, log) = connect_with(failed_start(vec![(2, held())])).await;
+    tokio::select! {
+        biased;
+        () = log.wait(is_held) => {}
+        result = client.text() => panic!("text call ended: {result:?}"),
+    }
+    assert!(!field_kept(&client));
+    log.lock().unwrap().release(Held::Text);
+    log.wait(|l| l.held.is_empty() && l.released.is_empty())
+        .await;
+    settle(&client).await;
+    assert!(field_kept(&client));
+    // The answer is used: the next call sends no `_tiStart`.
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("two"));
+    assert_eq!(count(&log, "_tiStart"), 2);
+    client.close().await.unwrap();
+    assert_eq!(close_labels(&log), CLOSE);
+    log.assert_closes(1).await;
 }
 
 /// An error answer to `TVRCSessionStart` still gives a `TVRCSessionStop`.
@@ -2863,7 +3403,7 @@ async fn close_when_device_closes_at_tv_remote_stop() {
 async fn close_when_device_does_not_read() {
     let mut opts = options();
     opts.write_timeout = Duration::from_millis(500);
-    let (client, log, blocked) = connect_gated_options(opts).await;
+    let (client, log, blocked) = connect_gated_options(Fake::default(), opts).await;
     pause_clock();
     block_writes(&client, &blocked).await;
     let start = tokio::time::Instant::now();
@@ -3296,7 +3836,7 @@ async fn press_queued_at_write_limit_is_not_sent() {
     let mut opts = options();
     // Shorter than the timeout of 100 ms, so the write ends first.
     opts.write_timeout = Duration::from_millis(50);
-    let (client, log, blocked) = connect_gated_options(opts).await;
+    let (client, log, blocked) = connect_gated_options(Fake::default(), opts).await;
     block_writes(&client, &blocked).await;
     let err = client.press(HidCommand::Select).await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
@@ -4122,7 +4662,7 @@ async fn refresh_reads_state_again() {
         events.try_recv().unwrap(),
         Event::MediaControl(MediaControlFlags(0x603))
     );
-    assert_eq!(log.lock().unwrap().interests, 7);
+    assert_eq!(log.lock().unwrap().interests, 10);
     assert_eq!(log.lock().unwrap().now_playing_fetches, 2);
     // One `_interest` event with `_iMC`, then the fetch.
     assert_eq!(
@@ -4151,7 +4691,7 @@ async fn refresh_answer_without_event_keeps_value() {
     {
         let l = log.lock().unwrap();
         assert_eq!(l.now_playing_fetches, 2);
-        assert_eq!(l.interests, 7);
+        assert_eq!(l.interests, 10);
     }
     assert_eq!(
         client.now_playing().borrow().state,
@@ -4180,7 +4720,7 @@ async fn refresh_error_answer_and_closed() {
     {
         let l = log.lock().unwrap();
         assert_eq!(l.now_playing_fetches, 2);
-        assert_eq!(l.interests, 7);
+        assert_eq!(l.interests, 10);
     }
     assert_eq!(
         client.now_playing().borrow().state,
@@ -4247,7 +4787,7 @@ async fn refresh_asks_power_state_without_now_playing_answer() {
     {
         let mut l = log.lock().unwrap();
         assert_eq!((l.now_playing_fetches, l.attention_fetches), (1, 2));
-        assert_eq!(l.interests, 7);
+        assert_eq!(l.interests, 10);
         l.fail_attention = true;
     }
     client.refresh().await.unwrap();
@@ -4309,7 +4849,7 @@ async fn refresh_without_fetch_answers_only_registers() {
     {
         let l = log.lock().unwrap();
         assert_eq!((l.now_playing_fetches, l.attention_fetches), (1, 1));
-        assert_eq!(l.interests, 7);
+        assert_eq!(l.interests, 10);
     }
     client.close().await.unwrap();
     let err = client.refresh().await.unwrap_err();
@@ -6521,10 +7061,10 @@ async fn apple_tv_from_companion_client() {
     assert_eq!(np.borrow().state, Some(ratv::mrp::PlaybackState::Playing));
     // Without an MRP client, only Companion is asked.
     let fetches = log.lock().unwrap().now_playing_fetches;
-    assert_eq!(log.lock().unwrap().interests, 6);
+    assert_eq!(log.lock().unwrap().interests, 9);
     log.lock().unwrap().paused = true;
     tv.refresh().await.unwrap();
-    assert_eq!(log.lock().unwrap().interests, 7);
+    assert_eq!(log.lock().unwrap().interests, 10);
     assert_eq!(log.lock().unwrap().now_playing_fetches, fetches + 1);
     // The merged value gets the answer shortly after.
     let paused = np.wait_for(|n| n.state == Some(ratv::mrp::PlaybackState::Paused));
@@ -6989,4 +7529,1471 @@ async fn a_dropped_stream_is_a_plain_close_for_the_fake() {
     log.lock().unwrap().closes.add(false);
     log.allow_plain_close();
     drop(log);
+}
+
+/// Payload of a text field with `before` and `after` as the text on each
+/// side of the cursor, and every other part of [`DevicePayload::of`].
+fn field_payload(before: &str, after: &str) -> DevicePayload {
+    DevicePayload::of(&DeviceText {
+        before: before.into(),
+        after: after.into(),
+        ..DeviceText::default()
+    })
+}
+
+/// Connects to a fake device that answers the `_tiStart` of the connect
+/// with `payload`.
+async fn connect_with_field(payload: DevicePayload) -> (companion::Client, Fake) {
+    connect_with(Log {
+        text_start_answers: vec![(1, TextStart::Payload(payload))],
+        ..Log::default()
+    })
+    .await
+}
+
+/// Connects to a fake device whose focused text field has `before` and
+/// `after` as the text on each side of the cursor.
+async fn connect_field(before: &str, after: &str) -> (companion::Client, Fake) {
+    connect_with(Log {
+        text_field: DeviceText {
+            before: before.into(),
+            after: after.into(),
+            ..DeviceText::default()
+        },
+        ..Log::default()
+    })
+    .await
+}
+
+/// A fake device that answers the `_tiStart` of the connect with an error,
+/// so the text session is not started after the connect. `answers` are the
+/// answers to the later `_tiStart` requests, by request number from 2 on.
+fn failed_start(mut answers: Vec<(usize, TextStart)>) -> Log {
+    answers.push((1, TextStart::Error));
+    Log {
+        text_start_answers: answers,
+        ..Log::default()
+    }
+}
+
+/// A `_tiStart` answer that the device holds until after the limit of the
+/// client.
+fn late_text_start() -> TextStart {
+    TextStart::Held {
+        payload: field_payload("late", ""),
+        late: true,
+    }
+}
+
+/// Labels of the text messages and `_interest` events that the device read
+/// after the start messages.
+fn text_labels(log: &Watched<Log>) -> Vec<String> {
+    let labels = labels(log);
+    let after = labels.iter().skip(START.len());
+    after
+        .filter(|l| l.starts_with("_ti") || l.starts_with("_interest"))
+        .cloned()
+        .collect()
+}
+
+/// Number of messages with `label` that the device read.
+fn count(log: &Watched<Log>, label: &str) -> usize {
+    labels(log).iter().filter(|l| *l == label).count()
+}
+
+/// Whether `{:?}` of `client` shows a kept text field.
+fn field_kept(client: &companion::Client) -> bool {
+    let text = format!("{client:?}");
+    let kept = text.contains("TextState { field: true, .. }");
+    assert!(
+        kept || text.contains("TextState { field: false, .. }"),
+        "{text}"
+    );
+    kept
+}
+
+/// A text event of the device.
+const fn device_event(id: &'static str, payload: DevicePayload) -> TextEvent {
+    TextEvent { id, payload }
+}
+
+/// Makes the device send `events`, and waits until it sent them.
+async fn device_sends(log: &Watched<Log>, events: Vec<TextEvent>) {
+    let sent = log.lock().unwrap().sent_text_events.len() + events.len();
+    log.lock().unwrap().text_events = events;
+    log.wait(|l| l.text_events.is_empty() && l.sent_text_events.len() == sent)
+        .await;
+}
+
+/// The next event of `events`, which must be a text event.
+async fn next_text_event(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Event {
+    loop {
+        let event = tokio::time::timeout(WAIT_LIMIT, events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if is_text_event(event) {
+            return event;
+        }
+    }
+}
+
+/// True for the three text events.
+const fn is_text_event(event: Event) -> bool {
+    matches!(
+        event,
+        Event::TextInputStarted | Event::TextInputStopped | Event::TextInputChanged
+    )
+}
+
+/// The text events that wait in `events`, in their order.
+fn text_events(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Vec<Event> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| is_text_event(*event))
+        .collect()
+}
+
+/// What the library keeps of the focused text field, as the two reads give
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeptText {
+    /// No text field has focus.
+    None,
+    /// The field: the text before and after the cursor, the title and the
+    /// secure flag.
+    Field(String, String, Option<String>, Option<bool>),
+    /// The reads fail with `InvalidField` for this name.
+    Unreadable(&'static str),
+}
+
+/// A [`KeptText::Field`].
+fn kept(before: &str, after: &str, title: Option<&str>, secure: Option<bool>) -> KeptText {
+    KeptText::Field(
+        before.into(),
+        after.into(),
+        title.map(str::to_owned),
+        secure,
+    )
+}
+
+/// Reads the kept text field with `text_field`, and checks that `text`
+/// gives the same.
+async fn kept_text(client: &companion::Client) -> KeptText {
+    let text = client.text().await;
+    match client.text_field().await {
+        Ok(None) => {
+            assert_eq!(text.unwrap(), None);
+            KeptText::None
+        }
+        Ok(Some(field)) => {
+            let whole = format!("{}{}", field.text_before, field.text_after);
+            assert_eq!(text.unwrap(), Some(whole));
+            KeptText::Field(
+                field.text_before,
+                field.text_after,
+                field.title,
+                field.secure,
+            )
+        }
+        Err(Error::Companion(ratv_companion::Error::InvalidField(name))) => {
+            let err = text.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::Companion(ratv_companion::Error::InvalidField(n)) if n == name
+                ),
+                "{err}"
+            );
+            KeptText::Unreadable(name)
+        }
+        Err(err) => panic!("unexpected {err}"),
+    }
+}
+
+/// Payloads of a `_tiStart` answer or a `_tiStarted` event, each with a
+/// name and the field that the library keeps after it.
+fn start_payloads() -> Vec<(&'static str, DevicePayload, KeptText)> {
+    let full = field_payload("ab", "cd");
+    let search = kept("ab", "cd", Some("Search"), Some(false));
+    let document = |before, after| Some(DeviceDocument { before, after });
+    vec![
+        ("field", full.clone(), search.clone()),
+        ("no _tiD", DevicePayload::EMPTY, KeptText::None),
+        (
+            "prompt and title",
+            DevicePayload {
+                traits: Some(DeviceTraits {
+                    prompt: Some("Prompt".into()),
+                    title: Some("Title".into()),
+                    secure: Some(true),
+                }),
+                ..full.clone()
+            },
+            kept("ab", "cd", Some("Prompt"), Some(true)),
+        ),
+        // The title of the field before does not stay.
+        (
+            "only a session UUID",
+            DevicePayload {
+                document: None,
+                traits: None,
+                ..full.clone()
+            },
+            kept("", "", None, None),
+        ),
+        (
+            "$null texts",
+            DevicePayload {
+                document: document(Text::Null, Text::Null),
+                ..full.clone()
+            },
+            kept("", "", Some("Search"), Some(false)),
+        ),
+        (
+            "no text after the cursor",
+            DevicePayload {
+                document: document(Text::Set("ab".into()), Text::Missing),
+                ..full.clone()
+            },
+            kept("ab", "", Some("Search"), Some(false)),
+        ),
+        (
+            "no _tiV",
+            DevicePayload {
+                version: None,
+                ..full.clone()
+            },
+            search.clone(),
+        ),
+        (
+            "_tiV 2",
+            DevicePayload {
+                version: Some(2),
+                ..full.clone()
+            },
+            KeptText::None,
+        ),
+        (
+            "_tiV 2, no plist",
+            DevicePayload {
+                version: Some(2),
+                data: PayloadData::NotPlist,
+                ..full.clone()
+            },
+            KeptText::None,
+        ),
+        (
+            "no plist",
+            DevicePayload {
+                data: PayloadData::NotPlist,
+                ..full.clone()
+            },
+            KeptText::Unreadable("_tiD"),
+        ),
+        (
+            "no session UUID",
+            DevicePayload {
+                uuid: None,
+                ..full.clone()
+            },
+            KeptText::Unreadable("sessionUUID"),
+        ),
+        (
+            "session UUID of 15 bytes",
+            DevicePayload {
+                uuid: Some(vec![7; 15]),
+                ..full.clone()
+            },
+            KeptText::Unreadable("sessionUUID"),
+        ),
+        // Readable again after payloads that were not.
+        ("field after one that was not read", full, search),
+    ]
+}
+
+/// The `_tiStart` answer of the connect sets the kept text field from its
+/// payload alone, and gives no event. The reads send no message.
+#[tokio::test]
+async fn ti_start_answer_sets_the_kept_field() {
+    for (name, payload, expected) in start_payloads() {
+        let (client, log) = connect_with_field(payload).await;
+        let mut events = client.events();
+        assert_eq!(kept_text(&client).await, expected, "{name}");
+        assert_eq!(field_kept(&client), matches!(expected, KeptText::Field(..)));
+        settle(&client).await;
+        assert_eq!(text_events(&mut events), Vec::<Event>::new(), "{name}");
+        assert_eq!(text_labels(&log), [""; 0], "{name}");
+        client.close().await.unwrap();
+        assert_eq!(close_labels(&log), CLOSE, "{name}");
+        log.assert_closes(1).await;
+    }
+}
+
+/// A `_tiStarted` event sets the kept text field from its payload alone: no
+/// part of the field before stays. A read right after the event sees the
+/// new state.
+#[tokio::test]
+async fn ti_started_event_sets_the_kept_field() {
+    let (client, log) = connect().await;
+    let mut events = client.events();
+    for (name, payload, expected) in start_payloads() {
+        device_sends(&log, vec![device_event("_tiStarted", payload)]).await;
+        let event = next_text_event(&mut events).await;
+        assert_eq!(event, Event::TextInputStarted, "{name}");
+        assert_eq!(kept_text(&client).await, expected, "{name}");
+    }
+    settle(&client).await;
+    assert_eq!(text_events(&mut events), Vec::<Event>::new());
+    assert_eq!(text_labels(&log), [""; 0]);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// After a `_tiStopped` event no text field is kept: the reads give `None`,
+/// and a write fails with `NoTextField` and sends nothing, also no
+/// `_tiStart`.
+#[tokio::test]
+async fn ti_stopped_event_drops_the_kept_field() {
+    let (client, log) = connect().await;
+    let mut events = client.events();
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("hel"));
+    device_sends(&log, vec![device_event("_tiStopped", DevicePayload::EMPTY)]).await;
+    assert_eq!(next_text_event(&mut events).await, Event::TextInputStopped);
+    assert_eq!(kept_text(&client).await, KeptText::None);
+    let err = client.set_text("a").await.unwrap_err();
+    assert!(matches!(err, Error::NoTextField), "{err}");
+    assert!(err.is_not_sent());
+    settle(&client).await;
+    assert_eq!(text_labels(&log), [""; 0]);
+    // The text session stays started.
+    client.close().await.unwrap();
+    assert_eq!(close_labels(&log), CLOSE);
+    log.assert_closes(1).await;
+}
+
+/// A `_tiC` event of the device replaces the parts of the kept field that
+/// its payload has. A read right after the event sees the new state.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn ti_c_event_changes_the_kept_field() {
+    let (client, log) = connect_with_field(field_payload("ab", "cd")).await;
+    let mut events = client.events();
+    let search = kept("ab", "cd", Some("Search"), Some(false));
+    let full = field_payload("other", "text");
+    let document = |before: &str, after| {
+        Some(DeviceDocument {
+            before: Text::Set(before.into()),
+            after,
+        })
+    };
+    // Sends one `_tiC` event with `payload`, which gives one event.
+    let changed = async |events: &mut tokio::sync::broadcast::Receiver<Event>, payload| {
+        device_sends(&log, vec![device_event("_tiC", payload)]).await;
+        assert_eq!(next_text_event(events).await, Event::TextInputChanged);
+    };
+
+    // No `_tiD`: no change and no event, also with `_tiV` 2.
+    let no_data = DevicePayload {
+        version: Some(2),
+        ..DevicePayload::EMPTY
+    };
+    let events_sent = vec![
+        device_event("_tiC", DevicePayload::EMPTY),
+        device_event("_tiC", no_data),
+    ];
+    device_sends(&log, events_sent).await;
+    settle(&client).await;
+    assert_eq!(text_events(&mut events), Vec::<Event>::new());
+    assert_eq!(kept_text(&client).await, search);
+
+    // `_tiV` 2 with a `_tiD`: no change, one event. The `_tiD` is not read.
+    for data in [PayloadData::Archive, PayloadData::NotPlist] {
+        let payload = DevicePayload {
+            version: Some(2),
+            data,
+            ..full.clone()
+        };
+        changed(&mut events, payload).await;
+        assert_eq!(kept_text(&client).await, search, "{data:?}");
+    }
+
+    // The same text: one event.
+    changed(&mut events, field_payload("ab", "cd")).await;
+    assert_eq!(kept_text(&client).await, search);
+
+    // Only the document state: the title and the secure flag stay.
+    let payload = DevicePayload {
+        uuid: None,
+        document: document("xy", Text::Set("z".into())),
+        traits: None,
+        ..full.clone()
+    };
+    changed(&mut events, payload).await;
+    let expected = kept("xy", "z", Some("Search"), Some(false));
+    assert_eq!(kept_text(&client).await, expected);
+    // A change after it has the kept session UUID: the device checks it.
+    client.append_text("!").await.unwrap();
+    settle(&client).await;
+    let expected = kept("xy!", "z", Some("Search"), Some(false));
+    assert_eq!(kept_text(&client).await, expected);
+
+    // A payload of the device replaces the own change. A document state
+    // without the text after the cursor gives an empty one.
+    let payload = DevicePayload {
+        uuid: None,
+        document: document("q", Text::Missing),
+        traits: None,
+        ..full.clone()
+    };
+    changed(&mut events, payload).await;
+    let expected = kept("q", "", Some("Search"), Some(false));
+    assert_eq!(kept_text(&client).await, expected);
+
+    // Only the traits: the texts stay.
+    let payload = DevicePayload {
+        uuid: None,
+        document: None,
+        traits: Some(DeviceTraits {
+            prompt: None,
+            title: Some("Name".into()),
+            secure: Some(true),
+        }),
+        ..full.clone()
+    };
+    changed(&mut events, payload).await;
+    let named = kept("q", "", Some("Name"), Some(true));
+    assert_eq!(kept_text(&client).await, named);
+
+    // Another session UUID: the next change has it, which the device checks.
+    let payload = DevicePayload {
+        uuid: Some(vec![9; 16]),
+        document: None,
+        traits: None,
+        ..full.clone()
+    };
+    changed(&mut events, payload).await;
+    assert_eq!(kept_text(&client).await, named);
+    client.append_text("r").await.unwrap();
+    settle(&client).await;
+    assert_eq!(log.lock().unwrap().text_operations.len(), 2);
+    let named = kept("qr", "", Some("Name"), Some(true));
+    assert_eq!(kept_text(&client).await, named);
+
+    // Not a plist: not readable. Every text call fails and sends nothing.
+    let payload = DevicePayload {
+        data: PayloadData::NotPlist,
+        ..full.clone()
+    };
+    changed(&mut events, payload).await;
+    assert_eq!(kept_text(&client).await, KeptText::Unreadable("_tiD"));
+    // Without a kept field, a payload without a session UUID changes nothing.
+    let no_uuid = DevicePayload {
+        uuid: None,
+        ..full.clone()
+    };
+    changed(&mut events, no_uuid.clone()).await;
+    assert_eq!(kept_text(&client).await, KeptText::Unreadable("_tiD"));
+    // One with a session UUID gives a field, from the payload alone.
+    let payload = DevicePayload {
+        traits: None,
+        ..full.clone()
+    };
+    changed(&mut events, payload).await;
+    assert_eq!(kept_text(&client).await, kept("other", "text", None, None));
+
+    // The same from "no field".
+    device_sends(&log, vec![device_event("_tiStopped", DevicePayload::EMPTY)]).await;
+    assert_eq!(next_text_event(&mut events).await, Event::TextInputStopped);
+    changed(&mut events, no_uuid).await;
+    assert_eq!(kept_text(&client).await, KeptText::None);
+    changed(&mut events, full).await;
+    let expected = kept("other", "text", Some("Search"), Some(false));
+    assert_eq!(kept_text(&client).await, expected);
+
+    settle(&client).await;
+    assert_eq!(text_events(&mut events), Vec::<Event>::new());
+    assert_eq!(text_labels(&log), ["_tiC", "_tiC"]);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// In the state "not readable", each text call fails with the error of the
+/// payload and sends nothing.
+#[tokio::test]
+async fn text_calls_fail_while_the_field_is_not_readable() {
+    let payload = DevicePayload {
+        data: PayloadData::NotPlist,
+        ..field_payload("ab", "cd")
+    };
+    let (client, log) = connect_with_field(payload).await;
+    assert_eq!(kept_text(&client).await, KeptText::Unreadable("_tiD"));
+    for result in [
+        client.set_text("a").await,
+        client.append_text("a").await,
+        client.append_text("").await,
+        client.clear_text().await,
+        client.delete_text(1).await,
+        client.delete_text(0).await,
+    ] {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Companion(ratv_companion::Error::InvalidField("_tiD"))
+            ),
+            "{err}"
+        );
+    }
+    settle(&client).await;
+    assert_eq!(text_labels(&log), [""; 0]);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// The connect registers the three text events right before `_tiStart`,
+/// one `_interest` event for each, also when the device answers `_tiStart`
+/// with an error. `close` removes them in the same order.
+#[tokio::test]
+async fn text_registrations_come_before_ti_start() {
+    let (client, log) = connect_with(failed_start(vec![])).await;
+    assert_eq!(labels(&log), START);
+    client.close().await.unwrap();
+    {
+        let l = log.lock().unwrap();
+        let interests = l.seen.messages.iter().filter(|m| m.id == "_interest");
+        let text: Vec<_> = interests
+            .filter(|m| {
+                let mut names = m.register.iter().chain(&m.deregister).flatten();
+                names.any(|n| TEXT_EVENTS.contains(&n.as_str()))
+            })
+            .map(|m| (m.register.clone(), m.deregister.clone()))
+            .collect();
+        let one = |name: &str| Some(vec![name.to_owned()]);
+        let mut expected: Vec<_> = TEXT_EVENTS.iter().map(|n| (one(n), None)).collect();
+        expected.extend(TEXT_EVENTS.iter().map(|n| (None, one(n))));
+        assert_eq!(text, expected);
+    }
+    assert_eq!(close_labels(&log), close_without(&["_tiStop"]));
+    log.assert_closes(1).await;
+}
+
+/// On a started text session, the text calls send no `_tiStart`, no
+/// `_tiStop` and no `_interest`, and the reads send no message.
+#[tokio::test]
+async fn text_calls_use_the_text_session_of_the_connect() {
+    let (client, log) = connect().await;
+    settle(&client).await;
+    let before = labels(&log).len();
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("hel"));
+    assert!(client.text_field().await.unwrap().is_some());
+    // Only the request of `settle`.
+    settle(&client).await;
+    assert_eq!(labels(&log).len(), before + 1);
+
+    client.append_text("lo").await.unwrap();
+    client.delete_text(1).await.unwrap();
+    client.set_text("abc").await.unwrap();
+    client.clear_text().await.unwrap();
+    assert_eq!(client.text().await.unwrap().as_deref(), Some(""));
+    settle(&client).await;
+    assert_eq!(text_labels(&log), ["_tiC"; 4]);
+    client.close().await.unwrap();
+    assert_eq!(count(&log, "_tiStart"), 1);
+    assert_eq!(count(&log, "_tiStop"), 1);
+    log.assert_closes(1).await;
+}
+
+/// Connects to a fake device with `log`, with a step limit of 5 s on a
+/// paused clock.
+async fn connect_paused(log: Log) -> (companion::Client, Fake) {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(log);
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    pause_clock();
+    let opts = step_options();
+    let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+    let client = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .unwrap();
+    (client, log)
+}
+
+/// When the `_tiStart` of the connect got no answer in time, the first text
+/// call sends one, and the next call sends none.
+#[tokio::test]
+async fn first_text_call_starts_a_text_session_that_is_not_started() {
+    let log = Log {
+        text_start_answers: vec![(1, TextStart::Silent)],
+        ..Log::default()
+    };
+    let (client, log) = connect_paused(log).await;
+    assert_eq!(count(&log, "_tiStart"), 1);
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("hel"));
+    assert_eq!(count(&log, "_tiStart"), 2);
+    client.append_text("p").await.unwrap();
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("help"));
+    settle(&client).await;
+    assert_eq!(text_labels(&log), ["_tiStart", "_tiC"]);
+    client.close().await.unwrap();
+    assert_eq!(close_labels(&log), CLOSE);
+    log.assert_closes(1).await;
+}
+
+/// A `_tiStart` of the connect without an answer at the step limit is not
+/// kept: its late answer is dropped, and the first text call sends
+/// `_tiStart`.
+#[tokio::test]
+async fn late_answer_to_the_ti_start_of_the_connect_is_dropped() {
+    let log = Log {
+        text_start_answers: vec![(1, late_text_start())],
+        ..Log::default()
+    };
+    let (client, log) = connect_paused(log).await;
+    log.lock().unwrap().release(Held::Text);
+    log.wait(|l| l.held.is_empty() && l.released.is_empty())
+        .await;
+    // Its answer comes after the late one.
+    settle(&client).await;
+    assert!(!field_kept(&client));
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("hel"));
+    assert_eq!(count(&log, "_tiStart"), 2);
+    client.close().await.unwrap();
+    assert_eq!(close_labels(&log), CLOSE);
+    log.assert_closes(1).await;
+}
+
+/// An answer that comes after the limit of its `_tiStart` is dropped, and
+/// the next call sends `_tiStart` again: with a call that waited until the
+/// limit, and with a call whose future was dropped before the limit.
+#[tokio::test]
+async fn late_answer_to_the_ti_start_of_a_text_call_is_dropped() {
+    for waited in [true, false] {
+        let log = failed_start(vec![(2, late_text_start())]);
+        let (client, log) = connect_with(log).await;
+        pause_clock();
+        if waited {
+            let err = client.text().await.unwrap_err();
+            assert!(matches!(err, Error::NoAnswer("_tiStart")), "{err}");
+            assert!(!err.is_not_sent());
+        } else {
+            // Own limit: the call must still wait when it is dropped.
+            let call = tokio::time::timeout(Duration::from_secs(1), client.text()).await;
+            assert!(call.is_err(), "{call:?}");
+            // Past the limit of the `_tiStart`.
+            tokio::time::sleep(WAIT_LIMIT).await;
+        }
+        log.lock().unwrap().release(Held::Text);
+        log.wait(|l| l.held.is_empty() && l.released.is_empty())
+            .await;
+        // Its answer comes after the late one.
+        settle(&client).await;
+        assert!(!field_kept(&client), "{waited}");
+        assert_eq!(client.text().await.unwrap().as_deref(), Some("hel"));
+        assert_eq!(count(&log, "_tiStart"), 3, "{waited}");
+        client.close().await.unwrap();
+        assert_eq!(close_labels(&log), CLOSE, "{waited}");
+        log.assert_closes(1).await;
+        tokio::time::resume();
+    }
+}
+
+/// A `_tiStarted` event sets the kept field also while the text session is
+/// not started. The next call still sends `_tiStart`, and its answer
+/// replaces the field.
+#[tokio::test]
+async fn ti_started_event_is_read_before_the_text_session_starts() {
+    let (client, log) = connect_with(Log {
+        no_text_field: true,
+        ..failed_start(vec![])
+    })
+    .await;
+    let mut events = client.events();
+    assert!(!field_kept(&client));
+    let started = device_event("_tiStarted", field_payload("ab", "cd"));
+    device_sends(&log, vec![started]).await;
+    assert_eq!(next_text_event(&mut events).await, Event::TextInputStarted);
+    assert!(field_kept(&client));
+    assert_eq!(count(&log, "_tiStart"), 1);
+    // The answer has no text field.
+    assert_eq!(client.text().await.unwrap(), None);
+    assert_eq!(count(&log, "_tiStart"), 2);
+    assert!(!field_kept(&client));
+    client.close().await.unwrap();
+    assert_eq!(close_labels(&log), CLOSE);
+    log.assert_closes(1).await;
+}
+
+/// A call that is polled only after a newer `_tiStart` finished starts
+/// again: on a started text session it returns the field, and after a
+/// close it fails with `Closed`.
+#[tokio::test]
+async fn text_call_polled_after_a_newer_ti_start_starts_again() {
+    for close in [false, true] {
+        let mut answers = vec![(2, TextStart::Error)];
+        if close {
+            answers.push((3, TextStart::Error));
+        }
+        let (client, log) = connect_with(failed_start(answers)).await;
+        let mut first = std::pin::pin!(client.text());
+        // Queues the second `_tiStart`.
+        assert!(poll_once(first.as_mut()).is_none());
+        log.wait(|l| l.text_starts == 2).await;
+        // Its answer comes after the error answer.
+        settle(&client).await;
+        // The third `_tiStart` finishes before the first call runs again.
+        let second = client.text().await;
+        assert_eq!(count(&log, "_tiStart"), 3);
+        let first = if close {
+            let err = second.unwrap_err();
+            assert!(matches!(err, Error::Companion(_)), "{err}");
+            client.close().await.unwrap();
+            let err = tokio::time::timeout(WAIT_LIMIT, first)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(err, Error::Closed), "{err}");
+            assert!(err.is_not_sent());
+            None
+        } else {
+            assert_eq!(second.unwrap().as_deref(), Some("hel"));
+            let first = tokio::time::timeout(WAIT_LIMIT, first).await.unwrap();
+            client.close().await.unwrap();
+            first.unwrap()
+        };
+        assert_eq!(first.is_some(), !close);
+        assert_eq!(count(&log, "_tiStart"), 3, "{close}");
+        log.assert_closes(1).await;
+    }
+}
+
+/// Two calls at the same time while no `_tiStart` waits send one
+/// `_tiStart`, and both get its result: the field, the error answer, or
+/// `NoAnswer`. A failed `_tiStart` without an answer is no silent timeout.
+#[tokio::test]
+async fn text_calls_at_the_same_time_share_one_ti_start() {
+    // Both get the field.
+    let (client, log) = connect_with(failed_start(vec![])).await;
+    let (text, field) = tokio::join!(client.text(), client.text_field());
+    assert_eq!(text.unwrap().as_deref(), Some("hel"));
+    assert_eq!(field.unwrap().unwrap().text_before, "hel");
+    assert_eq!(count(&log, "_tiStart"), 2);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+
+    // Both fail with the error answer, and no `_tiC` is sent. The next call
+    // sends `_tiStart` again.
+    let (client, log) = connect_with(failed_start(vec![(2, TextStart::Error)])).await;
+    let (append, set) = tokio::join!(client.append_text("x"), client.set_text("y"));
+    for err in [append.unwrap_err(), set.unwrap_err()] {
+        assert!(
+            matches!(
+                err,
+                Error::Companion(ratv_companion::Error::Device { code: 58_822, .. })
+            ),
+            "{err}"
+        );
+    }
+    assert_eq!(count(&log, "_tiStart"), 2);
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("hel"));
+    settle(&client).await;
+    assert_eq!(text_labels(&log), ["_tiStart", "_tiStart"]);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+
+    // Both fail with `NoAnswer`, and the connection stays open.
+    let mut opts = options();
+    opts.max_silent_timeouts = 1;
+    let log = failed_start(vec![(2, TextStart::Silent)]);
+    let (client, log) = connect_with_options(log, &opts).await;
+    pause_clock();
+    let (text, field) = tokio::join!(client.text(), client.text_field());
+    let err = text.unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("_tiStart")), "{err}");
+    let err = field.unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("_tiStart")), "{err}");
+    assert_eq!(count(&log, "_tiStart"), 2);
+    assert!(client.is_connected());
+    client.press(HidCommand::Select).await.unwrap();
+    client.close().await.unwrap();
+    assert_eq!(close_labels(&log), close_without(&["_tiStop"]));
+    log.assert_closes(1).await;
+}
+
+/// A call that waited for a `_tiStart` that failed gets the error of that
+/// `_tiStart`, also when it runs again only after another call queued a new
+/// one.
+#[tokio::test]
+async fn text_call_gets_the_result_of_its_own_ti_start() {
+    let held = TextStart::Held {
+        payload: field_payload("three", ""),
+        late: false,
+    };
+    let log = failed_start(vec![(2, TextStart::Error), (3, held)]);
+    let (client, log) = connect_with(log).await;
+    let mut first = std::pin::pin!(client.text());
+    assert!(poll_once(first.as_mut()).is_none());
+    log.wait(|l| l.text_starts == 2).await;
+    // Its answer comes after the error answer.
+    settle(&client).await;
+    let mut second = std::pin::pin!(client.text());
+    assert!(poll_once(second.as_mut()).is_none());
+    log.wait(|l| l.held.iter().any(|(_, h, _)| *h == Held::Text))
+        .await;
+    let err = tokio::time::timeout(WAIT_LIMIT, first)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, Error::Companion(_)), "{err}");
+    log.lock().unwrap().release(Held::Text);
+    let second = tokio::time::timeout(WAIT_LIMIT, second).await.unwrap();
+    assert_eq!(second.unwrap().as_deref(), Some("three"));
+    assert_eq!(count(&log, "_tiStart"), 3);
+    client.close().await.unwrap();
+    assert_eq!(close_labels(&log), CLOSE);
+    log.assert_closes(1).await;
+}
+
+/// While the device does not read, a `text` call whose future is dropped
+/// leaves its `_tiStart` in the outbox. A second call after the limit
+/// removes it, queues its own and fails with `SendTimeout`. The device gets
+/// no `_tiStart` from either call.
+#[tokio::test]
+async fn second_text_call_removes_a_ti_start_that_was_not_sent() {
+    let log = Fake::new(failed_start(vec![]));
+    let mut opts = options();
+    opts.max_silent_timeouts = 0;
+    let (client, log, blocked) = connect_gated_options(log, opts).await;
+    pause_clock();
+    block_writes(&client, &blocked).await;
+    {
+        let mut call = std::pin::pin!(client.text());
+        assert!(poll_once(call.as_mut()).is_none());
+    }
+    // Past the limit of 100 ms.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let err = client.text().await.unwrap_err();
+    assert!(matches!(err, Error::SendTimeout("_tiStart")), "{err}");
+    assert!(err.is_not_sent());
+    unblock_writes(&blocked);
+    settle(&client).await;
+    assert_eq!(text_labels(&log), [""; 0]);
+    client.close().await.unwrap();
+    assert_eq!(count(&log, "_tiStart"), 1);
+    log.assert_closes(1).await;
+}
+
+/// A `_tiStart` that does not fit in the outbox fails only that call. The
+/// next call sends `_tiStart`.
+#[tokio::test]
+async fn text_call_with_full_outbox_fails_alone() {
+    let log = Fake::new(failed_start(vec![]));
+    let mut opts = options();
+    opts.max_silent_timeouts = 0;
+    let (client, log, blocked) = connect_gated_options(log, opts).await;
+    pause_clock();
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let err = client.text().await.unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    assert!(err.is_not_sent());
+    unblock_writes(&blocked);
+    settle_full(&client).await;
+    assert_eq!(count(&log, "_tiStart"), 1);
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("hel"));
+    assert_eq!(count(&log, "_tiStart"), 2);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// A call that waits for a `_tiStart` that is still in the outbox fails
+/// with `Disconnected` when the connection closes.
+#[tokio::test]
+async fn text_call_fails_when_the_connection_closes_before_ti_start_is_sent() {
+    let log = Fake::new(failed_start(vec![]));
+    let mut opts = options();
+    opts.max_silent_timeouts = 0;
+    let (client, log, blocked) = connect_gated_options(log, opts).await;
+    block_writes(&client, &blocked).await;
+    // `biased` polls the call first, which queues the `_tiStart`.
+    let fail = async {
+        fail_writes(&blocked);
+    };
+    let both = async { tokio::join!(biased; client.text(), fail) };
+    let (result, ()) = tokio::time::timeout(WAIT_LIMIT, both).await.unwrap();
+    let err = result.unwrap_err();
+    assert!(matches!(err, Error::Disconnected), "{err}");
+    assert!(!err.is_not_sent());
+    assert!(!client.is_connected());
+    // Only writes fail, so the task still closes gracefully.
+    log.assert_closes(1).await;
+    assert_eq!(count(&log, "_tiStart"), 1);
+}
+
+/// Each text call on a closed connection fails with `Closed`, before
+/// anything else.
+#[tokio::test]
+async fn text_calls_on_a_closed_connection_fail() {
+    for log in [Log::default(), failed_start(vec![])] {
+        let (client, log) = connect_with(log).await;
+        client.close().await.unwrap();
+        let reads = [
+            client.text().await.map(drop),
+            client.text_field().await.map(drop),
+        ];
+        let writes = [
+            client.set_text("a").await,
+            client.append_text("a").await,
+            client.clear_text().await,
+            client.delete_text(1).await,
+        ];
+        for result in reads.into_iter().chain(writes) {
+            let err = result.unwrap_err();
+            assert!(matches!(err, Error::Closed), "{err}");
+            assert!(err.is_not_sent());
+        }
+        log.assert_closes(1).await;
+    }
+}
+
+/// A write without a text field that had to send `_tiStart` first fails
+/// with `NoTextField` and sends no `_tiC`.
+#[tokio::test]
+async fn text_call_without_field_after_its_own_ti_start() {
+    let (client, log) = connect_with(Log {
+        no_text_field: true,
+        ..failed_start(vec![])
+    })
+    .await;
+    let err = client.set_text("a").await.unwrap_err();
+    assert!(matches!(err, Error::NoTextField), "{err}");
+    assert!(err.is_not_sent());
+    settle(&client).await;
+    assert_eq!(text_labels(&log), ["_tiStart"]);
+    client.close().await.unwrap();
+    assert_eq!(close_labels(&log), CLOSE);
+    log.assert_closes(1).await;
+}
+
+/// A connect future that still waits.
+type Connecting = std::pin::Pin<Box<dyn Future<Output = Result<companion::Client, Error>> + Send>>;
+
+/// Starts a connect to a fake device with `log`, with a step limit of 5 s
+/// on a paused clock, and polls it for 1 s, in which it must not end.
+async fn waiting_connect(log: Log) -> (Connecting, Fake) {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(log);
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    pause_clock();
+    let mut connect: Connecting = Box::pin(async move {
+        companion::Client::connect_stream(client_io, &creds, &step_options()).await
+    });
+    // Own limit: the connect waits for an answer that the device holds.
+    let waits = tokio::time::timeout(Duration::from_secs(1), &mut connect).await;
+    assert!(waits.is_err(), "the connect ended");
+    (connect, log)
+}
+
+/// The close messages without the three text names, `_tiStop` and
+/// `_touchStop`: the ones of a session whose text registration was not
+/// queued.
+fn close_before_text() -> Vec<&'static str> {
+    close_without(&[
+        "_interest -_tiStarted",
+        "_interest -_tiStopped",
+        "_interest -_tiC",
+        "_tiStop",
+        "_touchStop",
+    ])
+}
+
+/// A connect future that is dropped during pair-verify closes the
+/// connection at once: the device reads the first pair-verify frame and
+/// then the end of the stream.
+#[tokio::test]
+async fn dropped_connect_during_pair_verify_sends_nothing() {
+    let (creds, _controller) = pair().await;
+    let (client_io, mut device_io) = tokio::io::duplex(8192);
+    // Reads, and never answers.
+    let device = tokio::spawn(async move {
+        let mut conn = Connection::new();
+        let mut frames = Vec::new();
+        while let Some(frame) = read_frame(&mut device_io, &mut conn).await {
+            frames.push(frame.ty);
+        }
+        frames
+    });
+    pause_clock();
+    let opts = step_options();
+    let mut connect = Box::pin(companion::Client::connect_stream(client_io, &creds, &opts));
+    // Own limit: the connect waits for the pair-verify answer.
+    let waits = tokio::time::timeout(Duration::from_secs(1), &mut connect).await;
+    assert!(waits.is_err(), "the connect ended");
+    drop(connect);
+    let frames = tokio::time::timeout(WAIT_LIMIT, device)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frames, [FrameType::PAIR_VERIFY_START]);
+}
+
+/// A connect future that is dropped sends the close messages of the state
+/// at the drop, and nothing else.
+#[tokio::test]
+async fn dropped_connect_sends_the_close_messages_of_its_state() {
+    let no_ti_stop = close_without(&["_tiStop"]);
+    for (name, log, start, close) in [
+        // No session: the answer to `_sessionStart` is held.
+        (
+            "_sessionStart held",
+            Log {
+                session_start: SessionStartAnswer::Held,
+                ..Log::default()
+            },
+            &START[..],
+            Vec::new(),
+        ),
+        // The text registration is not queued.
+        (
+            "TVRCSessionStart held",
+            Log {
+                tv_remote_start: Answer::Held,
+                ..Log::default()
+            },
+            &START[..13],
+            close_before_text(),
+        ),
+        // The `_tiStart` waits: the text session is not started.
+        (
+            "_tiStart held",
+            Log {
+                text_start_answers: vec![(1, late_text_start())],
+                ..Log::default()
+            },
+            &START[..],
+            no_ti_stop,
+        ),
+        // Only the power state fetch has no answer.
+        (
+            "FetchAttentionState silent",
+            Log {
+                no_attention: true,
+                ..Log::default()
+            },
+            &START[..],
+            CLOSE.to_vec(),
+        ),
+    ] {
+        let (connect, log) = waiting_connect(log).await;
+        drop(connect);
+        log.assert_closes(1).await;
+        assert_eq!(labels(&log), [start, close.as_slice()].concat(), "{name}");
+        tokio::time::resume();
+    }
+}
+
+/// A connect future that is dropped right after the background task read
+/// the `_sessionStart` answer, with no poll in between, stops the session.
+#[tokio::test]
+async fn dropped_connect_after_the_task_read_the_session_answer_stops_the_session() {
+    let (connect, log) = waiting_connect(Log {
+        session_start: SessionStartAnswer::Held,
+        tv_remote_start: Answer::Held,
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(labels(&log), START[..13]);
+    log.lock().unwrap().release(Held::Session);
+    // The clock moves only when all tasks wait, so the task has read the
+    // answer. The connect future is not polled.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(connect);
+    log.assert_closes(1).await;
+    let close = close_before_text();
+    assert_eq!(labels(&log), [&START[..13], close.as_slice()].concat());
+}
+
+/// A `_sessionStart` answer without a `_sid` fails the connect, and the
+/// device gets no close message.
+#[tokio::test]
+async fn session_start_answer_without_id_fails_connect() {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(Log {
+        session_start: SessionStartAnswer::NoId,
+        ..Log::default()
+    });
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let opts = options();
+    let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+    let err = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            Error::Companion(ratv_companion::Error::InvalidField("_sid"))
+        ),
+        "{err}"
+    );
+    log.assert_closes(1).await;
+    assert_eq!(labels(&log), START);
+}
+
+/// A `_sessionStart` answer that the background task reads after the step
+/// limit starts no session, also when the connect future reads it: the
+/// connect fails with `Timeout`, and the device gets no close message.
+#[tokio::test]
+async fn late_session_start_answer_fails_connect() {
+    let (connect, log) = waiting_connect(Log {
+        session_start: SessionStartAnswer::Held,
+        ..Log::default()
+    })
+    .await;
+    // Past the step limit of 5 s, with no poll of the connect future.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    log.lock().unwrap().release(Held::Session);
+    // The task reads the late answer.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let err = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::Timeout), "{err}");
+    log.assert_closes(1).await;
+    assert_eq!(labels(&log), START);
+}
+
+/// `deletionCount` and `insertionText` of each `_tiC` event that the device
+/// read.
+fn edits(log: &Watched<Log>) -> Vec<(Option<i64>, Option<String>)> {
+    let log = log.lock().unwrap();
+    let operations = log.text_operations.iter();
+    operations.map(|o| (o.delete, o.insert.clone())).collect()
+}
+
+/// An entry of [`edits`].
+fn edit(delete: Option<i64>, insert: Option<&str>) -> (Option<i64>, Option<String>) {
+    (delete, insert.map(str::to_owned))
+}
+
+/// Sets the text field of the device, and makes it send a `_tiC` event with
+/// the field.
+async fn device_field(client: &companion::Client, log: &Watched<Log>, before: &str, after: &str) {
+    let payload = {
+        let mut log = log.lock().unwrap();
+        log.text_field.before = before.into();
+        log.text_field.after = after.into();
+        DevicePayload::of(&log.text_field)
+    };
+    device_sends(log, vec![device_event("_tiC", payload)]).await;
+    // Its answer comes after the event.
+    settle(client).await;
+}
+
+/// The reads give the text on both sides of the cursor.
+#[tokio::test]
+async fn text_reads_with_the_cursor_in_the_middle() {
+    let (client, log) = connect_field("ab", "cd").await;
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("abcd"));
+    let field = client.text_field().await.unwrap().unwrap();
+    assert_eq!(field.text_before, "ab");
+    assert_eq!(field.text_after, "cd");
+    assert_eq!(field.title.as_deref(), Some("Search"));
+    assert_eq!(field.secure, Some(false));
+    assert_eq!(client.text_field().await.unwrap(), Some(field));
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// Each write sends one `_tiC` event with the count and the text of its
+/// change, or nothing when there is nothing to change, and makes the same
+/// change to the kept field. A write of the library gives no event.
+#[tokio::test]
+async fn text_writes_send_one_event_each() {
+    let (client, log) = connect_field("abc", "").await;
+    let mut events = client.events();
+    // The kept text is the text of the device after each change.
+    let same_text = async |expected: &str| {
+        settle(&client).await;
+        assert_eq!(log.lock().unwrap().text_field.before, expected);
+        assert_eq!(client.text().await.unwrap().as_deref(), Some(expected));
+    };
+
+    client.append_text("d").await.unwrap();
+    // No device event in between: the count is the one of the kept text.
+    client.set_text("x").await.unwrap();
+    same_text("x").await;
+    client.set_text("abc").await.unwrap();
+    client.set_text("de").await.unwrap();
+    same_text("de").await;
+    client.set_text("hello").await.unwrap();
+    client.clear_text().await.unwrap();
+    same_text("").await;
+    let expected = [
+        edit(None, Some("d")),
+        edit(Some(4), Some("x")),
+        edit(Some(1), Some("abc")),
+        edit(Some(3), Some("de")),
+        edit(Some(2), Some("hello")),
+        edit(Some(5), None),
+    ];
+    assert_eq!(edits(&log), expected);
+
+    // Nothing to change on an empty field.
+    client.append_text("").await.unwrap();
+    client.clear_text().await.unwrap();
+    client.set_text("").await.unwrap();
+    client.delete_text(1).await.unwrap();
+    client.delete_text(0).await.unwrap();
+    same_text("").await;
+    assert_eq!(edits(&log).len(), expected.len());
+
+    // An empty text is set as `clear_text` does it.
+    client.append_text("ab").await.unwrap();
+    client.append_text("").await.unwrap();
+    client.delete_text(0).await.unwrap();
+    client.set_text("").await.unwrap();
+    same_text("").await;
+    let last = [edit(None, Some("ab")), edit(Some(2), None)];
+    assert_eq!(edits(&log)[expected.len()..], last);
+
+    assert_eq!(text_events(&mut events), Vec::<Event>::new());
+    assert_eq!(text_labels(&log), ["_tiC"; 8]);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// `set_text` and `clear_text` count the text on both sides of the cursor,
+/// in UTF-16 code units, and leave no text after the cursor in the kept
+/// field.
+#[tokio::test]
+async fn set_and_clear_count_the_whole_text() {
+    let (client, log) = connect_field("ab", "cd").await;
+    client.set_text("x").await.unwrap();
+    assert_eq!(
+        kept_text(&client).await,
+        kept("x", "", Some("Search"), Some(false))
+    );
+    device_field(&client, &log, "ab", "cd").await;
+    client.clear_text().await.unwrap();
+    assert_eq!(
+        kept_text(&client).await,
+        kept("", "", Some("Search"), Some(false))
+    );
+
+    // "a" and an emoji outside the BMP are three code units, "e" with
+    // U+0301 is two.
+    device_field(&client, &log, "a\u{1F600}", "e\u{301}").await;
+    client.set_text("z").await.unwrap();
+    device_field(&client, &log, "a\u{1F600}", "e\u{301}").await;
+    client.clear_text().await.unwrap();
+    settle(&client).await;
+    let expected = [
+        edit(Some(4), Some("x")),
+        edit(Some(4), None),
+        edit(Some(5), Some("z")),
+        edit(Some(5), None),
+    ];
+    assert_eq!(edits(&log), expected);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// `delete_text` sends its count as given and removes grapheme clusters
+/// before the cursor from the kept text, as the device does. The text after
+/// the cursor stays.
+#[tokio::test]
+async fn delete_text_counts_grapheme_clusters() {
+    let (client, log) = connect_field("abc", "").await;
+    // The kept text before the cursor is the one of the device.
+    let same_text = async |expected: &str| {
+        settle(&client).await;
+        assert_eq!(log.lock().unwrap().text_field.before, expected);
+        let field = client.text_field().await.unwrap().unwrap();
+        assert_eq!(field.text_before, expected);
+    };
+    client.delete_text(1).await.unwrap();
+    same_text("ab").await;
+    // An emoji of two UTF-16 code units.
+    device_field(&client, &log, "a\u{1F600}", "").await;
+    client.delete_text(1).await.unwrap();
+    same_text("a").await;
+    // Two scalar values, one cluster.
+    device_field(&client, &log, "ae\u{301}", "").await;
+    client.delete_text(1).await.unwrap();
+    same_text("a").await;
+    // A count above the length.
+    device_field(&client, &log, "ab", "cd").await;
+    client.delete_text(5).await.unwrap();
+    same_text("").await;
+    assert_eq!(
+        kept_text(&client).await,
+        kept("", "cd", Some("Search"), Some(false))
+    );
+    // No text before the cursor, and a count of 0: nothing is sent.
+    client.delete_text(1).await.unwrap();
+    device_field(&client, &log, "ab", "cd").await;
+    client.delete_text(0).await.unwrap();
+    same_text("ab").await;
+    let expected = [
+        edit(Some(1), None),
+        edit(Some(1), None),
+        edit(Some(1), None),
+        edit(Some(5), None),
+    ];
+    assert_eq!(edits(&log), expected);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// The high and the low half of `sourceRevision` of each `_tiC` event that
+/// the device read. Fails when an event has no `sourceRevision`, or when
+/// one of its two flags is not false.
+fn revisions(log: &Watched<Log>) -> Vec<(u32, u32)> {
+    let log = log.lock().unwrap();
+    let operations = log.text_operations.iter();
+    operations
+        .map(|o| {
+            assert_eq!(o.explicit_autofill, Some(false));
+            assert_eq!(o.autofill, Some(false));
+            let revision = o.revision.unwrap().cast_unsigned();
+            let low = u32::try_from(revision & 0xFFFF_FFFF).unwrap();
+            (u32::try_from(revision >> 32).unwrap(), low)
+        })
+        .collect()
+}
+
+/// `sourceRevision` has the same high half, which is not 0, in each event
+/// of the process, and a low half that grows. Other tests of the process
+/// can take values in between.
+#[tokio::test]
+async fn source_revision_has_one_epoch_and_grows() {
+    let (first, first_log) = connect().await;
+    let (second, second_log) = connect().await;
+    first.append_text("a").await.unwrap();
+    first.set_text("b").await.unwrap();
+    settle(&first).await;
+    second.append_text("c").await.unwrap();
+    settle(&second).await;
+    let [(epoch, one), (same, two)]: [_; 2] = revisions(&first_log).try_into().unwrap();
+    let [(other, three)]: [_; 1] = revisions(&second_log).try_into().unwrap();
+    assert_ne!(epoch, 0);
+    assert_eq!((same, other), (epoch, epoch));
+    assert!(one < two && two < three, "{one} {two} {three}");
+    first.close().await.unwrap();
+    second.close().await.unwrap();
+    first_log.assert_closes(1).await;
+    second_log.assert_closes(1).await;
+}
+
+/// A write that does not fit in the outbox fails with `QueueFull`, and the
+/// kept field stays.
+#[tokio::test]
+async fn text_write_with_full_outbox_keeps_the_field() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    for result in [
+        client.append_text("p").await,
+        client.set_text("x").await,
+        client.clear_text().await,
+        client.delete_text(1).await,
+    ] {
+        let err = result.unwrap_err();
+        assert!(matches!(err, Error::QueueFull), "{err}");
+        assert!(err.is_not_sent());
+    }
+    assert_eq!(client.text().await.unwrap().as_deref(), Some("hel"));
+    unblock_writes(&blocked);
+    settle_full(&client).await;
+    assert_eq!(text_labels(&log), [""; 0]);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// Writes from two tasks at the same time give two events, and the count of
+/// the second one fits the text after the first one.
+#[tokio::test]
+async fn text_writes_from_two_tasks_are_whole_steps() {
+    let (client, log) = connect_field("hello", "").await;
+    let append = tokio::spawn({
+        let client = client.clone();
+        async move { client.append_text("!").await }
+    });
+    let clear = tokio::spawn({
+        let client = client.clone();
+        async move { client.clear_text().await }
+    });
+    for task in [append, clear] {
+        let result = tokio::time::timeout(WAIT_LIMIT, task).await.unwrap();
+        result.unwrap().unwrap();
+    }
+    settle(&client).await;
+    let edits = edits(&log);
+    let (append, clear) = (edit(None, Some("!")), |count| edit(Some(count), None));
+    let text = if edits == [append.clone(), clear(6)] {
+        ""
+    } else {
+        assert_eq!(edits, [clear(5), append]);
+        "!"
+    };
+    assert_eq!(log.lock().unwrap().text_field.before, text);
+    assert_eq!(client.text().await.unwrap().as_deref(), Some(text));
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// `{:?}` of a client with a kept text field shows only that a field is
+/// kept: no text, no title and no byte of the session UUID. After the close
+/// the text state is gone.
+#[tokio::test]
+async fn debug_of_client_shows_no_text_field_content() {
+    let (client, log) = connect_with(Log {
+        text_field: DeviceText {
+            before: "typed secret".into(),
+            after: "after it".into(),
+            title: "Field name".into(),
+            secure: true,
+        },
+        ..Log::default()
+    })
+    .await;
+    let field = client.text_field().await.unwrap().unwrap();
+    assert_eq!(field.text_before, "typed secret");
+    assert_eq!(field.title.as_deref(), Some("Field name"));
+    assert_eq!(field.secure, Some(true));
+    // The text state shows only whether a field is kept, see `field_kept`,
+    // so it has no byte of the session UUID.
+    let hidden = ["typed secret", "after it", "Field name"];
+    let assert_hidden = |text: &str| {
+        for hidden in hidden {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+    };
+    assert!(field_kept(&client));
+    assert_hidden(&format!("{client:?}"));
+    assert_hidden(&format!("{field:?}"));
+    #[cfg(feature = "mrp")]
+    {
+        let tv = ratv::AppleTv::from_clients(Some(client.clone()), None, &options()).unwrap();
+        assert_hidden(&format!("{tv:?}"));
+    }
+
+    client.close().await.unwrap();
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(reason.is_none(), "{reason:?}");
+    assert!(!field_kept(&client));
+    assert_hidden(&format!("{client:?}"));
+    let err = client.text_field().await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    log.assert_closes(1).await;
 }

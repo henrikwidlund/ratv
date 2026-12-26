@@ -12,7 +12,7 @@ use tracing::Instrument;
 
 use crate::companion::{
     self, Account, App, AttentionState, ButtonState, HidCommand, MediaControl, MediaControlFlags,
-    SwipeDirection,
+    SwipeDirection, TextField,
 };
 use crate::mrp::{
     self, Artwork, Button, ChapterJump, Command, LanguageOption, NowPlaying, PlaybackState,
@@ -408,7 +408,7 @@ impl Scrubs {
 /// | seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, artwork, volume state, mute | MRP |
 /// | now playing | MRP, with Companion merged in, else Companion |
 /// | volume | MRP, else Companion |
-/// | power, apps, accounts, text input, swipe, swipe by direction, tap | Companion |
+/// | power, apps, accounts, text input (`text`, `text_field`, `set_text`, `append_text`, `delete_text`, `clear_text`), swipe, swipe by direction, tap | Companion |
 /// | Siri | Companion, else MRP |
 ///
 /// Clones share the connections. If one protocol closes, calls that the
@@ -1929,33 +1929,104 @@ impl AppleTv {
         self.need_companion()?.tap().await
     }
 
-    /// Text before the cursor of the focused text field. Needs Companion.
-    /// Do not call the text methods at the same time: each call starts the
-    /// text session again.
+    /// The whole text of the focused text field: the text before the
+    /// cursor, followed by the text after it. `None` if no text field has
+    /// focus. Needs Companion.
+    ///
+    /// This is the text that the device reports. On tvOS 27.3, the Search
+    /// screen of the TV app sometimes reported old text right after the
+    /// screen was opened, while the screen showed other text.
+    ///
+    /// The library keeps the text field from what the device sends, so
+    /// this sends no request. The text calls can run at the same time.
+    /// The wait for a text session that is not started and the errors are
+    /// the ones of
+    /// [`companion::Client::text`](crate::companion::Client::text).
+    ///
+    /// ```no_run
+    /// # async fn run(tv: ratv::AppleTv) -> Result<(), ratv::Error> {
+    /// use ratv::companion::Event;
+    ///
+    /// let mut events = tv.companion().expect("Companion").events();
+    /// if let Some(field) = tv.text_field().await? {
+    ///     println!("{} bytes before the cursor", field.text_before.len());
+    ///     // One character before the cursor.
+    ///     tv.delete_text(1).await?;
+    ///     tv.set_text("new text").await?;
+    /// }
+    /// while let Ok(event) = events.recv().await {
+    ///     if event == Event::TextInputChanged {
+    ///         // Sends no request.
+    ///         let _text = tv.text().await?;
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn text(&self) -> Result<Option<String>, Error> {
         self.need_companion()?.text().await
     }
 
-    /// Replaces the text of the focused text field. Needs Companion. Fails with
-    /// [`Error::NoTextField`] if no text field has focus. If it fails, for
-    /// example with text that is too large ([`Error::is_too_large`]), the old
-    /// text stays. See [`text`](Self::text) for calls at the same time.
+    /// The focused text field: the text before and after the cursor, the
+    /// title and the secure flag. `None` if no text field has focus. Needs
+    /// Companion. Sends no request, and waits and fails as
+    /// [`text`](Self::text) does.
+    pub async fn text_field(&self) -> Result<Option<TextField>, Error> {
+        self.need_companion()?.text_field().await
+    }
+
+    /// Replaces the text of the focused text field: deletes the text that
+    /// the library keeps for the field and inserts `text`. Needs Companion.
+    /// `Ok` means that the change was queued; the device does not answer
+    /// it.
+    ///
+    /// Fails with [`Error::NoTextField`] if no text field has focus, and
+    /// else as [`text`](Self::text) does. If the change cannot be queued,
+    /// for example with text that is too large ([`Error::is_too_large`])
+    /// or with a full outbox ([`Error::QueueFull`]), nothing is sent and
+    /// the old text stays.
     pub async fn set_text(&self, text: &str) -> Result<(), Error> {
         self.need_companion()?.set_text(text).await
     }
 
-    /// Adds text at the cursor of the focused text field. Needs Companion. Fails with
-    /// [`Error::NoTextField`] if no text field has focus.
-    /// See [`text`](Self::text) for calls at the same time.
+    /// Adds text at the cursor of the focused text field. Needs Companion.
+    /// `Ok` means that the change was queued.
+    ///
+    /// Fails with [`Error::NoTextField`] if no text field has focus, and
+    /// else as [`set_text`](Self::set_text) does. Fails with an error
+    /// where [`Error::is_too_large`] is true, and sends nothing, when the
+    /// text of the field would be larger than the largest Companion
+    /// message.
     pub async fn append_text(&self, text: &str) -> Result<(), Error> {
         self.need_companion()?.append_text(text).await
     }
 
-    /// Removes all text of the focused text field. Needs Companion. Fails with
-    /// [`Error::NoTextField`] if no text field has focus.
-    /// See [`text`](Self::text) for calls at the same time.
+    /// Removes all text of the focused text field: deletes the text that
+    /// the library keeps for the field. Needs Companion. `Ok` means that
+    /// the change was queued.
+    ///
+    /// Fails with [`Error::NoTextField`] if no text field has focus, and
+    /// else as [`set_text`](Self::set_text) does.
     pub async fn clear_text(&self) -> Result<(), Error> {
         self.need_companion()?.clear_text().await
+    }
+
+    /// Deletes `count` characters before the cursor of the focused text
+    /// field. Needs Companion. A character is one grapheme cluster
+    /// (Unicode UAX #29), what a user sees as one character, as the Apple
+    /// TV counts it. A count above the number of characters before the
+    /// cursor deletes all of them. Text after the cursor stays. `Ok` means
+    /// that the change was queued.
+    ///
+    /// In some tvOS fields (seen in the password dialog of Settings on tvOS
+    /// 27.3), a delete of an emoji or of a combined character removes only
+    /// a part of it. The text that the library keeps then differs from the
+    /// field. Plain letters and digits are not affected.
+    ///
+    /// Fails with [`Error::NoTextField`] if no text field has focus, and
+    /// else as [`set_text`](Self::set_text) does.
+    pub async fn delete_text(&self, count: u32) -> Result<(), Error> {
+        self.need_companion()?.delete_text(count).await
     }
 
     /// Closes all connections. When the device does not read, this can take

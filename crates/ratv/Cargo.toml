@@ -20,6 +20,7 @@ companion = [
     "dep:ratv-companion",
     "dep:socket2",
     "dep:tracing",
+    "dep:unicode-segmentation",
 ]
 discovery = ["dep:ratv-discovery", "dep:socket2", "dep:tracing"]
 mrp = [
@@ -53,6 +54,7 @@ getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
 rand_core = { workspace = true, optional = true }
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 socket2 = { version = "0.6.5", features = ["all"], optional = true }
+unicode-segmentation = { version = "1.14", optional = true }
 
 [dev-dependencies]
 ratv-codec.workspace = true

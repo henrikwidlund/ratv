@@ -52,8 +52,8 @@ Companion text input, and the close of a dropped `connect` future.
   text) and `insertionText`. `clear_text` sends `deletionCount`. `append_text` sends
   `insertionText`. `textToAssert` is not sent.
 - New `delete_text(count)`: deletes `count` characters before the cursor. A character is one
-  grapheme cluster, what a user sees as one character, as the Apple TV counts it (device
-  probe, tvOS 27.3). The library sends `count` as is and removes the same number of grapheme
+  grapheme cluster, what a user sees as one character, as the search field of the Apple TV
+  counts it (device probe, tvOS 27.3). The library sends `count` as is and removes the same number of grapheme
   clusters from its kept text.
 - Each `_tiC` also has `isExplicitAutoFillInvocation`, `isAutoFillTextOperation` and
   `sourceRevision`. `sourceRevision` has the form of the iPhone: a random value of the process

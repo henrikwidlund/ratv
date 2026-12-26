@@ -2,12 +2,15 @@
 //! events, and the info dictionary in MRP metadata.
 #![no_main]
 
+mod text_payload;
+
 use bytes::{Bytes, BytesMut};
 use libfuzzer_sys::fuzz_target;
+use ratv_codec::bplist;
 use ratv_codec::opack::Encoder;
 use ratv_companion::message::{Event, Message};
 use ratv_companion::now_playing::NowPlaying;
-use ratv_companion::text_input;
+use ratv_companion::text_input::{self, TextEdit, TextPayload};
 use ratv_mrp::proto::{
     ContentItem, ContentItemMetadata, NowPlayingClient, PlaybackQueue, PlayerPath,
     SetNowPlayingClientMessage, SetStateMessage, UpdateContentItemMessage,
@@ -97,6 +100,103 @@ fn event(id: &str, key: &str, data: &[u8], list: bool) -> Vec<u8> {
         });
     });
     out
+}
+
+/// Reads `data` as `_tiD` of a `_tiStart` answer, or of a `_tiC` event of
+/// the device, with `version` in `_tiV` if given.
+fn text_payload(
+    answer: bool,
+    version: Option<i64>,
+    data: &[u8],
+) -> Result<Option<TextPayload>, ratv_companion::Error> {
+    let mut raw = Vec::new();
+    Encoder::new(&mut raw).dict(3, |e| {
+        if answer {
+            e.str("_x").int(1);
+            // Response.
+            e.str("_t").int(3);
+        } else {
+            e.str("_i").str("_tiC");
+            // Event.
+            e.str("_t").int(1);
+        }
+        e.str("_c").dict(1 + usize::from(version.is_some()), |e| {
+            if let Some(version) = version {
+                e.str("_tiV").int(version);
+            }
+            e.str("_tiD").data(data);
+        });
+    });
+    let result = text_input::payload(&Message::decode(&raw).unwrap());
+    if let Ok(Some(payload)) = &result {
+        assert_eq!(payload.version, version);
+        text_payload::check(payload, data.len());
+    }
+    result
+}
+
+/// Reads `data` as a text payload in each message and with each version.
+fn text_payloads(data: &[u8]) {
+    for answer in [true, false] {
+        // Another version: the archive is not decoded, so there is no error.
+        let other = text_payload(answer, Some(2), data).unwrap().unwrap();
+        assert_eq!(other.version, Some(2));
+        // No version reads the same parts as version 1.
+        let first = text_payload(answer, Some(1), data);
+        let none = text_payload(answer, None, data);
+        match (first, none) {
+            (Ok(Some(first)), Ok(Some(none))) => {
+                assert_eq!(first.uuid, none.uuid);
+                assert_eq!(first.document, none.document);
+                assert_eq!(first.traits, none.traits);
+            }
+            (Err(first), Err(none)) => assert_eq!(first, none),
+            _ => panic!("the version changed the result"),
+        }
+    }
+}
+
+/// Value of `key` in the dictionary `parent` of a keyed archive.
+fn member<'v, 'a>(
+    objects: &'v [bplist::Value<'a>],
+    parent: &'v bplist::Value<'a>,
+    key: &str,
+) -> Option<&'v bplist::Value<'a>> {
+    bplist::resolve(objects, parent.get(key)?)
+}
+
+/// Builds text edits from `data` (count, revision, text) and reads each
+/// archive back.
+fn text_edits(data: &[u8]) {
+    let (head, rest) = data
+        .split_first_chunk::<12>()
+        .map_or(([0; 12], data), |(head, rest)| (*head, rest));
+    let delete = u32::from_le_bytes(head[..4].try_into().unwrap());
+    let revision = i64::from_le_bytes(head[4..].try_into().unwrap());
+    let insert = String::from_utf8_lossy(rest);
+    // The revision as it is, 0, and with the sign bit set.
+    for revision in [revision, 0, revision | i64::MIN] {
+        let edit = TextEdit {
+            delete,
+            insert: &insert,
+            revision,
+        };
+        let archive = text_input::edit_text(&[7; 16], &edit);
+        let plist = bplist::decode(&archive).unwrap();
+        let objects = plist.get("$objects").and_then(bplist::Value::as_array);
+        let objects = objects.unwrap();
+        let ops = member(objects, plist.get("$top").unwrap(), "textOperations").unwrap();
+        let output = member(objects, ops, "keyboardOutput").unwrap();
+        let text = member(objects, output, "insertionText").and_then(bplist::Value::as_str);
+        assert_eq!(text.unwrap_or_default(), insert);
+        assert_eq!(text.is_some(), !insert.is_empty());
+        let count = member(objects, output, "deletionCount").and_then(bplist::Value::as_i64);
+        assert_eq!(count.unwrap_or_default(), i64::from(delete));
+        assert_eq!(count.is_some(), delete != 0);
+        let written = member(objects, ops, "sourceRevision").and_then(bplist::Value::as_i64);
+        assert_eq!(written.unwrap_or_default(), revision);
+        assert_eq!(written.is_some(), revision != 0);
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -195,9 +295,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(msg) = Message::decode(&raw) {
         let _ = Event::parse(&msg);
     }
-    let raw = event("_tiStart", "_tiD", data, false);
-    if let Ok(msg) = Message::decode(&raw) {
-        let _ = text_input::session(&msg);
-    }
+    text_payloads(data);
+    text_edits(data);
     mrp_info(data);
 });

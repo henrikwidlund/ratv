@@ -80,6 +80,8 @@ mod touch;
 
 #[cfg(all(feature = "companion", feature = "mrp"))]
 pub use apple_tv::{AppleTv, Endpoints, Key, KeyHold, PinPrompt, Protocol, pair};
+#[cfg(feature = "companion")]
+pub use companion::TextField;
 pub use error::{Argument, Error};
 #[cfg(any(feature = "companion", feature = "mrp"))]
 pub use mac::MacAddress;

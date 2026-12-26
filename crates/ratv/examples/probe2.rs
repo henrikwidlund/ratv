@@ -1,5 +1,6 @@
 //! Second guided device probe: text events with registration, the unit of `deletionCount`, the
-//! direction of `ToggleCaptions`, and key code 19 (held, and while the device sleeps).
+//! direction of `ToggleCaptions`, key code 19 (held, and while the device sleeps), the text data
+//! of a password field (step 8), and a delete with the cursor in the middle of the text (step 9).
 //!
 //! ```text
 //! RUST_LOG=ratv=trace cargo run -p ratv --features sensitive-logs --example probe2 -- \
@@ -17,7 +18,8 @@
 //! library to see every event id and the content of text messages, so it needs
 //! `sensitive-logs`. The library log goes to `<results file>.log`.
 //! The results file holds the text of the focused text field, and the log holds full messages.
-//! Do not commit them.
+//! Do not commit them. Type only dummy text into the password field of step 8.
+//! Lines that start with `RESULT` after the time hold the answers of steps 8 and 9.
 
 // A test tool: lints that only matter for library code are off.
 #![allow(clippy::pedantic, clippy::nursery)]
@@ -37,7 +39,7 @@ use ratv::companion::opack::{self, Encoder, Value};
 use ratv::companion::{Client, ClientOptions, Event, Message, MessageType, NowPlaying, Outgoing};
 use ratv_codec::bplist;
 use ratv_companion::message::{Interest, TextInputStart, TextInputStop};
-use ratv_companion::text_input::{self, TextInputCommand, TextSession};
+use ratv_companion::text_input::{self, TextEdit, TextInputCommand, TextPayload};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
@@ -45,12 +47,12 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const STEPS: u32 = 7;
+const STEPS: u32 = 9;
 /// Text longer than this is not written in full.
 const MAX_TEXT: usize = 200;
 /// Time limit of a request.
 const SHORT: Duration = Duration::from_secs(8);
-/// The text events that steps 1 and 2 register.
+/// The text events that steps 1, 2, 8 and 9 register.
 const TEXT_EVENTS: [&str; 3] = ["_tiStarted", "_tiStopped", "_tiC"];
 /// The key code that the iPhone names Power.
 const CODE_19: i64 = 19;
@@ -248,6 +250,27 @@ fn short_debug(debug: &str) -> String {
     out
 }
 
+/// Session UUID and text before the cursor of a text field payload.
+struct TextSession {
+    uuid: Vec<u8>,
+    text: String,
+}
+
+/// The text session in `_tiD` of `msg`, read with the library reader. `None` without a
+/// `_tiD`.
+fn text_session(msg: &Message<'_>) -> Result<Option<TextSession>, ratv_companion::Error> {
+    let Some(payload) = text_input::payload(msg)? else {
+        return Ok(None);
+    };
+    let uuid = payload
+        .uuid
+        .ok_or(ratv_companion::Error::InvalidField("sessionUUID"))?;
+    Ok(Some(TextSession {
+        uuid: uuid.to_vec(),
+        text: payload.document.map(|d| d.before).unwrap_or_default(),
+    }))
+}
+
 /// The text session of `_tiD` bytes, read with the library reader.
 fn session_of(data: &[u8]) -> Option<TextSession> {
     let mut buf = Vec::new();
@@ -257,7 +280,104 @@ fn session_of(data: &[u8]) -> Option<TextSession> {
         });
     });
     let msg = Message::decode(&buf).ok()?;
-    text_input::session(&msg).ok().flatten()
+    text_session(&msg).ok().flatten()
+}
+
+/// The text data of `_tiD` bytes with `_tiV` `version`, read with the library reader.
+fn payload_of(data: &[u8], version: Option<i64>) -> Option<TextPayload> {
+    let mut buf = Vec::new();
+    Encoder::new(&mut buf).dict(1, |e| {
+        e.str("_c").dict(1 + usize::from(version.is_some()), |e| {
+            e.str("_tiD").data(data);
+            if let Some(version) = version {
+                e.str("_tiV").int(version);
+            }
+        });
+    });
+    let msg = Message::decode(&buf).ok()?;
+    text_input::payload(&msg).ok().flatten()
+}
+
+/// `_tiV` in the Debug text of a message.
+fn version_in(debug: &str) -> Option<i64> {
+    let rest = debug.split_once("Str(\"_tiV\"), Int(")?.1;
+    rest.split_once(')')?.0.parse().ok()
+}
+
+/// The text before and after the cursor.
+fn texts(field: &TextPayload) -> (&str, &str) {
+    field
+        .document
+        .as_ref()
+        .map_or(("", ""), |d| (d.before.as_str(), d.after.as_str()))
+}
+
+/// Adds one line per value of a keyed archive to `out`, with its key path from `$top`.
+fn archive_paths(archive: &bplist::Value<'_>, path: &str, out: &mut Vec<String>) {
+    let objects = archive.get("$objects").and_then(bplist::Value::as_array);
+    if let (Some(objects), Some(top)) = (objects, archive.get("$top")) {
+        object_paths(objects, top, path, 0, out);
+    }
+}
+
+/// Adds the lines of one value. A UID is followed into `objects`. A data value that is a keyed
+/// archive is read the same way.
+fn object_paths(
+    objects: &[bplist::Value<'_>],
+    value: &bplist::Value<'_>,
+    path: &str,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    use bplist::Value as P;
+    // A chain of UIDs that does not end stops here.
+    if depth > 16 {
+        out.push(format!("{path} = (too deep)"));
+        return;
+    }
+    let Some(value) = bplist::resolve(objects, value) else {
+        out.push(format!("{path} = $null"));
+        return;
+    };
+    match value {
+        P::Dict(pairs) => {
+            for (key, child) in pairs {
+                if key == "$class" {
+                    let name = bplist::resolve(objects, child)
+                        .and_then(|class| class.get("$classname"))
+                        .and_then(P::as_str)
+                        .unwrap_or("?");
+                    out.push(format!("{path}.$class = {name}"));
+                } else {
+                    object_paths(objects, child, &format!("{path}.{key}"), depth + 1, out);
+                }
+            }
+        }
+        P::Array(items) => {
+            for (i, child) in items.iter().enumerate() {
+                object_paths(objects, child, &format!("{path}[{i}]"), depth + 1, out);
+            }
+        }
+        P::Data(bytes) => {
+            out.push(format!(
+                "{path} = data, {} bytes, starts {}",
+                bytes.len(),
+                head(bytes)
+            ));
+            if let Ok(inner) = bplist::decode(bytes) {
+                archive_paths(&inner, &format!("{path}<archive>"), out);
+            }
+        }
+        P::String(text) if text.len() > MAX_TEXT => {
+            let start: String = text.chars().take(64).collect();
+            out.push(format!(
+                "{path} = text, {} bytes, starts {start:?}",
+                text.len()
+            ));
+        }
+        P::String(text) => out.push(format!("{path} = text {text:?}")),
+        other => out.push(format!("{path} = {other:?}")),
+    }
 }
 
 /// Lengths of a text in several units.
@@ -333,6 +453,9 @@ struct Probe {
     epoch: u32,
     /// Low half of the last `sourceRevision`.
     revision: u32,
+    /// Device `_tiC` events with text data in the current step, and how many of them had all
+    /// three parts.
+    tic: (u32, u32),
 }
 
 impl Probe {
@@ -355,6 +478,7 @@ impl Probe {
         }
         self.seen.clear();
         self.uuid = None;
+        self.tic = (0, 0);
         let mut options = ClientOptions::default();
         options.timeout = timeout;
         let client = Client::connect(self.addr, &self.credentials, &options).await?;
@@ -429,6 +553,8 @@ impl Probe {
         };
         let mut text = String::new();
         let mut session = None;
+        let mut payload = None;
+        let version = version_in(&content);
         let _ = writeln!(
             text,
             "  content of {} `{id}` (received at {}): {}",
@@ -440,11 +566,18 @@ impl Probe {
             let is_tid = content[..at].ends_with("Str(\"_tiD\"), ");
             if is_tid && session.is_none() {
                 session = session_of(&bytes);
+                payload = payload_of(&bytes, version);
             }
             match bplist::decode(&bytes) {
                 Ok(archive) => {
                     text.push_str("  data as plist: ");
                     plist_dump(&archive, 2, &mut text);
+                    let mut paths = Vec::new();
+                    archive_paths(&archive, "$top", &mut paths);
+                    text.push_str("  data by key path:\n");
+                    for path in &paths {
+                        let _ = writeln!(text, "    {path}");
+                    }
                 }
                 Err(err) => {
                     let _ = writeln!(text, "  data of {} bytes, not a plist: {err}", bytes.len());
@@ -468,6 +601,36 @@ impl Probe {
                 rx.kind
             )),
         }
+        if let Some(payload) = payload {
+            let all = self.payload_lines(&format!("{} `{id}`", rx.kind), &payload);
+            if rx.kind.contains("Event") && id == "_tiC" {
+                self.tic.0 += 1;
+                self.tic.1 += u32::from(all);
+            }
+        }
+    }
+
+    /// Logs what the library reader gives for text data: its `Debug` form and which parts are
+    /// there. The two texts go to the results file only. Returns true if all three parts are
+    /// there.
+    fn payload_lines(&mut self, what: &str, payload: &TextPayload) -> bool {
+        let parts = [
+            payload.uuid.is_some(),
+            payload.document.is_some(),
+            payload.traits.is_some(),
+        ];
+        let all = parts == [true; 3];
+        self.line(&format!("   payload of {what}: {payload:?}"));
+        self.line(&format!(
+            "   parts of {what}: sessionUUID {}, documentState {}, documentTraits {}; all three: \
+             {all}",
+            parts[0], parts[1], parts[2]
+        ));
+        let (before, after) = texts(payload);
+        self.file_only(&format!(
+            "  text before the cursor {before:?}, after the cursor {after:?}\n"
+        ));
+        all
     }
 
     /// Logs every parsed event, every change of the now playing value and every device event
@@ -530,9 +693,13 @@ impl Probe {
         client: &Client,
         uuid: &[u8],
         name: &str,
-        deletion: i64,
+        deletion: u32,
         insertion: &str,
     ) {
+        let Ok(uuid) = <&[u8; 16]>::try_from(uuid) else {
+            self.line("the session uuid does not have 16 bytes: no edit sent");
+            return;
+        };
         self.revision += 1;
         let revision = (u64::from(self.epoch) << 32 | u64::from(self.revision)).cast_signed();
         self.line(&format!(
@@ -540,7 +707,12 @@ impl Probe {
              sourceRevision {revision})",
             insertion.encode_utf16().count()
         ));
-        let data = text_edit(uuid, deletion, insertion, revision);
+        let edit = TextEdit {
+            delete: deletion,
+            insert: insertion,
+            revision,
+        };
+        let data = text_input::edit_text(uuid, &edit);
         self.event(client, &TextInputCommand { data: &data }).await;
     }
 
@@ -549,7 +721,7 @@ impl Probe {
     async fn text_start(&mut self, client: &Client) -> Option<TextSession> {
         let payload = self.send(client, &TextInputStart).await?;
         let msg = Message::decode(&payload).ok()?;
-        match text_input::session(&msg) {
+        match text_session(&msg) {
             Ok(Some(session)) => {
                 self.line(&format!(
                     "text before the cursor: {}",
@@ -652,7 +824,7 @@ impl Probe {
             return Ok(());
         };
         if !session.text.is_empty() {
-            let n = session.text.encode_utf16().count() as i64;
+            let n = session.text.encode_utf16().count() as u32;
             self.line("the field is not empty: the probe clears it");
             let uuid = session.uuid.clone();
             self.edit(
@@ -869,6 +1041,353 @@ impl Probe {
         Ok(())
     }
 
+    /// Sends one `_interest` event for each text event name.
+    async fn register(&mut self, client: &Client) {
+        for name in TEXT_EVENTS {
+            let interest = Interest {
+                register: &[name],
+                deregister: &[],
+            };
+            self.event(client, &interest).await;
+        }
+    }
+
+    /// Sends `_tiStart` and logs its answer: the whole `_tiD` archive and its key paths go to
+    /// the results file, with what the library reader gives. Returns the text data and the key
+    /// paths.
+    async fn start_full(
+        &mut self,
+        client: &Client,
+        what: &str,
+    ) -> Option<(TextPayload, Vec<String>)> {
+        self.line(&format!("read with `_tiStart`: {what}"));
+        let bytes = self.send(client, &TextInputStart).await?;
+        let msg = Message::decode(&bytes).ok()?;
+        let mut text = String::new();
+        let mut paths = Vec::new();
+        match msg
+            .field("_tiD")
+            .and_then(Value::as_bytes)
+            .map(bplist::decode)
+        {
+            Some(Ok(archive)) => {
+                text.push_str("  `_tiD` as plist: ");
+                plist_dump(&archive, 2, &mut text);
+                archive_paths(&archive, "$top", &mut paths);
+                text.push_str("  `_tiD` by key path:\n");
+                for path in &paths {
+                    let _ = writeln!(text, "    {path}");
+                }
+            }
+            Some(Err(err)) => {
+                let _ = writeln!(text, "  `_tiD` is not a plist: {err}");
+            }
+            None => {}
+        }
+        self.file_only(&text);
+        match text_input::payload(&msg) {
+            Ok(Some(payload)) => {
+                self.payload_lines(what, &payload);
+                Some((payload, paths))
+            }
+            Ok(None) => {
+                self.line("no `_tiD` in the answer");
+                None
+            }
+            Err(err) => {
+                self.line(&format!("text data not read: {err}"));
+                None
+            }
+        }
+    }
+
+    /// Reads the field with `_tiStart` and logs the text before and after the cursor.
+    async fn read_field(&mut self, client: &Client, what: &str) -> Option<TextPayload> {
+        let (field, _) = self.start_full(client, what).await?;
+        let (before, after) = texts(&field);
+        self.line(&format!(
+            "RESULT {what}: text before the cursor {before:?}, after the cursor {after:?}"
+        ));
+        Some(field)
+    }
+
+    /// Records for `time` and logs how many of each text event the device sent in that time
+    /// and while the probe waited for Enter before it.
+    async fn record_text(
+        &mut self,
+        client: &Client,
+        events: &mut broadcast::Receiver<Event>,
+        playing: &mut watch::Receiver<NowPlaying>,
+        time: Duration,
+        what: &str,
+    ) {
+        let from = self.seen.len();
+        self.record(client, events, playing, time).await;
+        let [started, stopped, changed] =
+            TEXT_EVENTS.map(|name| self.seen[from..].iter().filter(|id| *id == name).count());
+        self.line(&format!(
+            "RESULT {what}: the device sent {changed} `_tiC`, {started} `_tiStarted`, {stopped} \
+             `_tiStopped`"
+        ));
+    }
+
+    /// Sends one edit to the session of `field`, records for 3 s and reads the field again.
+    #[allow(clippy::too_many_arguments)]
+    async fn edit_and_read(
+        &mut self,
+        client: &Client,
+        events: &mut broadcast::Receiver<Event>,
+        playing: &mut watch::Receiver<NowPlaying>,
+        field: &mut TextPayload,
+        what: &str,
+        deletion: u32,
+        insertion: &str,
+    ) {
+        match field.uuid {
+            Some(uuid) => self.edit(client, &uuid, what, deletion, insertion).await,
+            None => self.line("no session uuid in the last read: no edit sent"),
+        }
+        self.record_text(client, events, playing, Duration::from_secs(3), what)
+            .await;
+        match self.read_field(client, what).await {
+            Some(new) => *field = new,
+            None => self.line("no text data in the read: the last read is kept"),
+        }
+    }
+
+    /// Step 8: the text data of a password field, the text events while the owner types and
+    /// moves the cursor, and the text data of a normal field to compare the traits.
+    async fn password_field(&mut self) -> Res<()> {
+        let client = self.connect(SHORT).await?;
+        let (mut events, mut playing) = (client.events(), client.now_playing());
+        let short = Duration::from_secs(1);
+        self.record(&client, &mut events, &mut playing, Duration::ZERO)
+            .await;
+        self.register(&client).await;
+        let password = self
+            .start_full(&client, "8 password field, first `_tiStart`")
+            .await;
+
+        ask(
+            "Type two characters of dummy text into the password field on the Apple TV, with \
+             the Siri Remote or the on-screen keyboard. Press Enter when you are done.",
+        )
+        .await;
+        self.line("the owner typed two characters on the Apple TV");
+        self.record_text(&client, &mut events, &mut playing, short, "8 typing")
+            .await;
+        let note = ask(
+            "What did the password field show while you typed (dots, letters)? Type it and \
+             press Enter.",
+        )
+        .await;
+        self.line(&format!("field while typing: {note}"));
+
+        ask(
+            "Move the cursor one place to the left in the password field on the Apple TV. Press \
+             Enter when you are done, also when the cursor cannot be moved.",
+        )
+        .await;
+        self.line("the owner moved the cursor one place to the left on the Apple TV");
+        self.record_text(&client, &mut events, &mut playing, short, "8 cursor move")
+            .await;
+        let moved =
+            ask("Could the cursor be moved at all in this field? Type yes or no and press Enter.")
+                .await;
+        self.line(&format!(
+            "RESULT 8: the cursor could be moved in the password field: {moved}"
+        ));
+        self.start_full(
+            &client,
+            "8 password field, second `_tiStart` with no `_tiStop` before it",
+        )
+        .await;
+
+        ask(
+            "Move the focus on the Apple TV to a normal text field that is not a password \
+             field, for example a search field. Press Enter when it has the focus.",
+        )
+        .await;
+        self.line("the owner moved the focus to a normal text field");
+        self.record_text(&client, &mut events, &mut playing, short, "8 focus change")
+            .await;
+        let normal = self.start_full(&client, "8 normal field").await;
+
+        let (tic, full) = self.tic;
+        self.line(&format!(
+            "RESULT 8: `_tiC` events of the device with text data: {tic}; with all three parts: \
+             {full}"
+        ));
+        match (password, normal) {
+            (Some((_, password)), Some((_, normal))) => {
+                self.line(
+                    "RESULT 8 secure flag: key paths with a value that only one of the two \
+                     fields has (the flag is one of them; the full lists are in the results \
+                     file above)",
+                );
+                for (name, own, other) in [
+                    ("password field", &password, &normal),
+                    ("normal field", &normal, &password),
+                ] {
+                    for path in own.iter().filter(|path| !other.contains(path)) {
+                        self.line(&format!("RESULT 8   {name}: {path}"));
+                    }
+                }
+                self.line("RESULT 8 secure flag: key paths with \"secure\" in the name");
+                for (name, paths) in [("password field", &password), ("normal field", &normal)] {
+                    for path in paths
+                        .iter()
+                        .filter(|path| path.to_ascii_lowercase().contains("secure"))
+                    {
+                        self.line(&format!("RESULT 8   {name}: {path}"));
+                    }
+                }
+            }
+            _ => self.line(
+                "RESULT 8 secure flag: no text data for one of the two fields, nothing to \
+                 compare",
+            ),
+        }
+        let kind = ask(
+            "What kind of field was the password field (app, screen)? Type it and press Enter.",
+        )
+        .await;
+        self.line(&format!("RESULT 8: the password field was: {kind}"));
+        client.close().await?;
+        Ok(())
+    }
+
+    /// Step 9: `deletionCount` with the full length of the text while the cursor is in the
+    /// middle, alone and with `insertionText`.
+    async fn delete_in_middle(&mut self) -> Res<()> {
+        let client = self.connect(SHORT).await?;
+        let (mut events, mut playing) = (client.events(), client.now_playing());
+        let (ev, pl) = (&mut events, &mut playing);
+        let short = Duration::from_secs(1);
+        const MOVE: &str = "Move the cursor three places to the left on the Apple TV, so that \
+                            it is between \"abc\" and \"def\". Press Enter when you are done.";
+        self.record(&client, ev, pl, Duration::ZERO).await;
+        self.register(&client).await;
+        let Some(mut field) = self.read_field(&client, "9 start").await else {
+            self.line("no text data: no edit sent");
+            client.close().await?;
+            return Ok(());
+        };
+        let before = texts(&field).0.encode_utf16().count() as u32;
+        if before != 0 {
+            self.line("the field is not empty: the probe deletes the text before the cursor");
+            self.edit_and_read(&client, ev, pl, &mut field, "9 clear", before, "")
+                .await;
+        }
+        if texts(&field) != ("", "") {
+            self.line("the field is still not empty: the results below start from its text");
+        }
+
+        // a: "abcdef", then the cursor between "abc" and "def".
+        self.edit_and_read(
+            &client,
+            ev,
+            pl,
+            &mut field,
+            "9a insert \"abcdef\"",
+            0,
+            "abcdef",
+        )
+        .await;
+        ask(MOVE).await;
+        self.line("the owner moved the cursor three places to the left on the Apple TV");
+        self.record_text(&client, ev, pl, short, "9a cursor move")
+            .await;
+        if let Some(new) = self.read_field(&client, "9a after the cursor move").await {
+            field = new;
+        }
+
+        // b: the full length alone.
+        ask(
+            "Press Enter: the probe then sends `deletionCount` 6 alone. Watch the text field on \
+             the Apple TV.",
+        )
+        .await;
+        let what = "9b `deletionCount` 6 alone";
+        self.edit_and_read(&client, ev, pl, &mut field, what, 6, "")
+            .await;
+        let note = ask(
+            "What does the text field show now, and where is the cursor? Type it and press Enter.",
+        )
+        .await;
+        self.line(&format!("RESULT 9b: the field shows: {note}"));
+
+        // c: back to "abc|def".
+        match texts(&field) {
+            ("abc", "def") => self.line("9c: the field is \"abc|def\": nothing to restore"),
+            ("", "def") => {
+                let what = "9c restore: insert \"abc\"";
+                self.edit_and_read(&client, ev, pl, &mut field, what, 0, "abc")
+                    .await;
+            }
+            (before, _) => {
+                let before = before.encode_utf16().count() as u32;
+                if before != 0 {
+                    let what = "9c restore: delete the text before the cursor";
+                    self.edit_and_read(&client, ev, pl, &mut field, what, before, "")
+                        .await;
+                }
+                if !texts(&field).1.is_empty() {
+                    ask(
+                        "The field still has text after the cursor. Clear the field by hand on \
+                         the Apple TV. Press Enter when it is empty.",
+                    )
+                    .await;
+                    self.line("the owner cleared the field on the Apple TV");
+                    self.record_text(&client, ev, pl, short, "9c clear by hand")
+                        .await;
+                    if let Some(new) = self.read_field(&client, "9c after the clear").await {
+                        field = new;
+                    }
+                }
+                let what = "9c restore: insert \"abcdef\"";
+                self.edit_and_read(&client, ev, pl, &mut field, what, 0, "abcdef")
+                    .await;
+                ask(MOVE).await;
+                self.line("the owner moved the cursor three places to the left on the Apple TV");
+                self.record_text(&client, ev, pl, short, "9c cursor move")
+                    .await;
+                if let Some(new) = self.read_field(&client, "9c after the cursor move").await {
+                    field = new;
+                }
+            }
+        }
+        if texts(&field) != ("abc", "def") {
+            self.line("9c: the field is not \"abc|def\": the result of 9d starts from its text");
+        }
+
+        // d: the full length with a text.
+        ask(
+            "Press Enter: the probe then sends `deletionCount` 6 with `insertionText` \"XY\" in \
+             one `_tiC`. Watch the text field on the Apple TV.",
+        )
+        .await;
+        let what = "9d `deletionCount` 6 with `insertionText` \"XY\"";
+        self.edit_and_read(&client, ev, pl, &mut field, what, 6, "XY")
+            .await;
+        let note = ask(
+            "What does the text field show now, and where is the cursor? Type it and press Enter.",
+        )
+        .await;
+        self.line(&format!("RESULT 9d: the field shows: {note}"));
+
+        // e: delete what is before the cursor.
+        let before = texts(&field).0.encode_utf16().count() as u32;
+        if before != 0 {
+            let what = "9e clean up: delete the text before the cursor";
+            self.edit_and_read(&client, ev, pl, &mut field, what, before, "")
+                .await;
+        }
+        self.line("text after the cursor may stay in the field: clear it by hand");
+        client.close().await?;
+        Ok(())
+    }
+
     async fn run_step(&mut self, n: u32) -> Res<()> {
         match n {
             1 => self.text_events(true, Duration::from_secs(20), true).await,
@@ -880,7 +1399,9 @@ impl Probe {
             4 => self.captions().await,
             5 => self.hold_19().await,
             6 => self.app_end().await,
-            _ => self.sleep_19().await,
+            7 => self.sleep_19().await,
+            8 => self.password_field().await,
+            _ => self.delete_in_middle().await,
         }
     }
 }
@@ -901,62 +1422,6 @@ fn playing_text(playing: &NowPlaying) -> String {
         "state {:?}, rate {:?}, captions_enabled {:?}",
         playing.state, playing.rate, playing.captions_enabled
     )
-}
-
-/// The archive of one text operation in the form of the text input plan: `deletionCount` and
-/// `insertionText` only when set, both autofill flags false, and `sourceRevision`.
-fn text_edit(uuid: &[u8], deletion: i64, insertion: &str, revision: i64) -> Vec<u8> {
-    use bplist::Value as P;
-    let class = |name: &'static str| {
-        P::Dict(vec![
-            ("$classname".into(), P::from(name)),
-            (
-                "$classes".into(),
-                P::Array(vec![P::from(name), P::from("NSObject")]),
-            ),
-        ])
-    };
-    let mut output = Vec::new();
-    if deletion != 0 {
-        output.push(("deletionCount".into(), P::Int(deletion)));
-    }
-    if !insertion.is_empty() {
-        output.push(("insertionText".into(), P::Uid(3)));
-    }
-    output.push(("$class".into(), P::Uid(4)));
-    let operations = vec![
-        ("keyboardOutput".into(), P::Uid(2)),
-        ("targetSessionUUID".into(), P::Uid(5)),
-        ("isExplicitAutoFillInvocation".into(), P::Bool(false)),
-        ("isAutoFillTextOperation".into(), P::Bool(false)),
-        ("sourceRevision".into(), P::Int(revision)),
-        ("$class".into(), P::Uid(7)),
-    ];
-    P::Dict(vec![
-        ("$version".into(), P::Int(100_000)),
-        ("$archiver".into(), P::from("RTIKeyedArchiver")),
-        (
-            "$top".into(),
-            P::Dict(vec![("textOperations".into(), P::Uid(1))]),
-        ),
-        (
-            "$objects".into(),
-            P::Array(vec![
-                P::from("$null"),
-                P::Dict(operations),
-                P::Dict(output),
-                P::from(insertion),
-                class("TIKeyboardOutput"),
-                P::Dict(vec![
-                    ("NS.uuidbytes".into(), P::from(uuid)),
-                    ("$class".into(), P::Uid(6)),
-                ]),
-                class("NSUUID"),
-                class("RTITextOperations"),
-            ]),
-        ),
-    ])
-    .encode()
 }
 
 /// A short value on one line, for requests and dictionary keys.
@@ -1117,11 +1582,31 @@ fn step_text(n: u32) -> (&'static str, &'static str, &'static str) {
             "TV on. Nothing to prepare.",
             "Nothing should change on the screen.",
         ),
-        _ => (
+        7 => (
             "key: `turn_off`, 10 s, then a press of `_hidC` 19 while the TV sleeps",
             "TV on, Home Screen in front. The probe puts the TV to sleep itself.",
             "The TV should go to sleep. Then watch whether the code 19 press wakes it. If it \
              does not, the probe wakes it with turn_on after your answer.",
+        ),
+        8 => (
+            "password field: the whole `_tiD` of a password field, the text events while you \
+             type and move the cursor, a second `_tiStart`, then the `_tiD` of a normal field",
+            "Open a PASSWORD field on the Apple TV and focus it, so the on-screen keyboard \
+             shows. Type only dummy text into it, never a real password: the results file and \
+             the log hold the text. Have the Siri Remote ready.",
+            "The probe sends every message itself. It asks you, one action at a time, to type \
+             two characters, to move the cursor one place to the left, and to move the focus \
+             to a normal text field. Do each action on the Apple TV, then press Enter.",
+        ),
+        _ => (
+            "delete with the cursor in the middle: \"abc|def\", then `deletionCount` 6 alone, \
+             and `deletionCount` 6 with `insertionText` \"XY\"",
+            "Open a search field (not a password field) and focus it, so the on-screen \
+             keyboard shows. It must be empty: clear it with the Siri Remote.",
+            "The probe adds \"abcdef\" and asks you to move the cursor three places to the \
+             left on the Apple TV. Before each of the two deletes it waits for Enter: watch \
+             which text goes away (before the cursor, after it, or both). After each it asks \
+             what the field shows.",
         ),
     }
 }
@@ -1174,6 +1659,7 @@ async fn main() -> Res<()> {
         uuid: None,
         epoch: nanos | 1,
         revision: 0,
+        tic: (0, 0),
     };
     let days = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -42,7 +42,7 @@ use ratv_codec::bplist;
 use ratv_companion::message::{
     Interest, LaunchApp, TextInputStart, TextInputStop, TouchStart, event,
 };
-use ratv_companion::text_input::{self, TextInputCommand, TextSession};
+use ratv_companion::text_input::{self, TextInputCommand};
 use tokio::sync::{broadcast, watch};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -656,7 +656,7 @@ impl Probe {
             }
             self.file_only(&text);
         }
-        match text_input::session(&msg) {
+        match text_session(&msg) {
             Ok(Some(session)) => {
                 self.line(&format!(
                     "text session: uuid {} bytes, text before the cursor: {} characters, {} \
@@ -776,6 +776,27 @@ impl Probe {
             _ => self.key(19).await,
         }
     }
+}
+
+/// Session UUID and text before the cursor of a text field payload.
+struct TextSession {
+    uuid: Vec<u8>,
+    text: String,
+}
+
+/// The text session in `_tiD` of `msg`, read with the library reader. `None` without a
+/// `_tiD`.
+fn text_session(msg: &Message<'_>) -> Result<Option<TextSession>, ratv_companion::Error> {
+    let Some(payload) = text_input::payload(msg)? else {
+        return Ok(None);
+    };
+    let uuid = payload
+        .uuid
+        .ok_or(ratv_companion::Error::InvalidField("sessionUUID"))?;
+    Ok(Some(TextSession {
+        uuid: uuid.to_vec(),
+        text: payload.document.map(|d| d.before).unwrap_or_default(),
+    }))
 }
 
 /// The identifier and the content of a message on one line.

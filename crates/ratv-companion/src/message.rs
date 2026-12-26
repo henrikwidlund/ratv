@@ -744,6 +744,10 @@ pub mod event {
     pub const TV_SYSTEM_STATUS: &str = "TVSystemStatus";
     pub const TEXT_INPUT_STARTED: &str = "_tiStarted";
     pub const TEXT_INPUT_STOPPED: &str = "_tiStopped";
+    /// The focused text field changed. Sent with the field in `_tiD`, as
+    /// rapportd of tvOS 27.3.1 sends it, see
+    /// [`text_input::payload`](crate::text_input::payload).
+    pub const TEXT_INPUT_CHANGED: &str = "_tiC";
     /// Sent after `TVRCSessionStart` without registering interest.
     pub const SUPPORTED_ACTIONS: &str = "SupportedActions";
     /// What the device plays, see [`now_playing`](crate::now_playing).
@@ -890,7 +894,7 @@ impl Outgoing for Touch {
     }
 }
 
-/// Subscribes to keyboard focus changes. The response tells if a text field is focused.
+/// Starts the text session. The response has the focused text field, if there is one.
 #[derive(Debug, Clone, Copy)]
 pub struct TextInputStart;
 
@@ -1069,6 +1073,9 @@ pub enum Event {
     TextInputStarted,
     /// Text field lost focus.
     TextInputStopped,
+    /// The focused text field changed (`_tiC` event of tvOS 27.3.1 with a
+    /// `_tiD`). The event carries no text.
+    TextInputChanged,
     /// The screen in front changed, for example to the Home Screen or to a video player.
     /// Not sent for pause or for moving in menus. Does not tell which app is in front.
     ScreenChanged {
@@ -1109,6 +1116,10 @@ impl Event {
             }),
             event::TEXT_INPUT_STARTED => Some(Self::TextInputStarted),
             event::TEXT_INPUT_STOPPED => Some(Self::TextInputStopped),
+            event::TEXT_INPUT_CHANGED => msg
+                .field("_tiD")
+                .and_then(Value::as_bytes)
+                .map(|_| Self::TextInputChanged),
             event::SUPPORTED_ACTIONS => Some(Self::ScreenChanged {
                 guide_supported: msg
                     .field("GuideSupportedKey")
@@ -1801,6 +1812,28 @@ mod tests {
             Event::parse(&Message::decode(&raw).unwrap()),
             Some(Event::TextInputStopped)
         );
+        // A text change of the device is an event only with a `_tiD` of the
+        // data type, whatever the data and the version are.
+        for version in [1, 2] {
+            let raw = event(event::TEXT_INPUT_CHANGED, |e| {
+                e.dict(2, |e| {
+                    e.str("_tiV").int(version);
+                    e.str("_tiD").data(b"x");
+                });
+            });
+            let parsed = Event::parse(&Message::decode(&raw).unwrap());
+            assert_eq!(parsed, Some(Event::TextInputChanged));
+            assert_eq!(format!("{:?}", parsed.unwrap()), "TextInputChanged");
+        }
+        let raw = event(event::TEXT_INPUT_CHANGED, empty);
+        assert_eq!(Event::parse(&Message::decode(&raw).unwrap()), None);
+        let raw = event(event::TEXT_INPUT_CHANGED, |e| {
+            e.dict(2, |e| {
+                e.str("_tiV").int(1);
+                e.str("_tiD").str("x");
+            });
+        });
+        assert_eq!(Event::parse(&Message::decode(&raw).unwrap()), None);
         let raw = event("_siriEndpoint", empty);
         assert_eq!(Event::parse(&Message::decode(&raw).unwrap()), None);
         let mut raw = Vec::new();

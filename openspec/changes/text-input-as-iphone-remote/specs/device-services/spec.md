@@ -294,8 +294,9 @@ event cannot be queued may take one.
 ### Requirement: The delete count of set_text and clear_text covers the whole field
 `set_text` and `clear_text` SHALL send a `deletionCount` that is the length of the kept text before
 and after the cursor together, in UTF-16 code units, as the iPhone remote sends the length of the
-text of the device. The device counts `deletionCount` in grapheme clusters and deletes all text
-before the cursor for a count above its length, so this count is never too small.
+text of the device. The device counts `deletionCount` in grapheme clusters, or in UTF-16 code
+units in some fields, and deletes all text before the cursor for a count above its length, so
+this count is never too small for the kept text.
 
 #### Scenario: Clear with the cursor in the middle
 - **WHEN** the device reports a field with `contextBeforeInput` "ab" and `contextAfterInput` "cd", and the caller calls `clear_text`
@@ -308,9 +309,9 @@ before the cursor for a count above its length, so this count is never too small
 ### Requirement: Delete characters before the cursor
 `delete_text(count)` SHALL send one `_tiC` with `deletionCount` `count`, then remove the last
 `count` characters of the kept text before the cursor, or all when there are fewer. A character
-is one extended grapheme cluster (Unicode UAX #29), as the device counts it. The text after the
-cursor SHALL stay. A count of 0, or no text before the cursor, SHALL send nothing and return
-`Ok`. Without a focused text field the call SHALL fail with `Error::NoTextField`.
+is one extended grapheme cluster (Unicode UAX #29), as most fields of the device count it. The
+text after the cursor SHALL stay. A count of 0, or no text before the cursor, SHALL send nothing
+and return `Ok`. Without a focused text field the call SHALL fail with `Error::NoTextField`.
 
 #### Scenario: Delete one character
 - **WHEN** the field holds "abc" and the caller calls `delete_text(1)`

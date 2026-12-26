@@ -34,12 +34,108 @@ the connect. What they show:
   and all three parts: `sessionUUID`, `documentState` and `documentTraits` (D8).
 - The device sends no `_tiC` back for a `_tiC` of the library (3 s, two runs). The edit was
   applied: it showed on the screen and in the next read.
-- `deletionCount` counts grapheme clusters, and the device clamps a count above the text
-  before the cursor: no error, and nothing else is deleted (D4).
+- In the search field, `deletionCount` counts grapheme clusters, and the device clamps a count
+  above the text before the cursor: no error, and nothing else is deleted (D4). The device
+  test below found a field that removes less for one count.
 - In the first probe, the two answers that were dumped came before its first `_tiC` and had no
   `ackSourceRev`. In the second, after the first `_tiC` of the probe process, every payload had
   `ackSourceRev` with the `sourceRevision` of that first `_tiC`. It kept that value after
   later `_tiC` events, also on later connections.
+
+A third device probe on the same Apple TV (tvOS 27.3, 2026-12-25, steps 8 and 9 of
+`crates/ratv/examples/probe2.rs`) ran in a password field of the Settings app and in a search
+field. What it shows:
+
+- A person cannot move the cursor in a text field of tvOS: the keyboard of the Apple TV adds
+  and removes text only at the end. None of the 30 payloads of the run had
+  `contextAfterInput`; each document state with text had only `contextBeforeInput`.
+- `deletionCount` with the full length emptied the field ("abcdef", `deletionCount` 6). The
+  same count with `insertionText` "XY" in one `_tiC` left "XY".
+- The device sent one `_tiC` for each letter that a person typed, each with all three parts
+  (5 of 5), and `_tiStopped`, then `_tiStarted` with the new field, when the focus moved from
+  one field to another. It sent no `_tiC` back for a `_tiC` of the probe (3 s, six edits).
+- A password field sends its text as it is. Its document traits had `prompt` "Password" and
+  `title` "Settings".
+- No key of the payload is named after the secure flag. The input traits (`tiTraits`, class
+  `TITextInputTraits`) have the integers `flags` and `auxFlags`, and the password field also
+  had `textContentType` "password" (D6).
+
+The device test of tasks.md 9.1 ran on the same Apple TV (AppleTV18,1, tvOS 27.3, 2026-12-26,
+`crates/ratv/examples/text_input_probe.rs`). It used the calls of the library, on one
+connection, in the search field of the TV app and in the password dialog of the Settings app.
+What it shows:
+
+- The log of the connection: the three text registrations (`_tiStarted`, `_tiStopped`, `_tiC`)
+  came right before the one `_tiStart`. No `_tiStop` was sent before the close. The close sent
+  seven `_interest` removals, then `_tiStop`, `_touchStop` and `_sessionStop`.
+- Search field (`RTIInputDelegateClassName` `UISearchBarTextField`, title "Search Movies and
+  Music", `secure` false): after each call the screen showed the text that the library kept.
+  The calls were `text`, `text_field`, `set_text`, `append_text`, `delete_text(1)`,
+  `clear_text`, and two `append_text` calls with no wait between them ("12" and "34" gave
+  "1234"). `delete_text(1)` removed each of these as one character: an emoji (U+1F600), a flag
+  emoji, and "e" with U+0301.
+- Search field, events: a letter typed on the device gave `Event::TextInputChanged` (two
+  `_tiC` events for the one letter), and `text` gave the new text. Leaving the Search screen
+  gave `Event::TextInputStopped`, and `text` gave `None`. Opening it again gave
+  `Event::TextInputStarted` and the text of the field.
+- Password dialog (`RTIInputDelegateClassName` `SwiftUI.TVTextField`, title "Password",
+  `secure` true): text of plain letters and digits worked as in the search field (append, set,
+  delete 1, clear, two appends with no wait). A typed letter gave one `_tiC`.
+- Password dialog, a delete of an emoji or of a combined character: the field removed less
+  than the library. After `set_text` with "ok" and U+1F600 and `delete_text(1)`, the field
+  showed three characters, not two. When the dialog was opened again, the device sent the text
+  "o", "e", U+0301, U+1F1F8, "1234". This is the text that is left when each count of
+  `deletionCount` removes one UTF-16 code unit. In the same session, a `_tiC` of the device
+  after a typed letter carried "1234a", the text that deletes of whole characters give. So in
+  this field the device has two texts that differ after such a delete: the text of the
+  keyboard (whole characters) and the text that the field shows and keeps (UTF-16 code units).
+  D4 has the details and the decision.
+- The device sent no `_tiC` for the edits of the library (13 `_tiC` events sent in the
+  password part, none came back), as in the third probe.
+- The device applied every edit of the library. Each had the two autofill flags and the
+  `sourceRevision` of D5. The parts of the `_tiC` events of the device were not counted again:
+  after each typed letter the library read the new text from them, and the third probe has
+  the count of the parts.
+- Only tvOS 27.3 was tested. No device with an older tvOS was at hand, so it is not known
+  whether an older tvOS sends the text events.
+- The `_tiStart` answer of the connect had the text "abc" in the search field. At step 1 the
+  person saw an empty field, and the first `append_text` of "abc" gave "abc" on the screen.
+  No text event came between the connect and step 1. The second run, below, shows that the
+  text of the answer was old.
+
+A second run on the same device (tvOS 27.3, 2026-12-26, `text_input_probe` with `recheck`,
+search field of the TV app) checked that point:
+
+- The device sends `_tiC` for a letter that a person types on its keyboard and for a letter
+  that a person deletes there.
+- The text that the device reports for the search field can be old after the Search screen
+  is opened again. Seen three times: the `_tiStart` answer of the first run ("abc", the
+  screen showed an empty field); the `_tiStarted` event when the Search screen was opened in
+  the second run ("1234a", the last text of the first run, while the screen showed an empty
+  field; two typed letters and one delete then gave "1234aa" in the `_tiC` events and "a" on
+  the screen); and the `_tiStarted` event after `set_text` of "ok" and an emoji,
+  `delete_text(1)`, and a leave and a return to the Search screen ("1234a", while the screen
+  showed "ok"; the next delete on the device keyboard gave "o" in the `_tiC` event). In the
+  first run, one `_tiStarted` event after a return to the Search screen had the text of the
+  screen ("1234"). It is not known when the device reports old text.
+- After the person deleted all text on the device keyboard, left the Search screen and
+  opened it again, the device reported an empty field, as the screen showed.
+- `set_text` and `clear_text` gave the right text on the screen also when the kept text was
+  old and longer than the text of the field: the device deletes all text before the cursor
+  for a count above its length.
+- In the search field, `delete_text(1)` after "ok" and an emoji left "ok" on the screen, and
+  one delete on the device keyboard then gave "o" in the `_tiC` event.
+
+The maintainer decided on 2026-12-26: the library passes on the text that the device
+reports, as the iPhone remote gets it, and the limit is documented (rustdoc of `text` and
+`text_field`, README). The library has no other source for the text of a field.
+
+A code read of UIKitCore (tvOS 27.3.1) followed the device test:
+`-[UIKBRTIPartner _performKeyboardOutputOperations:]` leads to
+`-[_UIKeyboardStateManager performKeyboardOutput:userInfo:]`. It runs one backward delete for
+each count of `deletionCount`, and each delete removes one backward deletion cluster
+(`_rangeOfBackwardDeletionClusterAtIndex:`), also in a secure `UITextField`. The step that
+removes one UTF-16 code unit in the `SwiftUI.TVTextField` was not found.
 
 Each row of the table below has an evidence level:
 
@@ -61,7 +157,8 @@ Three facts hold for the whole file:
 
 ### Current State Analysis
 
-Measured against commit `3be1bcb`. Short names: `text_input.rs` is
+The behavior is measured against commit `3be1bcb`. The line numbers are those of commit
+`88a0fc6`. Short names: `text_input.rs` is
 `crates/ratv-companion/src/text_input.rs`, `message.rs` is
 `crates/ratv-companion/src/message.rs`, `client.rs` is `crates/ratv/src/companion/client.rs`,
 `apple_tv.rs` is `crates/ratv/src/apple_tv.rs`, `companion_device.rs` is
@@ -69,46 +166,46 @@ Measured against commit `3be1bcb`. Short names: `text_input.rs` is
 
 Counts today:
 
-- 4 text calls on `companion::Client` (`client.rs:1439` to `client.rs:1461`) and the same 4 on
-  `AppleTv` (`apple_tv.rs:1793` to `apple_tv.rs:1815`).
-- Each text call sends 2 requests first, `_tiStop` and `_tiStart` (`client.rs:1483`).
-  `set_text` then queues 2 `_tiC` events (`client.rs:1471`); `append_text` and `clear_text`
+- 4 text calls on `companion::Client` (`client.rs:1806` to `client.rs:1828`) and the same 4 on
+  `AppleTv` (`apple_tv.rs:1934` to `apple_tv.rs:1956`).
+- Each text call sends 2 requests first, `_tiStop` and `_tiStart` (`client.rs:1857`).
+  `set_text` then queues 2 `_tiC` events (`client.rs:1838`); `append_text` and `clear_text`
   queue 1.
-- The connect sends 1 `_tiStart` (`client.rs:553`). Its answer is only checked for an error
-  (`client.rs:591`).
+- The connect sends 1 `_tiStart` (`client.rs:717`). Its answer is only checked for an error
+  (`client.rs:738`).
 - 1 reader, `text_input::session` (`text_input.rs:37`). It reads 2 values: `sessionUUID` and
   `contextBeforeInput` (`text_input.rs:45`, `text_input.rs:48`).
 - 2 builders, `insert_text` (`text_input.rs:89`) and `clear_text` (`text_input.rs:100`), over
   one archive function (`text_input.rs:106`). The archive has 8 objects. `RTITextOperations`
   has `$class` and 2 keys, plus `textToAssert` for a clear (`text_input.rs:122`).
 - 2 text events, `Event::TextInputStarted` and `Event::TextInputStopped`, both without data
-  (`message.rs:998`, `message.rs:1039`). A `_tiC` event of the device is logged as an unknown
-  event and dropped (`client.rs:1999`).
-- The fake device keeps one text (`companion_device.rs:589`), answers `_tiStop` at any time
-  (`companion_device.rs:632`), answers `_tiStart` with an archive that has only the session
-  UUID and `contextBeforeInput` (`companion_device.rs:226`, `companion_device.rs:745`), and
-  applies `textToAssert` and `insertionText` of a `_tiC` (`companion_device.rs:251`). It sends
+  (`message.rs:1069`, `message.rs:1110`). A `_tiC` event of the device is logged as an unknown
+  event and dropped (`client.rs:2439`).
+- The fake device keeps one text (`companion_device.rs:837`), answers `_tiStop` at any time
+  (`companion_device.rs:929`), answers `_tiStart` with an archive that has only the session
+  UUID and `contextBeforeInput` (`companion_device.rs:453`, `companion_device.rs:1084`), and
+  applies `textToAssert` and `insertionText` of a `_tiC` (`companion_device.rs:478`). It sends
   no text events.
 - 2 of the 13 fuzz targets call the reader: `companion` (`fuzz/fuzz_targets/companion.rs:92`)
   and `archive` (`fuzz/fuzz_targets/archive.rs:200`).
 - With the feature `sensitive-logs`, each received message is logged with its content at
-  `trace` (`client.rs:1954`). So a trace of the text events of a device can be taken at
+  `trace` (`client.rs:2394`). So a trace of the text events of a device can be taken at
   `3be1bcb`, with no code change.
 
 | # | iPhone | ratv at `3be1bcb` | Evidence | This change |
 |---|--------|-------------------|----------|-------------|
-| 1 | One `_tiStart` per connection. Never sent again, also not after `_tiStopped` | each text call sends `_tiStop` and `_tiStart` (`client.rs:1483`) | code | one session (D1) |
-| 2 | `_tiStop` only when the session ends | before each `_tiStart` of a text call (`client.rs:1483`); not at close | code | no `_tiStop` in text calls (D1); the close is in another change ("Order") |
-| 3 | An error answer to `_tiStart` takes the whole connection down | the connect logs it and goes on (`client.rs:591`) | code | kept difference: the connection stays, and the next text call sends `_tiStart` again (D1) |
-| 4 | Reads `_tiD` and `_tiV` of the `_tiStart` answer and of each `_tiStarted` and `_tiC` event of the device. A payload is used only with version 1; no `_tiV` counts as 0 | reads `_tiD` of the answer of a text call (`text_input.rs:37`); the events carry nothing (`message.rs:1039`); `_tiC` of the device is dropped | code | state from all (D2); a payload without `_tiV` is read (kept difference, D2) |
+| 1 | One `_tiStart` per connection. Never sent again, also not after `_tiStopped` | each text call sends `_tiStop` and `_tiStart` (`client.rs:1857`) | code | one session (D1) |
+| 2 | `_tiStop` only when the session ends | before each `_tiStart` of a text call (`client.rs:1857`); not at close | code | no `_tiStop` in text calls (D1); the close is in another change ("Order") |
+| 3 | An error answer to `_tiStart` takes the whole connection down | the connect logs it and goes on (`client.rs:738`) | code | kept difference: the connection stays, and the next text call sends `_tiStart` again (D1) |
+| 4 | Reads `_tiD` and `_tiV` of the `_tiStart` answer and of each `_tiStarted` and `_tiC` event of the device. A payload is used only with version 1; no `_tiV` counts as 0 | reads `_tiD` of the answer of a text call (`text_input.rs:37`); the events carry nothing (`message.rs:1110`); `_tiC` of the device is dropped | code | state from all (D2); a payload without `_tiV` is read (kept difference, D2) |
 | 5 | `_tiStopped` ends the field. No message is sent for it | `Event::TextInputStopped` only | code | the state is "no field" (D2) |
-| 6 | Reads `sessionUUID` (16 bytes); `contextBeforeInput` and `contextAfterInput` of the document state; `prompt`, else `title`, of the document traits; the secure flag of the input traits | `sessionUUID` and `contextBeforeInput` (`text_input.rs:45`) | code; the key of the secure flag inside the archived input traits was not read | all read (D2, D6) |
+| 6 | Reads `sessionUUID` (16 bytes); `contextBeforeInput` and `contextAfterInput` of the document state; `prompt`, else `title`, of the document traits; the secure flag of the input traits | `sessionUUID` and `contextBeforeInput` (`text_input.rs:45`) | code; the secure flag is a bit of `tiTraits.flags` (D6) | all read (D2, D6) |
 | 7 | `RTITextOperations` always has `keyboardOutput`, `targetSessionUUID`, `isExplicitAutoFillInvocation` and `isAutoFillTextOperation`; `sourceRevision` when not 0: a random non-zero 32-bit value of the process in the high half, and a 32-bit counter of the process in the low half, first value 1 (`_RTINextSourceRevision`) | `targetSessionUUID`, `keyboardOutput`, sometimes `textToAssert` (`text_input.rs:122`) | code. The two flags: no code of TVRemoteUI, TVRemoteCore or RemoteTextInput calls their setters, so they keep the value false; UIKit was not searched. device (tvOS 27.3, 2026-12-24): a `_tiC` with the three keys was applied | three keys added (D5) |
 | 8 | `inputSourceState` (class `RTIInputSourceState`) with each output of the keyboard of the phone. Not sent on the autofill path, which is the path of row 9 | not sent | code; the real values of its keys are runtime values and were not read | kept difference: not sent (D5) |
-| 9 | Replace all text: one `_tiC` with `deletionCount` (the length of the text of the device) and `insertionText` | two `_tiC` events: `textToAssert` "", then `insertionText` (`client.rs:1471`, `text_input.rs:100`) | code | one event (D4) |
+| 9 | Replace all text: one `_tiC` with `deletionCount` (the length of the text of the device) and `insertionText` | two `_tiC` events: `textToAssert` "", then `insertionText` (`client.rs:1838`, `text_input.rs:100`) | code | one event (D4) |
 | 10 | A deleted character is a `_tiC` with `deletionCount`. The remote code never sets `textToAssert` | no delete call; `clear_text` sends `textToAssert` "" | code; the exact fields of a backspace are assumed | `delete_text`, and `clear_text` with `deletionCount` (D4) |
 | 11 | `TIKeyboardOutput` writes only set fields, in the order `deletionCount`, `insertionText`, `forwardDeletionCount` | `insertionText` or none (`text_input.rs:92`) | code | the same order (D5) |
-| 12 | Registers `_tiStarted`, `_tiStopped` and `_tiC` with `registerEventID:options:` before `_tiStart`; removes them with `deregisterEventID:` before `_tiStop` (`-[TVRCTextInputSession _invalidate]`) | no registration; the `_interest` of the connect has no `_ti*` name (`client.rs:556`) | code; device (tvOS 27.3, 2026-12-24): without the registration the device sends no text event | registered at connect, removed at close (D8) |
+| 12 | Registers `_tiStarted`, `_tiStopped` and `_tiC` with `registerEventID:options:` before `_tiStart`; removes them with `deregisterEventID:` before `_tiStop` (`-[TVRCTextInputSession _invalidate]`) | no registration; the `_interest` of the connect has no `_ti*` name (`client.rs:682`) | code; device (tvOS 27.3, 2026-12-24): without the registration the device sends no text event | registered at connect, removed at close (D8) |
 
 No difference: `_tiC` is an event with `_tiV` 1 and `_tiD`; `$top` has only `textOperations`;
 the content of `_tiStart` is an empty dictionary; `targetSessionUUID` is an archived `NSUUID`.
@@ -288,7 +385,7 @@ Rules:
 - A `_tiStart` of the connect that has no answer at the connect step limit gives "not
   started". It is left in the outbox, as change 1 does and as today; it is not removed. Its
   xid is not kept, so a late answer is dropped as any answer without a request
-  (`client.rs:2002`). The same holds when it is queued only at that limit.
+  (`client.rs:2442`). The same holds when it is queued only at that limit.
 - After the first answer in time and without an error, the value is "started" for the rest of
   the connection. `_tiStopped` does not change it: the device keeps the peer in its list until
   `_tiStop`.
@@ -297,7 +394,7 @@ Rules:
 - The task reads the answer to the `_tiStart` that waits, in the order in which the messages
   of the device arrive. This is needed for the right state: an answer that a call reads later
   could replace a newer `_tiStarted` or `_tiC` event. At most one `_tiStart` waits. An answer
-  that comes after its limit is dropped, as any answer without a request (`client.rs:2002`),
+  that comes after its limit is dropped, as any answer without a request (`client.rs:2442`),
   as change 1 does for the one of the connect. The text events are still read in the value
   "not started": a device that got the `_tiStart` and the registration (D8) sends them.
 - At `close`, "waiting" counts as not started: the close sends no `_tiStop`, and the calls
@@ -307,15 +404,15 @@ Rules:
   - an error answer: that error (`Error::Companion`), and "not started";
   - no answer at the limit: `Error::NoAnswer("_tiStart")`, and "not started";
   - the request is still in the outbox at the limit: it is removed, `Error::SendTimeout`, and
-    "not started". This is what `send_request` does (`client.rs:689`);
+    "not started". This is what `send_request` does (`client.rs:863`);
   - the connection closes: `Error::Disconnected`. This differs from `send_request` on purpose,
-    which gives `Error::Closed` for a request that is still in the outbox (`client.rs:705`):
+    which gives `Error::Closed` for a request that is still in the outbox (`client.rs:886`):
     one result for every call that waits needs no extra state, and `is_not_sent` is false,
     which is the safe side.
 - A `_tiStart` that cannot be queued (`Error::QueueFull`, or a closed connection) fails only
   the call that tried. The value stays "not started".
 - A text call on a closed connection fails with `Error::Closed` before anything else, as
-  `turn_on` does (`client.rs:1597`).
+  `turn_on` does (`client.rs:2031`).
 - A text call whose future is dropped during the wait changes nothing. The `_tiStart` stays
   queued, and an answer within its limit is used.
 - A `_tiStart` of a text call that gets no answer does not count toward
@@ -329,8 +426,8 @@ error answer. ratv keeps the connection, because the other parts of the remote s
 tries again with the next text call. This is the behavior of today.
 
 How it is built: the state is in `Shared` behind a `Mutex`, as `asleep_at` is
-(`client.rs:177`), with a `Notify` for the calls that wait, as `wake` and `dropped` are
-(`client.rs:143`). The mutex is never held across an `await`. No new task and no new channel.
+(`client.rs:301`), with a `Notify` for the calls that wait, as `wake` and `dropped` are
+(`client.rs:266`). The mutex is never held across an `await`. No new task and no new channel.
 
 - "Waiting" holds the deadline, the xid, the place of the request in the outbox, and a
   generation number that grows with each `_tiStart`. The state also holds the result of the
@@ -345,7 +442,7 @@ How it is built: the state is in `Shared` behind a `Mutex`, as `asleep_at` is
   lets it wait for that `_tiStart`, and "not started" lets it queue a `_tiStart`. Each such
   wait has its own limit.
 - The outbox keeps the xid of the `_tiStart` that waits next to `pending`, so the `Response`
-  branch of `dispatch` finds it under the lock that it takes already (`client.rs:2005`).
+  branch of `dispatch` finds it under the lock that it takes already (`client.rs:2445`).
   `dispatch` reads the clock only for such an answer, and drops it when the deadline has
   passed. So the rule for a late answer holds also when no call waits.
 - The end of "waiting" needs no call that waits. A call that waits ends it at the deadline.
@@ -366,7 +463,7 @@ Alternatives:
   `_tiStart` late or not at all, text input would be dead until the next connect.
 - Use an answer that comes after its limit. Rejected: change 1 drops such an answer of the
   connect, and one rule for every `_tiStart` is simpler. The next text call starts the session.
-- Let the text call read the answer with `request` (`client.rs:640`). Rejected: the answer
+- Let the text call read the answer with `request` (`client.rs:830`). Rejected: the answer
   would be applied out of order with the events (see above), and a dropped call would lose it.
 
 ### D2. The library keeps the state of the focused text field
@@ -423,7 +520,7 @@ Rules behind the table:
   three parts; the rules hold also for a `_tiC` with fewer parts.
 - While the state is "not readable", every text call fails with
   `Error::Companion(InvalidField(name))` and sends nothing, as a text call does today for the
-  answer it read (`client.rs:1489`).
+  answer it read (`client.rs:1863`).
 
 **Own changes.** A text call that queued a `_tiC` applies the same change to the kept state
 at once (D4). So two calls in a row see the right length. A payload of the device always
@@ -434,7 +531,9 @@ The device sends no `_tiC` back for a `_tiC` of the library (device (tvOS 27.3, 
 device sends a payload for another reason (a person types, or the focus changes). This fits
 the plan: the library does not wait for an answer to a `_tiC`. For `append_text`, `set_text`
 and `clear_text` the computed text is exact. For `delete_text` the library removes grapheme
-clusters, as the device does (D4).
+clusters, as the device does in the search field. In the password dialog of the Settings app
+the field removes less for an emoji or a combined character, and the kept text then differs
+from the field (D4).
 
 **Known limit.** The device sends a `_tiC` when a person types, and none for an own change. So
 the kept state after an own change is exact, unless a person types on the device while a text
@@ -467,10 +566,10 @@ result has more text than at `3be1bcb`. `CHANGELOG.md` marks it **BREAKING**.
 
 Each write call does these steps as one step, under the lock of the text state, with no
 `await` inside: check the state, build the event from the kept field, queue it
-(`queue_event`, `client.rs:766`), apply the change to the kept field. So calls at the same
+(`queue_event`, `client.rs:947`), apply the change to the kept field. So calls at the same
 time are safe, and the events leave in the order of the state changes.
 
-Device facts (tvOS 27.3, 2026-12-24):
+Device facts (tvOS 27.3, 2026-12-24, search field):
 
 - `deletionCount` counts grapheme clusters, what a user sees as one character. A count of 1
   deleted each of these whole: an emoji of one Unicode scalar value (two UTF-16 code units),
@@ -486,13 +585,42 @@ The maintainer decided on 2026-12-25: `delete_text(count)` counts grapheme clust
 device does, and the library gets the dependency `unicode-segmentation` for it. `set_text` and
 `clear_text` count in UTF-16 code units, which the clamp makes safe.
 
+Device test (tvOS 27.3, 2026-12-26) and code read of UIKitCore (tvOS 27.3.1), see "Sources and
+evidence":
+
+- Search field of the TV app (`UISearchBarTextField`): `delete_text(1)` removed one grapheme
+  cluster each time (an emoji, a flag emoji, "e" with U+0301). The kept text and the screen
+  agreed after every call.
+- Password dialog of the Settings app (`SwiftUI.TVTextField`, secure): for plain letters and
+  digits the kept text and the field agreed. For an emoji or a combined character, one count
+  of `deletionCount` removed one UTF-16 code unit from the text that the field shows and
+  keeps. The keyboard of the device removed a whole character from its own text, and the
+  `_tiC` events of the device carry that text.
+- What follows in that field: after such a delete the kept text is shorter than the text of
+  the field. The `deletionCount` of the next `set_text` or `clear_text` is then too small, and
+  the rest stays in the field. In the device test the "o" of an earlier text stayed this way.
+  The kept text is right again when the device sends the field anew (`_tiStarted` after the
+  dialog was left and opened again).
+- UIKit deletes one backward deletion cluster for each count, also in a secure `UITextField`.
+  The step that removes one code unit was not found. It is assumed, not proven, that it
+  belongs to the SwiftUI field and not to the secure flag. A SwiftUI field that is not secure
+  and a secure field that is not SwiftUI were not tested.
+
+The maintainer decided on 2026-12-26: the library keeps sending `count` as given, with no
+conversion, and the limit is documented (rustdoc of `delete_text`, README, CHANGELOG).
+Reason: the iPhone remote sends the same counts, so it meets the same behavior of tvOS; the
+library follows the iPhone remote (ADR 0045); and the library cannot know which unit a field
+uses.
+
 Units:
 
 - `set_text` and `clear_text`: `deletionCount` is the length of the kept text in UTF-16 code
   units, as the iPhone sends the length of the text (table row 9). It is never smaller than
   the number of grapheme clusters, so the device deletes the whole text before the cursor.
 - `delete_text(count)`: `deletionCount` is `count` as given. The device deletes `count`
-  grapheme clusters before the cursor, or all of them when there are fewer.
+  grapheme clusters before the cursor, or all of them when there are fewer. The password
+  dialog of the Settings app removes less for an emoji or a combined character (device test,
+  above).
 - A grapheme cluster is an extended grapheme cluster of Unicode UAX #29, as
   `unicode-segmentation` finds it (`UnicodeSegmentation::graphemes(text, true)`).
 
@@ -507,7 +635,7 @@ Rules:
 
 - The field check comes first: a call without a text field fails with `Error::NoTextField`,
   also when it would send nothing (`append_text("")`, `delete_text(0)`). This is the order of
-  today (`client.rs:1466`).
+  today (`client.rs:1833`).
 - A call that would send neither a count nor a text sends nothing and returns `Ok`. It does
   not use a `sourceRevision` value. A call whose event cannot be queued has used one: the
   counter of the process is atomic and is not moved back. A gap does no harm: the receiver
@@ -528,9 +656,12 @@ Rules:
   offset of the first one to remove, and truncates the string there. No allocation.
 - `set_text` and `clear_text` send the full length in `deletionCount`, as the iPhone does
   (table row 9; decided by the maintainer). `deletionCount` deletes before the cursor, so with
-  the cursor in the middle the text after it may stay on the device. The device probe checks
-  this case before the client code is written (tasks.md 4.3):
-  - If no text stays: nothing changes.
+  the cursor in the middle the text after it may stay on the device. The device probe of
+  2026-12-25 could not make this case: a person cannot move the cursor on tvOS, and no payload
+  had text after the cursor. With the cursor at the end, the full length emptied the field. So
+  `forwardDeletionCount` is not sent. The rule for a payload with text after the cursor stays
+  (the count covers both parts), and only the fake device tests it. What would change if a
+  device ever shows that text after the cursor stays:
   - If text after the cursor stays: `set_text` and `clear_text` send `deletionCount` with the
     length before the cursor and `forwardDeletionCount` with the length after it, as a named
     difference from the iPhone. Then these parts change, and no others: a new field
@@ -592,7 +723,9 @@ ratv does the same:
 
 The device probe showed that tvOS 27.3 applies events with the three keys (2026-12-24). The
 device test checks them again, and on the oldest tvOS at hand. Each of the three keys can be
-removed alone.
+removed alone. Device test (tvOS 27.3, 2026-12-26): the device applied every edit of the
+library, in the search field and in the password dialog; each had the two flags with the
+value false and a `sourceRevision` of this form. No device with an older tvOS was at hand.
 
 **`inputSourceState` is not sent.** Kept difference, decided by the maintainer (2026-12-24).
 Facts from the code read of iOS 27.3.1 and tvOS 27.3.1:
@@ -627,19 +760,36 @@ without the key is a form that the iPhone also sends.
 The reader does not decide what a missing part means; the client does (D2). So the reader has
 no rule that differs per message.
 
-The key of the secure flag inside the archived input traits is read from the device trace
-(tasks.md 4.2), before the reader is written. If the trace does not show it, `secure` is
-always `None`, and this file says so.
+The secure flag is one bit of the integer `flags` of the archived input traits (key
+`tiTraits` of the document traits, class `TITextInputTraits`). The device trace (tasks.md 4.2)
+showed the keys but no name for the flag, so the bit comes from a code read of the TextInput
+framework (iOS 27.3.1 build 24C101 and tvOS 27.3.1 build 24K330, the same layout in both;
+`-[TITextInputTraits encodeWithCoder:]`, `initWithCoder:`, `secureTextEntry` and
+`setSecureTextEntry:`):
+
+- The input traits have an integer `version`. When it is not 1, `flags` is the bit field as
+  it is in memory, and `secureTextEntry` is bit 24 (mask `0x0100_0000`).
+- When `version` is 1 or missing, `flags` has an older layout, and `secureTextEntry` is
+  bit 21 (mask `0x0020_0000`).
+- The iPhone remote reads the flag with this accessor
+  (`-[TVRCKeyboardAttributes(TVRemoteUI) applyToTextField:]`:
+  `[[[payload documentTraits] textInputTraits] secureTextEntry]`). It does not take the flag
+  from `textContentType`.
+- Device (tvOS 27.3, 2026-12-25): every payload had `version` 2. The password field had
+  `flags` `0x55024014` (bit 24 set) and the search field `0x54804a86` (bit 24 not set).
+
+`payload` gives `secure` as `Some` of that bit when the document traits have `tiTraits` with an
+integer `flags`, and `None` else. The layout of `version` 1 was not seen on a device.
 
 `Event::parse` gives `Event::TextInputChanged` for a `_tiC` event that has a `_tiD` of the data
 type, and `None` for one without. So a `_tiC` without data is logged as an ignored event at
-`debug`, with its id only (`client.rs:1999`).
+`debug`, with its id only (`client.rs:2439`).
 
 Fuzz (AGENTS.md: a parser changes): the targets `companion` and `archive` call `payload` in
 place of `session`. `archive` feeds its input as `_tiD` of a `_tiStart` answer and of a `_tiC`
 event, with `_tiV` 1, with `_tiV` 2 and without `_tiV`. Both assert the bounds of "Bounds": no
-text and no title of a payload is longer than the input, and a payload with a `_tiV` other
-than 1 has no part. `archive` also builds an `edit_text` archive from its input (text, count
+text and no title of a payload has more bytes than 1.5 times the input, and a payload with a
+`_tiV` other than 1 has no part. `archive` also builds an `edit_text` archive from its input (text, count
 and revision, also 0 and negative revisions) and asserts that it decodes as a binary plist
 with the same `insertionText`. The number of fuzz targets stays 13.
 
@@ -649,7 +799,7 @@ with the same `insertionText`. The number of fuzz targets stays 13.
 - `Debug` of `TextField` and of `TextPayload` shows lengths (the forms are under "Public
   API"). `Debug` of the client shows only whether a field is kept.
 - The kept state and the payloads are text input: they are logged only with `sensitive-logs`.
-  The line that exists (`client.rs:1954`) already logs each received message with its content
+  The line that exists (`client.rs:2394`) already logs each received message with its content
   under that feature; no new line with content is added. New `debug` lines name only the
   reason: the failed field, or the version.
 - The state is dropped at close (D2).
@@ -689,7 +839,7 @@ while the device holds an answer, must not leave the device session open. The de
 `_sessionStart`, so it has a session that only `_sessionStop` ends.
 
 In the code of change 1 the connect keeps the session id only after the `tokio::join!` of all
-start requests (`client.rs:726`), and the close sends nothing without a session id
+start requests (`client.rs:727`), and the close sends nothing without a session id
 (`client.rs:182`). So a `connect` future that is dropped while the device holds the
 `TVRCSessionStart` answer sends no close message, though `_sessionStart` was answered. This
 does not match the plain reading of the living requirements `connection-lifecycle` "A dropped
@@ -842,7 +992,7 @@ Results of the six calls, in the order in which the cases are checked:
 
 | Case | Result |
 |------|--------|
-| `AppleTv` without Companion | `Error::NotConnected(Protocol::Companion)` (`apple_tv.rs:710`) |
+| `AppleTv` without Companion | `Error::NotConnected(Protocol::Companion)` (`apple_tv.rs:742`) |
 | the connection is closed | `Error::Closed` |
 | the session is not started | the wait of D1; its error ends the call |
 | the state is "not readable" | `Error::Companion(InvalidField(name))` |
@@ -901,14 +1051,16 @@ hold text input: `TextDocument { before_len: 12, after_len: 0 }`,
 ## Bounds
 
 - The kept text state: one field per connection. A payload of the device replaces parts, it
-  never appends. Each text and the title of a payload are at most as long as the `_tiD` that
-  held them, and a `_tiD` is at most one received frame (`DEFAULT_MAX_FRAME_LEN`, 1 MiB,
+  never appends. Each text and the title of a payload have at most 1.5 times as many bytes as
+  the `_tiD` that held them (UTF-16 text of a binary plist can decode to 1.5 times as many
+  bytes of UTF-8), and a `_tiD` is at most one received frame (`DEFAULT_MAX_FRAME_LEN`, 1 MiB,
   `crates/ratv-companion/src/connection.rs:11`). The archive reader has the limits of the
   binary plist decoder (ADR 0005).
 - The kept text before and after the cursor together is at most
   `ratv_companion::MAX_MESSAGE_LEN` (about 16 MiB, `connection.rs:17`), in bytes of UTF-8.
-  This is the one limit for all sources: a payload of the device is smaller (1 MiB), and the
-  text of `set_text` must fit into one message, which the outbox checks (`client.rs:281`).
+  This is the one limit for all sources: the two texts of a payload of the device are
+  smaller (at most 3 MiB together), and the
+  text of `set_text` must fit into one message, which the outbox checks (`client.rs:420`).
   Only `append_text` can pass it, so only `append_text` has an own check: a call that would
   pass the limit fails with `Error::Companion(FrameTooLarge(len))`, where `len` is the size
   that the kept text would have; nothing is sent.
@@ -935,10 +1087,10 @@ hold text input: `TextDocument { before_len: 12, after_len: 0 }`,
 
 ## Hot paths
 
-- The read of an event (`dispatch`, `client.rs:1932`): the `Response` branch compares up to
+- The read of an event (`dispatch`, `client.rs:2372`): the `Response` branch compares up to
   three more xids (`_tiStart`, `_sessionStart` and `_touchStart`, D1 and D9) under the lock it
   holds already, and reads the clock only for these answers. No allocation is added, so
-  `dispatch_allocations` (`client.rs:2342`) still must pass.
+  `dispatch_allocations` (`client.rs:2786`) still must pass.
 - A text event of the device decodes an archive and allocates. It is not a hot path: it comes
   when a person types.
 - `text` and `text_field` clone the kept strings. They send nothing. This is less work than
@@ -959,13 +1111,23 @@ Failure Mode Analysis (parsers, the connection, the public API):
   the own change replaces the kept state] → Known limit (D2): the kept state stays wrong until
   the next payload of the device. No rule is planned, because `ackSourceRev` does not follow
   own changes.
-- [`deletionCount` deletes only before the cursor] → Device probe with the cursor in the
-  middle, before the client code (tasks.md 4.3). D4 names what changes.
+- [`deletionCount` deletes only before the cursor] → A person cannot move the cursor on tvOS,
+  and no payload of the device probe had text after the cursor (2026-12-25). With the cursor
+  at the end, the full length emptied the field. D4 names what would change.
 - [The grapheme rules of `unicode-segmentation` differ from those of tvOS for some text, for
   example a newer emoji sequence] → `delete_text` then deletes one cluster more or less than
   the kept text shows, and the kept text differs from the device until the next payload. The
   device test deletes "e" with U+0301 and a flag (tasks.md 9.1). `set_text` and `clear_text`
-  do not depend on these rules.
+  do not depend on these rules. Device test (tvOS 27.3, 2026-12-26): in the search field the
+  device removed an emoji, a flag emoji and "e" with U+0301 as one character each, as the
+  library did.
+- [A field of the device removes less than one grapheme cluster for one count of
+  `deletionCount`] → Seen in the password dialog of the Settings app (`SwiftUI.TVTextField`,
+  tvOS 27.3, 2026-12-26) for an emoji and a combined character. The kept text then differs
+  from the field, and a later `set_text` or `clear_text` can leave text in the field, until
+  the device sends the field again. Plain letters and digits are not affected. Known limit,
+  decided by the maintainer: the count is sent as given, as the iPhone remote sends it, and
+  the docs name the limit (D4).
 - [`delete_text` updates a kept text that is old] → The library sends `count` as given, and the
   device deletes from its own text. Only the kept text can differ, until the next payload of
   the device. The device test deletes after typing on the device.
@@ -973,13 +1135,16 @@ Failure Mode Analysis (parsers, the connection, the public API):
   most one `_tiStart` waits and every call that waits gets its result; tests in tasks.md 5.3.
 - [The device refuses a `_tiC` with the new keys, or acts on them in another way] → tvOS 27.3
   applies them (device probe). Device test on the oldest tvOS at hand; each key can be
-  removed alone (D5).
+  removed alone (D5). The device test applied every edit on tvOS 27.3 (2026-12-26). An older
+  tvOS was not tested.
 - [The device needs `inputSourceState` for some field or keyboard] → The iPhone sends
   operations without it too (D5). The device test runs in a search field and in a password
-  field.
+  field. Both fields applied the edits without it (tvOS 27.3, 2026-12-26).
 - [An older tvOS sends no text events, so the state never changes after the connect] → Device
   test on the oldest tvOS at hand. If it fails there, the text calls restart the session on
-  such a device as a named difference, and this file is updated before the commit.
+  such a device as a named difference, and this file is updated before the commit. Not
+  tested: no device with an older tvOS was at hand. tvOS 27.3 sent the text events
+  (2026-12-26).
 - [A password is kept in the text state] → It is in memory only, as the answer of `text` is
   today. It is logged only with `sensitive-logs`, `Debug` shows lengths (ADR 0036), and it is
   dropped at close.
@@ -1017,8 +1182,9 @@ move the cursor on the device):
 
 | Run | When | What | tvOS |
 |-----|------|------|------|
-| trace and probe | tasks.md phase 4 | the payloads of the device; `deletionCount` with the cursor in the middle | 27.3 or later |
-| device test | tasks.md 9.1 | every call in a text field and in a password field; typing on the device; two calls with no wait; focus lost | 27.3 or later, and the oldest at hand |
+| trace and probe | tasks.md phase 4 | the payloads of the device; `deletionCount` with the full length | 27.3 (AppleTV18,1, 2026-12-25) |
+| device test | tasks.md 9.1 | every call in a text field and in a password field; typing on the device; two calls with no wait; focus lost | 27.3 (AppleTV18,1, 2026-12-26; the maintainer has no device with an older tvOS). Result: "Sources and evidence" |
+| second run | after the device test | the text of the search field at the connect; whether the device sends `_tiC` for a delete on its keyboard (`text_input_probe` with `recheck`) | 27.3 (AppleTV18,1, 2026-12-26). Result: "Sources and evidence" |
 
 The pull request names the Apple TV model and the tvOS version of each run. No address, device
 name or other detail of the test setup goes into a committed file.
@@ -1027,10 +1193,11 @@ Rollback: revert the commit. No stored data changes.
 
 ## Open Questions
 
-None.
+None. It is not known when the device reports old text for the search field of the TV app
+("Sources and evidence"); the library cannot tell, and the limit is documented.
 
 The maintainer answered the points that were asked on 2026-12-24. The list "Choices of
 this design, not asked" under "Decisions" has the six choices that the maintainer has not
-confirmed; the plan follows them. Two points are checked on a device: whether text after the
-cursor stays after `deletionCount` (D4 names what changes), and the key of the secure flag (D6
-names what changes).
+confirmed; the plan follows them. Two points were checked on a device on 2026-12-25: text
+after the cursor (D4: a person cannot move the cursor on tvOS, so the case did not come up),
+and the key of the secure flag (D6: a bit of `tiTraits.flags`, found by a code read).

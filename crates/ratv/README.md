@@ -40,7 +40,9 @@ What you can do:
 - Power: wake, sleep and the power state.
 - Apps: list installed apps, launch an app, open a URL.
 - User accounts: list them and switch.
-- Text input: read, set, append and clear the focused text field.
+- Text input: read the whole focused text field (text before and after
+  the cursor, title, secure flag), set, append, delete and clear its text,
+  and follow changes with events.
 - Playback: play, pause, play/pause (with Companion, wakes the device from
   the screensaver), stop, next, previous, seek, skip, fast forward,
   rewind, playback speed, shuffle, repeat, chapters, audio and subtitle
@@ -70,7 +72,7 @@ Companion or a key press.
 | seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, artwork, volume state, mute | MRP                                           |
 | now playing                                                                                               | MRP, with Companion merged in, else Companion |
 | volume                                                                                                    | MRP, else Companion                           |
-| power, apps, accounts, text input, swipe, swipe by direction, tap                                         | Companion                                     |
+| power, apps, accounts, text input (read, set, append, delete, clear), swipe, swipe by direction, tap      | Companion                                     |
 | Siri                                                                                                      | Companion, else MRP                           |
 
 Some keys work with one protocol only: `Key::TopMenu` needs MRP.
@@ -411,8 +413,9 @@ connect step.
 Credentials, keys, PINs, text, account data and audio are not logged. Feature
 `sensitive-logs` adds full messages at `trace`, and the fields of MRP
 messages sent and received during Siri at `debug`.
-`Debug` of the clients, `AppleTv`, `Account` and `TextSession` shows lengths,
-not the text, account data or audio, also with `sensitive-logs`.
+`Debug` of the clients, `AppleTv`, `Account`, `TextField` and `TextPayload`
+shows lengths, not the text, account data or audio, also with
+`sensitive-logs`.
 
 ```sh
 RUST_LOG=ratv=debug cargo run --example remote -- tv.credentials play
@@ -471,6 +474,14 @@ level `ERROR`. See
   the same.
 - `set_muted`: on tvOS 27.3 with HDMI-CEC off it returned `Ok` and did not
   mute. `Key::Mute` muted there.
+- `text` and `text_field` give the text that the device reports. On tvOS
+  27.3, the Search screen of the TV app sometimes reported old text right
+  after the screen was opened, while the screen showed other text.
+  `set_text` and `clear_text` still gave the right text on the screen.
+- `delete_text`: in the password dialog of Settings on tvOS 27.3, a delete
+  of an emoji or of a combined character (for example a letter with an
+  accent mark) removed only a part of it. `text` then differs from the
+  field. Plain letters and digits are not affected.
 - `Key::Power` (Companion code 19): on tvOS 27.3 a press opened Control
   Center, a hold of 2 s put the device to sleep, and a press while asleep
   woke it. The reported power state did not show that wake. `turn_on` and

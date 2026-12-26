@@ -80,9 +80,10 @@ in the README.
     the `_siriStop` that a Companion Menu press or Menu click sends while
     Siri is held
   - the Companion close messages of `close` and of the drop of the last
-    clone: `TVRCSessionStop`, the four `_interest` events that remove
-    registrations, `_tiStop`, `_touchStop` and `_sessionStop` (at most 8,
-    queued once for a connection)
+    clone: `TVRCSessionStop`, the seven `_interest` events that remove
+    registrations (three of them the text registrations `_tiStarted`,
+    `_tiStopped` and `_tiC`), `_tiStop`, `_touchStop` and `_sessionStop`
+    (at most 11, queued once for a connection)
   - the Companion answer to `_siriEndpoint`, which is the error of a
     request without a handler, as tvOS gives it. The same answer to another
     request of the device is dropped when the outbox is full.
@@ -94,6 +95,22 @@ in the README.
 - When the connection closes while a request waits, the request fails with
   `Error::Closed` if it was still in the outbox, else with
   `Error::Disconnected`.
+- A Companion connection has one text session. The connect sends
+  `_tiStart` one time. A text call sends `_tiStart` only while the session
+  is not started (no answer in time, or an error answer), and no text call
+  sends `_tiStop`. At most one `_tiStart` waits; the task reads its answer,
+  and each text call that waits for it gets the same result, at most after
+  `timeout`.
+- A Companion client keeps the state of the focused text field: no field,
+  one field (text before and after the cursor, title, secure flag and the
+  session UUID), or not readable. The task sets the state from the `_tiStart`
+  answer and from the `_tiStarted`, `_tiStopped` and `_tiC` events of the
+  device. `text` and `text_field` read it and send no request. A text
+  change sends one `_tiC` event and applies the same change to the kept
+  state, in one step under the lock of the text state, so text calls can
+  run at the same time. The kept text is at most one Companion message
+  (about 16 MiB). The state is dropped when the connection closes. Lock
+  order: the text state, then the outbox.
 - Device data goes to the callers through `watch` channels (now playing,
   volume) and `broadcast` channels (Companion events, MRP messages).
 - Discovery does not start a task. `scan` runs in the task of the caller.
@@ -123,9 +140,12 @@ stateDiagram-v2
   registration next to its fetch (`_iMC`; Siri status and its fetch; the
   power state fetch, then `TVSystemStatus` and `SystemStatus`; supported
   actions and their fetch; now playing and its fetch). Each registration is
-  its own `_interest` event with one name. Touch and text input start are
-  queued when the TV remote session is answered, also with an error, or at
-  the limit of the connect step. One limit holds for all start requests.
+  its own `_interest` event with one name. Touch start, the three text
+  registrations (`_tiStarted`, `_tiStopped` and `_tiC`) and text input
+  start are queued in this order when the TV remote session is answered,
+  also with an error, or at the limit of the connect step. These are 18
+  start messages: 9 requests and 9 `_interest` events. One limit holds for
+  all start requests.
   System info and session are required, and an event registration that
   cannot be queued fails the connect. The other requests are optional: one
   that fails or gets no answer in time is skipped and does not fail or
@@ -172,8 +192,10 @@ stateDiagram-v2
 - `close` on Companion sends the close messages of the iPhone remote, all
   queued at once: `TVRCSessionStop`; one `_interest` event each that
   removes `SupportedActions`, `NowPlayingInfo`, `SiriStatus` and `_iMC`
-  (none for `TVSystemStatus` and `SystemStatus`); `_tiStop` when the
-  newest `_tiStart` got an answer without an error in time; `_touchStop`
+  (none for `TVSystemStatus` and `SystemStatus`); one `_interest` event
+  each that removes `_tiStarted`, `_tiStopped` and `_tiC`, when the
+  connect queued their registration; `_tiStop` when the text session is
+  started; `_touchStop`
   with the touch id of the `_touchStart` answer of the connect, when that
   answer came in time with an id. It waits
   for their answers at most 2 s, then sends `_sessionStop` and waits for
