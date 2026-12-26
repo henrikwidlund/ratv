@@ -6,7 +6,7 @@
 )]
 #![cfg_attr(
     feature = "companion",
-    doc = "- [`companion`]: pairing, buttons, apps, power and volume over the Companion protocol."
+    doc = "- [`companion`]: pairing, buttons, touch, text input, Siri, apps, power and volume."
 )]
 #![cfg_attr(
     feature = "mrp",

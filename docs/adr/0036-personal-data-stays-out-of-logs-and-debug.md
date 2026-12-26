@@ -10,10 +10,11 @@
 
 ## Context
 
-ADR 0012 keeps secrets and personal data out of the library's logs. It let the clients,
-`AppleTv`, `Account` and `TextSession` show all their fields in `Debug`, down to the messages that
-wait in the outbox. A caller who prints one of them with `{:?}` then puts text input, account
-data or Siri audio into their own logs. `Debug` output often ends up in logs and bug reports.
+ADR 0012 keeps secrets and personal data out of the library's logs. It let the clients, `AppleTv`,
+`Account` and `TextSession` (replaced by `TextPayload` later) show all their fields in `Debug`, down
+to the messages that wait in the outbox. A caller who prints one of them with `{:?}` then puts text
+input, account data or Siri audio into their own logs. `Debug` output often ends up in logs and bug
+reports.
 
 ## Decision
 
@@ -23,9 +24,10 @@ data or Siri audio into their own logs. `Debug` output often ends up in logs and
   an invalid OPACK payload also give its size.
 - `Debug` of `Connection`, `Channel`, `DataStream` and the outbox of the Companion and MRP clients
   shows buffer lengths, counts and flags only, so `Debug` of the clients and `AppleTv` shows no
-  message bytes. `Debug` of `Siri` has no audio. `Debug` of `Account` and `TextSession` shows the
-  lengths of their fields only. These rules hold also with `sensitive-logs`: the feature is about
-  the library's logs, and a caller can read the public fields.
+  message bytes. `Debug` of `Siri` has no audio. `Debug` of `Account` and `TextPayload`
+  (`TextSession` when this was written) shows the lengths of their fields only. These rules hold
+  also with `sensitive-logs`: the feature is about the library's logs, and a caller can read the
+  public fields.
 - Secret values are cleared after use (`Zeroizing`).
 - Full messages, and the fields of MRP messages during Siri, are logged only with the feature
   `sensitive-logs`, which is for tests and debugging. PINs and keys stay out also then.

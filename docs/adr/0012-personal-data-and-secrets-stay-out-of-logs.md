@@ -18,10 +18,10 @@ audio and what the user watches. Debugging a protocol problem sometimes needs wh
 - Without the feature `sensitive-logs`, credentials, keys, PINs, text input, account data and audio
   are not logged. PINs and keys are never logged and are not shown by `Debug`. Message logs name a
   message by its kind or id, not by its content; the Companion lines for a received message and for
-  an invalid OPACK payload also give its size. `Debug` of `Connection`, `Channel` and
-  `DataStream` shows buffer lengths only; `Debug` of `Siri` has no audio. Value types that a caller
-  holds, such as `Account` and `TextSession`, show their fields in `Debug`, and so do the clients
-  and `AppleTv`, down to messages that wait in the outbox.
+  an invalid OPACK payload also give its size. `Debug` of `Connection`, `Channel` and `DataStream`
+  shows buffer lengths only; `Debug` of `Siri` has no audio. Value types that a caller holds, such
+  as `Account` and `TextSession` (replaced by `TextPayload` later), show their fields in `Debug`,
+  and so do the clients and `AppleTv`, down to messages that wait in the outbox.
 - Secret values are cleared after use (`Zeroizing`).
 - Full messages, and the fields of MRP messages during Siri, are logged only with the feature
   `sensitive-logs`, which is for tests and debugging. PINs and keys stay out also then.
