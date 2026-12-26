@@ -12,6 +12,17 @@
 //! decoded answer to the results file. Step 2 also saves each data value of its answer to a
 //! file in the image folder.
 //! Set `RUST_LOG=ratv=debug` to log why a connection closed.
+//!
+//! Run B checks the library calls and not raw requests:
+//!
+//! ```text
+//! cargo run --example apps_probe -- b <ip:port> <credentials file> <results file> \
+//!     <image folder> [bundle id] [url]
+//! ```
+//!
+//! It walks all apps with `app_details`, compares them with `apps`, saves each image, and
+//! then calls `launch_app` with the bundle id, `launch_app` with an id of no app, and
+//! `open_url`. The screen shows only what to do; the details go to the results file.
 
 // A test tool: lints that only matter for library code are off.
 #![allow(clippy::pedantic, clippy::nursery)]
@@ -28,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratv::Credentials;
 use ratv::companion::opack::{self, Encoder, Value};
-use ratv::companion::{Client, ClientOptions, Outgoing};
+use ratv::companion::{Client, ClientOptions, HidCommand, Outgoing};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -198,6 +209,214 @@ impl Probe {
         payload
     }
 
+    /// Writes a line to the results file only, with the time of day (UTC).
+    fn note(&mut self, text: &str) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let (secs, ms) = (now.as_secs() % 86_400, now.subsec_millis());
+        let _ = writeln!(
+            self.file,
+            "{:02}:{:02}:{:02}.{ms:03}  {text}",
+            secs / 3600,
+            secs / 60 % 60,
+            secs % 60
+        );
+    }
+
+    /// Asks a question on the screen and writes the answer to the results file.
+    async fn question(&mut self, prompt: &str) {
+        let answer = ask(prompt).await;
+        self.note(&format!("question: {prompt} answer: {answer}"));
+    }
+
+    /// Connects without a line on the screen.
+    async fn connect_quiet(&mut self) -> Res<Client> {
+        let client =
+            Client::connect(self.addr, &self.credentials, &ClientOptions::default()).await?;
+        self.note("connected");
+        Ok(client)
+    }
+
+    /// Run B, part 1: walks the apps with `app_details`, compares them with `apps` and saves
+    /// the images. Returns up to three saved image files.
+    async fn walk(&mut self) -> Res<Vec<PathBuf>> {
+        let client = self.connect_quiet().await?;
+        let start = Instant::now();
+        let mut walked = Vec::new();
+        let mut files = Vec::new();
+        let (mut with_image, mut largest) = (0, 0);
+        let total;
+        let mut index = 0;
+        loop {
+            let asked = Instant::now();
+            let details = client.app_details(index).await?;
+            let Some(app) = details.app else {
+                self.note(&format!("index {index}: no app, total {}", details.total));
+                total = details.total;
+                break;
+            };
+            let len = app.image.as_ref().map_or(0, |image| image.len());
+            self.note(&format!(
+                "index {index}: {} {:?}, image {len} bytes ({}), type {:?}, genre {:?}, total \
+                 {}, {:?}",
+                app.bundle_id,
+                app.name,
+                app.image.as_deref().map_or("none", signature),
+                app.app_type,
+                app.genre,
+                details.total,
+                asked.elapsed()
+            ));
+            if let Some(image) = &app.image {
+                with_image += 1;
+                largest = largest.max(len);
+                let path = self
+                    .images
+                    .join(format!("{index:02}-{}", file_name(&app.bundle_id, "png")));
+                std::fs::write(&path, image)?;
+                files.push(path);
+            }
+            walked.push(app.bundle_id);
+            index += 1;
+            if index >= details.total {
+                total = details.total;
+                break;
+            }
+        }
+        let elapsed = start.elapsed();
+        let mut listed: Vec<String> = client
+            .apps()
+            .await?
+            .into_iter()
+            .map(|app| app.bundle_id)
+            .collect();
+        client.close().await?;
+        let count = walked.len();
+        listed.sort_unstable();
+        walked.sort_unstable();
+        let same = listed == walked && Some(total) == u32::try_from(listed.len()).ok();
+        self.note(&format!(
+            "walk: {count} apps in {elapsed:?}, total {total}, {with_image} with an image, \
+             largest image {largest} bytes; apps: {} apps; same bundle ids and number: {same}",
+            listed.len()
+        ));
+        if !same {
+            self.note(&format!("only in the walk: {:?}", diff(&walked, &listed)));
+            self.note(&format!("only in apps: {:?}", diff(&listed, &walked)));
+        }
+        println!(
+            "Walk: {count} apps, {with_image} with an image, largest {largest} bytes, \
+             {elapsed:?}."
+        );
+        println!(
+            "Same bundle ids and number of apps as `apps`: {}",
+            if same {
+                "yes"
+            } else {
+                "NO (see the results file)"
+            }
+        );
+        // The first, the middle and the last image.
+        let picks = [0, files.len() / 2, files.len().saturating_sub(1)];
+        let mut shown: Vec<PathBuf> = Vec::new();
+        for pick in picks {
+            if let Some(file) = files.get(pick)
+                && !shown.contains(file)
+            {
+                shown.push(file.clone());
+            }
+        }
+        Ok(shown)
+    }
+
+    /// Run B: the library calls.
+    async fn run_b(&mut self, url: &str) -> Res<()> {
+        self.note("run B");
+        println!();
+        println!("=== Part 1 of 4: walk all apps. Nothing changes on the TV.");
+        if ask("Prepare: TV awake. Press Enter to start (s + Enter skips this part).").await == "s"
+        {
+            self.note("part 1 skipped");
+        } else {
+            match self.walk().await {
+                Ok(files) => {
+                    println!("Open these images:");
+                    for file in &files {
+                        println!("  {}", file.display());
+                    }
+                    self.question("Does each of them show an app icon? Type y or n, then Enter.")
+                        .await;
+                }
+                Err(err) => {
+                    self.note(&format!("part 1 failed: {err} ({err:?})"));
+                    println!("Part 1 failed: {err}");
+                }
+            }
+        }
+
+        let bundle_id = self.bundle_id.clone();
+        let parts: [(&str, String, &str); 3] = [
+            (
+                "launch_app",
+                bundle_id,
+                "Did the app open? Type y or n, then Enter.",
+            ),
+            (
+                "launch_app",
+                UNKNOWN_APP.to_owned(),
+                "Did anything open or change on the TV? Type y or n, then Enter.",
+            ),
+            (
+                "open_url",
+                url.to_owned(),
+                "Did the TV open the page of the URL? Type y or n, then Enter.",
+            ),
+        ];
+        for (n, (call, target, question)) in parts.into_iter().enumerate() {
+            println!();
+            println!("=== Part {} of 4: {call} with {target}", n + 2);
+            println!("The probe goes to the Home Screen first, then sends the call.");
+            if ask("Prepare: watch the TV. Press Enter to send (s + Enter skips this part).").await
+                == "s"
+            {
+                self.note(&format!("{call} {target}: skipped"));
+                continue;
+            }
+            let result = async {
+                let client = self.connect_quiet().await?;
+                client.press(HidCommand::Home).await?;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let start = Instant::now();
+                let result = if call == "open_url" {
+                    client.open_url(&target).await
+                } else {
+                    client.launch_app(&target).await
+                };
+                let elapsed = start.elapsed();
+                // A device ends the session at a launch, so the close can fail.
+                let _ = client.close().await;
+                Ok::<_, Box<dyn std::error::Error>>((result, elapsed))
+            }
+            .await;
+            match result {
+                Ok((result, elapsed)) => {
+                    self.note(&format!("{call} {target}: {result:?} after {elapsed:?}"));
+                    println!("Sent. Result: {result:?}");
+                }
+                Err(err) => {
+                    self.note(&format!("{call} {target}: not sent: {err} ({err:?})"));
+                    println!("Not sent: {err}");
+                }
+            }
+            self.question(question).await;
+        }
+        self.note("run B done");
+        println!();
+        println!("Done.");
+        Ok(())
+    }
+
     async fn run_step(&mut self, n: u32) -> Res<()> {
         if n == 6 {
             self.line("request | result | time");
@@ -269,6 +488,14 @@ struct Stats {
     total: usize,
     largest: usize,
     saved: usize,
+}
+
+/// The values of `a` that are not in `b`. Both are sorted.
+fn diff<'a>(a: &'a [String], b: &[String]) -> Vec<&'a str> {
+    a.iter()
+        .filter(|id| b.binary_search(id).is_err())
+        .map(String::as_str)
+        .collect()
 }
 
 /// Number of entries of `AppInfos` in the content of an answer.
@@ -447,11 +674,16 @@ async fn main() -> Res<()> {
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let run_b = args.first().is_some_and(|arg| arg == "b");
+    if run_b {
+        args.remove(0);
+    }
     let [addr, credentials, results, images, rest @ ..] = args.as_slice() else {
         return Err(
             "usage: apps_probe <ip:port> <credentials file> <results file> <image folder> \
-             [bundle id]"
+             [bundle id]\n       apps_probe b <ip:port> <credentials file> <results file> \
+             <image folder> [bundle id] [url]"
                 .into(),
         );
     };
@@ -471,6 +703,10 @@ async fn main() -> Res<()> {
         rows: Vec::new(),
         first_page: None,
     };
+    if run_b {
+        let url = rest.get(1).map_or("https://tv.apple.com", String::as_str);
+        return probe.run_b(url).await;
+    }
     probe.line("apps probe, times in UTC");
 
     for n in 1..=STEPS {
