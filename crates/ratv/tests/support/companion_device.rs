@@ -44,7 +44,31 @@ struct Log {
     /// the key.
     #[allow(dead_code, reason = "each test file reads only some of these")]
     skip: Option<f64>,
-    launched: Vec<String>,
+    /// Request name (`LaunchApp` or `_launchApp`) and bundle id or URL of
+    /// each launch request, in the order read. A request that the device
+    /// answers with an error or not at all is in the list too.
+    #[allow(dead_code, reason = "each test file reads only some of these")]
+    launches: Vec<(&'static str, String)>,
+    /// Each `FetchLaunchableApplicationsEvent` request, in the order read,
+    /// also one that the device does not answer.
+    #[allow(dead_code, reason = "each test file reads only some of these")]
+    app_requests: Vec<AppRequest>,
+    /// Apps of the device, in the order of their index: [`default_apps`]
+    /// when `None`. Used by [`AppFetch::List`] and [`AppFetch::TwoEntries`].
+    apps: Option<Vec<DeviceApp>>,
+    /// How the device answers `FetchLaunchableApplicationsEvent` with
+    /// content. A test can change it after the connect.
+    app_fetch: AppFetch,
+    /// How the device answers `LaunchApp`. A test can change it after the
+    /// connect.
+    launch_app: LaunchAppAnswer,
+    /// The device adds a `LaunchApp` request to `launches`, then waits until
+    /// `send_launch_app` is set, then answers by `launch_app` as it is at
+    /// the time of the request. The session reads no other message while it
+    /// waits.
+    hold_launch_app: bool,
+    /// See `hold_launch_app`.
+    send_launch_app: bool,
     account: Option<String>,
     /// `_vol` or `MessageKeyVolume` of the last volume change (command 6).
     volume: Option<f64>,
@@ -490,6 +514,104 @@ enum MediaFetch {
     /// held until the test releases it with [`Held::MediaFetch`], see
     /// [`Log::release`]. The device can hold more than one.
     Late,
+    /// No answer.
+    Silent,
+}
+
+/// A `FetchLaunchableApplicationsEvent` request that the fake device read,
+/// see [`Log::app_requests`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file reads only some of these")]
+enum AppRequest {
+    /// The request with empty content.
+    EmptyContent,
+    /// The request with content.
+    Range {
+        /// `AppRangeStartingIndexKey`, as sent.
+        start: String,
+        /// `AppRangeCountKey`, as sent.
+        count: String,
+    },
+}
+
+/// An app of the fake device, see [`Log::apps`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+struct DeviceApp {
+    /// Key of the entry in `AppInfos`.
+    bundle_id: String,
+    /// `LocalizedAppName`.
+    name: String,
+    /// `ImageKey`. `None` leaves the key out.
+    image: Option<Vec<u8>>,
+    /// `ApplicationTypeKey`. `None` leaves the key out.
+    app_type: Option<i64>,
+    /// `ApplicationGenreKey`. `None` leaves the key out.
+    genre: Option<i64>,
+}
+
+/// Image of the first app of [`default_apps`]: the PNG signature and four
+/// more bytes. It is no full PNG image.
+const DEFAULT_APP_IMAGE: [u8; 12] = [
+    0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 1, 2, 3, 4,
+];
+
+/// The apps of the fake device when [`Log::apps`] is `None`: one with an
+/// image, a type and a genre, then one with only a name.
+fn default_apps() -> Vec<DeviceApp> {
+    vec![
+        DeviceApp {
+            bundle_id: "com.netflix.Netflix".to_owned(),
+            name: "Netflix".to_owned(),
+            image: Some(DEFAULT_APP_IMAGE.to_vec()),
+            app_type: Some(2),
+            genre: Some(17),
+        },
+        DeviceApp {
+            bundle_id: "com.apple.TVSettings".to_owned(),
+            name: "Settings".to_owned(),
+            image: None,
+            app_type: None,
+            genre: None,
+        },
+    ]
+}
+
+/// Answer of the fake device to `FetchLaunchableApplicationsEvent` with
+/// content. The request with empty content always gets the answer of
+/// bundle id to name.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum AppFetch {
+    /// `AppInfos` with the apps of [`Log::apps`] from the start index, at
+    /// most as many as the count and none past the end of the list, and
+    /// `AppCountKey` with the length of the list.
+    #[default]
+    List,
+    /// The answer to the request with empty content: bundle id to name.
+    Names,
+    /// `AppInfos` with the first two apps of [`Log::apps`], for each start
+    /// and count, and `AppCountKey` with the length of the list.
+    TwoEntries,
+    /// An error: code -6705, with a message and no domain.
+    Error,
+    /// No answer.
+    Silent,
+}
+
+/// Answer of the fake device to `LaunchApp`. The device adds the request to
+/// [`Log::launches`] with each answer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum LaunchAppAnswer {
+    /// An empty content for every bundle id, as a real device. The device
+    /// then ends the session, as after `_launchApp`.
+    #[default]
+    Accept,
+    /// The no-handler error.
+    Refuse,
+    /// Another error: code -6727, with a message and no domain.
+    Error,
     /// No answer.
     Silent,
 }
@@ -1148,6 +1270,24 @@ fn no_handler_reply(xid: u32) -> Vec<u8> {
     out
 }
 
+/// The answer of tvOS 27.3 to `_launchApp` with the bundle id of an app
+/// that is not installed. It has no `_em`.
+fn unknown_app_reply(xid: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    Encoder::new(&mut out).dict(6, |e| {
+        e.str("_x").int(xid.into());
+        e.str("_t").int(MessageType::Response as i64);
+        e.str("_ec").int(4);
+        e.str("_ed").str("FBSOpenApplicationServiceErrorDomain");
+        e.str("_c").dict(0, |_| {});
+        e.str("_eu").dict(2, |e| {
+            e.str("_ec").int(4);
+            e.str("_ed").str("FBSOpenApplicationErrorDomain");
+        });
+    });
+    out
+}
+
 fn error_response(xid: u32, code: i64, message: &str) -> Vec<u8> {
     let mut out = Vec::new();
     Encoder::new(&mut out).dict(4, |e| {
@@ -1567,11 +1707,7 @@ async fn device_session(
                     Answer::Held => hold(&log, connection, Held::TvRemote, response(xid, empty)),
                 }
             }
-            "FetchAttentionState" | "FetchLaunchableApplicationsEvent" | "FetchSiriStatus"
-                if !tv_remote =>
-            {
-                None
-            }
+            "FetchAttentionState" | "FetchSiriStatus" if !tv_remote => None,
             "FetchSiriStatus" => siri_fetch(&log, xid),
             "_sessionStop" if log.lock().unwrap().silent_close => {
                 log.lock().unwrap().session_stopped = true;
@@ -1700,11 +1836,29 @@ async fn device_session(
                 log.lock().unwrap().account = account.map(str::to_owned);
                 Some(response(xid, empty))
             }
-            "FetchLaunchableApplicationsEvent" => Some(response(xid, |e| {
-                e.dict(1, |e| {
-                    e.str("com.netflix.Netflix").str("Netflix");
-                });
-            })),
+            "FetchLaunchableApplicationsEvent" => app_fetch(&log, &msg, xid, tv_remote),
+            "LaunchApp" => {
+                let bundle = msg.field("BundleIDKey").and_then(Value::as_str);
+                let bundle = bundle.expect("BundleIDKey as text").to_owned();
+                let (answer, held) = {
+                    let mut log = log.lock().unwrap();
+                    log.launches.push(("LaunchApp", bundle));
+                    (log.launch_app, log.hold_launch_app)
+                };
+                if held {
+                    // No limit: the fake waits until the test sets `send_launch_app`.
+                    log.until(|l| l.send_launch_app).await;
+                }
+                match answer {
+                    LaunchAppAnswer::Accept => {
+                        session_gone = true;
+                        Some(response(xid, empty))
+                    }
+                    LaunchAppAnswer::Refuse => Some(no_handler_reply(xid)),
+                    LaunchAppAnswer::Error => Some(error_response(xid, -6727, "Launch failed")),
+                    LaunchAppAnswer::Silent => None,
+                }
+            }
             "_launchApp" => {
                 let bundle = msg
                     .field("_bundleID")
@@ -1712,11 +1866,12 @@ async fn device_session(
                     .and_then(Value::as_str)
                     .unwrap()
                     .to_owned();
-                if bundle == "missing" {
-                    Some(error_response(xid, -6727, "App not found"))
+                let missing = bundle == "missing";
+                log.lock().unwrap().launches.push(("_launchApp", bundle));
+                if missing {
+                    Some(unknown_app_reply(xid))
                 } else {
                     session_gone = true;
-                    log.lock().unwrap().launched.push(bundle);
                     Some(response(xid, empty))
                 }
             }
@@ -2082,6 +2237,109 @@ fn interest(log: &Watched<Log>, msg: &Message<'_>, connect_fetch: ConnectFetch) 
         });
     });
     Some(ev)
+}
+
+/// Checks a `FetchLaunchableApplicationsEvent` request and notes it in
+/// [`Log::app_requests`]. Returns the answer, if it has one: none before
+/// `TVRCSessionStart` (`tv_remote` is false), the answer of bundle id to
+/// name for a request with empty content, else by [`Log::app_fetch`].
+///
+/// Fails the test when a request with content does not have
+/// `IncludeAppMetadataKey` and `UsePNG` as true, and
+/// `AppRangeStartingIndexKey` and `AppRangeCountKey` as text of decimal
+/// digits.
+fn app_fetch(log: &Watched<Log>, msg: &Message<'_>, xid: u32, tv_remote: bool) -> Option<Vec<u8>> {
+    let content = msg.content().and_then(Value::as_dict);
+    let request = if content.expect("a content dictionary").is_empty() {
+        AppRequest::EmptyContent
+    } else {
+        for key in ["IncludeAppMetadataKey", "UsePNG"] {
+            let flag = msg.field(key).and_then(Value::as_bool);
+            assert_eq!(flag, Some(true), "{key} is not true");
+        }
+        let digits = |key: &str| {
+            let text = msg.field(key).and_then(Value::as_str);
+            let text = text.unwrap_or_else(|| panic!("{key} is not text"));
+            assert!(
+                !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()),
+                "{key} {text:?} is not text of decimal digits"
+            );
+            text.to_owned()
+        };
+        AppRequest::Range {
+            start: digits("AppRangeStartingIndexKey"),
+            count: digits("AppRangeCountKey"),
+        }
+    };
+    // A number that does not fit is past the end of every list.
+    let number = |text: &str| text.parse().unwrap_or(usize::MAX);
+    let range = match &request {
+        AppRequest::EmptyContent => None,
+        AppRequest::Range { start, count } => Some((number(start), number(count))),
+    };
+    let mut log = log.lock().unwrap();
+    log.app_requests.push(request);
+    if !tv_remote {
+        return None;
+    }
+    let names = |xid| {
+        response(xid, |e| {
+            e.dict(1, |e| {
+                e.str("com.netflix.Netflix").str("Netflix");
+            });
+        })
+    };
+    let Some((start, count)) = range else {
+        return Some(names(xid));
+    };
+    let default;
+    let apps = if let Some(apps) = &log.apps {
+        apps.as_slice()
+    } else {
+        default = default_apps();
+        &default
+    };
+    match log.app_fetch {
+        AppFetch::List => {
+            let start = start.min(apps.len());
+            let end = start.saturating_add(count).min(apps.len());
+            Some(app_infos(xid, &apps[start..end], apps.len()))
+        }
+        AppFetch::Names => Some(names(xid)),
+        AppFetch::TwoEntries => Some(app_infos(xid, &apps[..2], apps.len())),
+        AppFetch::Error => Some(error_response(xid, -6705, "Fetch failed")),
+        AppFetch::Silent => None,
+    }
+}
+
+/// Answer to `FetchLaunchableApplicationsEvent` with content: `AppInfos`
+/// with one entry for each app of `apps`, and `AppCountKey` with `total`.
+fn app_infos(xid: u32, apps: &[DeviceApp], total: usize) -> Vec<u8> {
+    response(xid, |e| {
+        e.dict(2, |e| {
+            e.str("AppInfos").dict(apps.len(), |e| {
+                for app in apps {
+                    let len = 1
+                        + usize::from(app.image.is_some())
+                        + usize::from(app.app_type.is_some())
+                        + usize::from(app.genre.is_some());
+                    e.str(&app.bundle_id).dict(len, |e| {
+                        e.str("LocalizedAppName").str(&app.name);
+                        if let Some(image) = &app.image {
+                            e.str("ImageKey").data(image);
+                        }
+                        if let Some(app_type) = app.app_type {
+                            e.str("ApplicationTypeKey").int(app_type);
+                        }
+                        if let Some(genre) = app.genre {
+                            e.str("ApplicationGenreKey").int(genre);
+                        }
+                    });
+                }
+            });
+            e.str("AppCountKey").int(i64::try_from(total).unwrap());
+        });
+    })
 }
 
 /// Notes a `FetchMediaControlStatus` request, the last message read, in

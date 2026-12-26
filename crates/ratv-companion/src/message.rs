@@ -5,6 +5,7 @@
 //! Requests also have `_btHP`. Responses use the `_x` of their request and have no `_i`.
 //! Errors use `_ec`, `_ed` and, in some answers, `_em`.
 
+use bytes::Bytes;
 use ratv_codec::bplist;
 use ratv_codec::opack::{self, Encoder, Value};
 
@@ -549,7 +550,11 @@ impl std::ops::BitOr for MediaControlFlags {
     }
 }
 
-/// Launches an app by bundle id or opens a URL.
+/// Launches an app by bundle id or opens a URL, with the legacy request
+/// `_launchApp`. [`LaunchAppById`] sends the request `LaunchApp`.
+///
+/// tvOS 27.3 answers `_launchApp` for a bundle id of no installed app with
+/// the error code 4 of `FBSOpenApplicationServiceErrorDomain`.
 #[derive(Debug, Clone, Copy)]
 pub enum LaunchApp<'a> {
     /// Bundle id, for example `com.netflix.Netflix`.
@@ -572,6 +577,25 @@ impl Outgoing for LaunchApp<'_> {
     }
 }
 
+/// Launches an app by bundle id with the request `LaunchApp` and the key
+/// `BundleIDKey`, as the iPhone remote of iOS 27.3.1 sends it. The enum
+/// [`LaunchApp`] sends the legacy request `_launchApp`.
+///
+/// tvOS 27.3 answers with an empty dictionary, also for a bundle id of no
+/// installed app.
+#[derive(Debug, Clone, Copy)]
+pub struct LaunchAppById<'a>(pub &'a str);
+
+impl Outgoing for LaunchAppById<'_> {
+    const ID: &str = "LaunchApp";
+
+    fn content(&self, e: &mut Encoder<'_>) {
+        e.dict(1, |e| {
+            e.str("BundleIDKey").str(self.0);
+        });
+    }
+}
+
 /// Requests the list of launchable apps. See [`apps_response`].
 #[derive(Debug, Clone, Copy)]
 pub struct FetchApps;
@@ -584,24 +608,169 @@ impl Outgoing for FetchApps {
     }
 }
 
+/// Requests the one app at `index` with its image, type and genre, and the
+/// number of apps. See [`app_details_response`].
+///
+/// It is `FetchLaunchableApplicationsEvent` with the four keys that the
+/// iPhone remote of iOS 27.3.1 sends: `IncludeAppMetadataKey` true,
+/// `AppRangeStartingIndexKey` (the index as decimal text), `AppRangeCountKey`
+/// (here "1") and `UsePNG` true. The count is 1 so that the answer holds one
+/// image: tvOS 27.3 answered a count of 16 with a frame of 1.39 MB.
+#[derive(Debug, Clone, Copy)]
+pub struct FetchAppDetails {
+    /// Start index of the range.
+    pub index: u32,
+}
+
+impl Outgoing for FetchAppDetails {
+    const ID: &str = "FetchLaunchableApplicationsEvent";
+
+    fn content(&self, e: &mut Encoder<'_>) {
+        let mut digits = [0; 10];
+        e.dict(4, |e| {
+            e.str("IncludeAppMetadataKey").bool(true);
+            e.str("AppRangeStartingIndexKey")
+                .str(decimal(self.index, &mut digits));
+            e.str("AppRangeCountKey").str("1");
+            e.str("UsePNG").bool(true);
+        });
+    }
+}
+
+/// `v` as decimal text, written to the end of `buf`.
+fn decimal(mut v: u32, buf: &mut [u8; 10]) -> &str {
+    let mut start = buf.len();
+    loop {
+        start -= 1;
+        buf[start] = b"0123456789"[(v % 10) as usize];
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    core::str::from_utf8(&buf[start..]).expect("ASCII digits")
+}
+
 /// An installed app.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// [`apps_response`] sets only `bundle_id` and `name`.
+/// [`app_details_response`] also sets the other fields, as far as the device
+/// sent them.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct App {
     /// Bundle id.
     pub bundle_id: String,
     /// Display name.
     pub name: String,
+    /// Image of the app, as the device sent it. tvOS 27.3 sends a PNG app
+    /// icon. The format is not checked. `None` when the answer has no image,
+    /// an image with no bytes or an image of another type.
+    pub image: Option<Bytes>,
+    /// Type of the app: a raw number of the device. tvOS 27.3 sent 1 and 2;
+    /// their meaning is not known.
+    pub app_type: Option<i64>,
+    /// Genre of the app: a raw number of the device. tvOS 27.3 sent 0, 3, 9,
+    /// 10 and 17; their meaning is not known.
+    pub genre: Option<i64>,
 }
 
-/// Reads the app list from a [`FetchApps`] response.
+/// Shows the length of the image, not its bytes.
+impl core::fmt::Debug for App {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("App")
+            .field("bundle_id", &self.bundle_id)
+            .field("name", &self.name)
+            .field("image_len", &self.image.as_ref().map(Bytes::len))
+            .field("app_type", &self.app_type)
+            .field("genre", &self.genre)
+            .finish()
+    }
+}
+
+/// Reads the app list from a [`FetchApps`] response. Each app has `None` in
+/// `image`, `app_type` and `genre`: this answer does not hold them.
 pub fn apps_response(msg: &Message<'_>) -> Result<Vec<App>, Error> {
     Ok(string_pairs(msg)?
         .map(|(id, name)| App {
             bundle_id: id.to_owned(),
             name: name.to_owned(),
+            image: None,
+            app_type: None,
+            genre: None,
         })
         .collect())
+}
+
+/// Answer to [`FetchAppDetails`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AppDetails {
+    /// The app at the index. `None`: the device has no app at this index.
+    pub app: Option<App>,
+    /// Number of apps of the device.
+    pub total: u32,
+}
+
+/// Reads a [`FetchAppDetails`] response.
+///
+/// The layout is the one that tvOS 27.3 sends: `AppInfos`, a dictionary of
+/// bundle id to the fields of the app, and `AppCountKey`, the number of apps.
+/// An empty `AppInfos` gives `app` `None`. The image is copied and is not
+/// checked.
+///
+/// # Errors
+/// The first check that fails gives the error:
+/// - [`Error::InvalidField`] with `_c` when the content is not a dictionary.
+/// - [`Error::InvalidField`] with `AppInfos` when `AppInfos` is missing or is not a dictionary,
+///   when it has more than one entry, when the key of the entry is not text, or when the entry is
+///   not a dictionary. A [`FetchApps`] answer fails in this way.
+/// - [`Error::InvalidField`] with `LocalizedAppName` when the entry has no text in
+///   `LocalizedAppName`.
+/// - [`Error::InvalidField`] with `AppCountKey` when `AppCountKey` is missing or is not an integer
+///   from 0 to `u32::MAX`.
+pub fn app_details_response(msg: &Message<'_>) -> Result<AppDetails, Error> {
+    const INFOS: Error = Error::InvalidField("AppInfos");
+    let content = msg
+        .content()
+        .filter(|c| c.as_dict().is_some())
+        .ok_or(Error::InvalidField("_c"))?;
+    let app = match content
+        .get("AppInfos")
+        .and_then(Value::as_dict)
+        .ok_or(INFOS)?
+    {
+        [] => None,
+        [(id, fields)] => {
+            let bundle_id = id.as_str().ok_or(INFOS)?;
+            if fields.as_dict().is_none() {
+                return Err(INFOS);
+            }
+            let name = fields
+                .get("LocalizedAppName")
+                .and_then(Value::as_str)
+                .ok_or(Error::InvalidField("LocalizedAppName"))?;
+            Some((bundle_id, name, fields))
+        }
+        _ => return Err(INFOS),
+    };
+    let total = content
+        .get("AppCountKey")
+        .and_then(Value::as_i64)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(Error::InvalidField("AppCountKey"))?;
+    let app = app.map(|(bundle_id, name, fields)| App {
+        bundle_id: bundle_id.to_owned(),
+        name: name.to_owned(),
+        image: fields
+            .get("ImageKey")
+            .and_then(Value::as_bytes)
+            .filter(|image| !image.is_empty())
+            .map(Bytes::copy_from_slice),
+        app_type: fields.get("ApplicationTypeKey").and_then(Value::as_i64),
+        genre: fields.get("ApplicationGenreKey").and_then(Value::as_i64),
+    });
+    Ok(AppDetails { app, total })
 }
 
 /// Requests the user accounts. See [`accounts_response`].
@@ -1723,10 +1892,314 @@ mod tests {
             apps[1],
             App {
                 bundle_id: "com.netflix.Netflix".into(),
-                name: "Netflix".into()
+                name: "Netflix".into(),
+                image: None,
+                app_type: None,
+                genre: None,
             }
         );
+        assert!(format!("{:?}", apps[1]).contains("image_len: None"));
         assert_eq!(apps_response(&roundtrip(&TouchStop { id: 3 })).unwrap(), []);
+    }
+
+    #[test]
+    fn launch_app_by_id() {
+        let m = roundtrip(&LaunchAppById("com.netflix.Netflix"));
+        assert_eq!(m.id(), Some("LaunchApp"));
+        assert_eq!(string(&m, "BundleIDKey"), Some("com.netflix.Netflix"));
+        assert_eq!(m.content().unwrap().as_dict().unwrap().len(), 1);
+        // An empty bundle id is written as given.
+        let m = roundtrip(&LaunchAppById(""));
+        assert_eq!(string(&m, "BundleIDKey"), Some(""));
+    }
+
+    #[test]
+    fn fetch_app_details() {
+        for (index, text) in [(0, "0"), (27, "27"), (u32::MAX, "4294967295")] {
+            let m = roundtrip(&FetchAppDetails { index });
+            assert_eq!(m.id(), Some("FetchLaunchableApplicationsEvent"));
+            assert_eq!(m.content().unwrap().as_dict().unwrap().len(), 4);
+            assert_eq!(m.field("IncludeAppMetadataKey"), Some(&Value::Bool(true)));
+            assert_eq!(string(&m, "AppRangeStartingIndexKey"), Some(text));
+            assert_eq!(string(&m, "AppRangeCountKey"), Some("1"));
+            assert_eq!(m.field("UsePNG"), Some(&Value::Bool(true)));
+        }
+    }
+
+    #[test]
+    fn app_debug_shows_the_image_length() {
+        let app = App {
+            bundle_id: "com.example.app".into(),
+            name: "Example".into(),
+            image: Some(Bytes::from(vec![7; 5000])),
+            app_type: Some(2),
+            genre: Some(17),
+        };
+        assert_eq!(
+            format!("{app:?}"),
+            "App { bundle_id: \"com.example.app\", name: \"Example\", image_len: Some(5000), \
+             app_type: Some(2), genre: Some(17) }"
+        );
+    }
+
+    /// Reads a response whose `_c` is what `content` writes.
+    fn details(content: impl FnOnce(&mut Encoder<'_>)) -> Result<AppDetails, Error> {
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(2, |e| {
+            e.str("_t").int(3);
+            content(e.str("_c"));
+        });
+        app_details_response(&Message::decode(&out).unwrap())
+    }
+
+    /// Reads an answer with `AppCountKey` 27 and the one app
+    /// `com.example.app`, whose `len` fields `fields` writes.
+    fn one_app(len: usize, fields: impl FnOnce(&mut Encoder<'_>)) -> Result<AppDetails, Error> {
+        details(|e| {
+            e.dict(2, |e| {
+                e.str("AppInfos").dict(1, |e| {
+                    e.str("com.example.app").dict(len, fields);
+                });
+                e.str("AppCountKey").int(27);
+            });
+        })
+    }
+
+    /// The app of an answer that has one.
+    fn app(details: Result<AppDetails, Error>) -> App {
+        let details = details.unwrap();
+        assert_eq!(details.total, 27);
+        details.app.unwrap()
+    }
+
+    #[test]
+    fn app_details_full_entry() {
+        // Not a PNG image: the bytes come back as they are.
+        let image: Vec<u8> = (0..5000).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let app = app(one_app(4, |e| {
+            e.str("LocalizedAppName").str("Example");
+            e.str("ApplicationGenreKey").int(17);
+            e.str("ApplicationTypeKey").int(2);
+            e.str("ImageKey").data(&image);
+        }));
+        assert_eq!(
+            app,
+            App {
+                bundle_id: "com.example.app".into(),
+                name: "Example".into(),
+                image: Some(Bytes::from(image)),
+                app_type: Some(2),
+                genre: Some(17),
+            }
+        );
+    }
+
+    #[test]
+    fn app_details_past_the_end() {
+        let details = details(|e| {
+            e.dict(2, |e| {
+                e.str("AppInfos").dict(0, |_| {});
+                e.str("AppCountKey").int(27);
+            });
+        })
+        .unwrap();
+        assert_eq!(details.app, None);
+        assert_eq!(details.total, 27);
+    }
+
+    #[test]
+    fn app_details_optional_fields() {
+        let name_only = App {
+            bundle_id: "com.example.app".into(),
+            name: "Example".into(),
+            image: None,
+            app_type: None,
+            genre: None,
+        };
+        let read = app(one_app(1, |e| {
+            e.str("LocalizedAppName").str("Example");
+        }));
+        assert_eq!(read, name_only);
+        // An image with no bytes.
+        let read = app(one_app(2, |e| {
+            e.str("LocalizedAppName").str("Example");
+            e.str("ImageKey").data(&[]);
+        }));
+        assert_eq!(read, name_only);
+        // An image, a type and a genre that are text.
+        for key in ["ImageKey", "ApplicationTypeKey", "ApplicationGenreKey"] {
+            let read = app(one_app(2, |e| {
+                e.str("LocalizedAppName").str("Example");
+                e.str(key).str("2");
+            }));
+            assert_eq!(read, name_only, "{key}");
+        }
+    }
+
+    #[test]
+    fn app_details_keeps_empty_texts_and_skips_other_keys() {
+        let details = details(|e| {
+            e.dict(3, |e| {
+                e.str("Other").int(1);
+                e.str("AppInfos").dict(1, |e| {
+                    e.str("").dict(3, |e| {
+                        e.str("Other").str("x");
+                        e.str("LocalizedAppName").str("");
+                        e.str("ApplicationTypeKey").int(1);
+                    });
+                });
+                e.str("AppCountKey").int(1);
+            });
+        })
+        .unwrap();
+        assert_eq!(details.total, 1);
+        let app = details.app.unwrap();
+        assert_eq!((app.bundle_id.as_str(), app.name.as_str()), ("", ""));
+        assert_eq!((app.image, app.app_type, app.genre), (None, Some(1), None));
+    }
+
+    #[test]
+    fn app_details_without_content() {
+        let no_content = Error::InvalidField("_c");
+        let read = details(|e| {
+            e.str("text");
+        });
+        assert_eq!(read, Err(no_content.clone()));
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(1, |e| {
+            e.str("_t").int(3);
+        });
+        let msg = Message::decode(&out).unwrap();
+        assert_eq!(app_details_response(&msg), Err(no_content));
+    }
+
+    #[test]
+    fn app_details_bad_app_infos() {
+        let infos = Err(Error::InvalidField("AppInfos"));
+        // No `AppInfos`.
+        let read = details(|e| {
+            e.dict(1, |e| {
+                e.str("AppCountKey").int(27);
+            });
+        });
+        assert_eq!(read, infos);
+        // The answer to `FetchApps`. It has neither key, and `AppInfos` is
+        // checked first.
+        let read = details(|e| {
+            e.dict(1, |e| {
+                e.str("com.example.app").str("Example");
+            });
+        });
+        assert_eq!(read, infos);
+        // `AppInfos` as text, with and without `AppCountKey`.
+        let read = details(|e| {
+            e.dict(2, |e| {
+                e.str("AppInfos").str("x");
+                e.str("AppCountKey").int(27);
+            });
+        });
+        assert_eq!(read, infos);
+        let read = details(|e| {
+            e.dict(1, |e| {
+                e.str("AppInfos").str("x");
+            });
+        });
+        assert_eq!(read, infos);
+        // Two entries.
+        let read = details(|e| {
+            e.dict(2, |e| {
+                e.str("AppInfos").dict(2, |e| {
+                    for id in ["com.example.a", "com.example.b"] {
+                        e.str(id).dict(1, |e| {
+                            e.str("LocalizedAppName").str("Example");
+                        });
+                    }
+                });
+                e.str("AppCountKey").int(27);
+            });
+        });
+        assert_eq!(read, infos);
+        // A key that is a number.
+        let read = details(|e| {
+            e.dict(2, |e| {
+                e.str("AppInfos").dict(1, |e| {
+                    e.int(5).dict(1, |e| {
+                        e.str("LocalizedAppName").str("Example");
+                    });
+                });
+                e.str("AppCountKey").int(27);
+            });
+        });
+        assert_eq!(read, infos);
+        // An entry that is text.
+        let read = details(|e| {
+            e.dict(2, |e| {
+                e.str("AppInfos").dict(1, |e| {
+                    e.str("com.example.app").str("Example");
+                });
+                e.str("AppCountKey").int(27);
+            });
+        });
+        assert_eq!(read, infos);
+    }
+
+    #[test]
+    fn app_details_bad_name() {
+        let name = Err(Error::InvalidField("LocalizedAppName"));
+        let read = one_app(1, |e| {
+            e.str("ApplicationTypeKey").int(2);
+        });
+        assert_eq!(read, name);
+        let read = one_app(1, |e| {
+            e.str("LocalizedAppName").int(5);
+        });
+        assert_eq!(read, name);
+        // The name is checked before `AppCountKey`.
+        let read = details(|e| {
+            e.dict(1, |e| {
+                e.str("AppInfos").dict(1, |e| {
+                    e.str("com.example.app").dict(0, |_| {});
+                });
+            });
+        });
+        assert_eq!(read, name);
+    }
+
+    #[test]
+    fn app_details_count() {
+        /// Reads an answer with one app and what `count` writes after `AppInfos`.
+        fn read(len: usize, count: impl FnOnce(&mut Encoder<'_>)) -> Result<AppDetails, Error> {
+            details(|e| {
+                e.dict(len, |e| {
+                    e.str("AppInfos").dict(1, |e| {
+                        e.str("com.example.app").dict(1, |e| {
+                            e.str("LocalizedAppName").str("Example");
+                        });
+                    });
+                    count(e);
+                });
+            })
+        }
+        let bad = Err(Error::InvalidField("AppCountKey"));
+        assert_eq!(read(1, |_| {}), bad);
+        let text = read(2, |e| {
+            e.str("AppCountKey").str("27");
+        });
+        assert_eq!(text, bad);
+        for count in [-1, 4_294_967_296] {
+            let read = read(2, |e| {
+                e.str("AppCountKey").int(count);
+            });
+            assert_eq!(read, bad);
+        }
+        for (count, total) in [(0, 0), (4_294_967_295, u32::MAX)] {
+            let details = read(2, |e| {
+                e.str("AppCountKey").int(count);
+            })
+            .unwrap();
+            assert_eq!(details.total, total);
+            assert_eq!(details.app.unwrap().name, "Example");
+        }
     }
 
     #[test]

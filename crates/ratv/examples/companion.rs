@@ -86,6 +86,22 @@ async fn run(client: &companion::Client, command: &str) -> Result<(), Box<dyn st
                 println!("{}\t{}", app.bundle_id, app.name);
             }
         }
+        (None, "app_details") => {
+            let mut index = 0;
+            loop {
+                let details = client.app_details(index).await?;
+                let Some(app) = details.app else { break };
+                let image = app.image.map_or(0, |image| image.len());
+                println!(
+                    "{index}\t{}\t{}\t{image} bytes\ttype {:?}\tgenre {:?}",
+                    app.bundle_id, app.name, app.app_type, app.genre
+                );
+                index += 1;
+                if index >= details.total {
+                    break;
+                }
+            }
+        }
         (None, cmd) if cmd.starts_with("launch=") => {
             client.launch_app(&cmd["launch=".len()..]).await?;
         }

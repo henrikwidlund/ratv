@@ -5,12 +5,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ratv_companion::message::{
-    self, Account, App, AttentionState, ButtonState, Event, FetchAccounts, FetchApps,
-    FetchAttentionState, FetchMediaControlStatus, FetchSiriStatus, FetchSupportedActions, Hid,
-    HidClick, HidCommand, Interest, LaunchApp, MediaControl, MediaControlCommand,
-    MediaControlFlags, Message, MessageType, NoHandlerReply, Outgoing, SessionStart, SessionStop,
-    SiriStop, SwitchAccount, SystemInfo, TextInputStart, TextInputStop, Touch, TouchPhase,
-    TouchStart, TouchStop, TvRemoteSessionStart, TvRemoteSessionStop, event,
+    self, Account, App, AppDetails, AttentionState, ButtonState, Event, FetchAccounts,
+    FetchAppDetails, FetchApps, FetchAttentionState, FetchMediaControlStatus, FetchSiriStatus,
+    FetchSupportedActions, Hid, HidClick, HidCommand, Interest, LaunchApp, LaunchAppById,
+    MediaControl, MediaControlCommand, MediaControlFlags, Message, MessageType, NoHandlerReply,
+    Outgoing, SessionStart, SessionStop, SiriStop, SwitchAccount, SystemInfo, TextInputStart,
+    TextInputStop, Touch, TouchPhase, TouchStart, TouchStop, TvRemoteSessionStart,
+    TvRemoteSessionStop, event,
 };
 use ratv_companion::now_playing::{FetchNowPlaying, NowPlaying};
 use ratv_companion::text_input::{self, TextEdit, TextInputCommand, TextPayload};
@@ -29,6 +30,8 @@ use crate::touch::{self, SwipeDirection};
 use crate::{Argument, Error, log, mac, rng, tcp};
 
 const EVENT_CAPACITY: usize = 32;
+/// Error code of the answer to a request that the device has no handler for.
+const NO_HANDLER: i64 = 58_822;
 /// Value of `Shared::now_playing_known`: no now playing data from the device yet.
 const NP_UNKNOWN: u8 = 0;
 /// Value of `Shared::now_playing_known`: data from the device.
@@ -535,6 +538,9 @@ struct Inner {
     max_silent_timeouts: u32,
     /// True while a [`Siri`](super::Siri) exists.
     siri_active: AtomicBool,
+    /// True after the device answered `LaunchApp` with the missing handler
+    /// error. [`Client::launch_app`] then sends only `_launchApp`.
+    launch_legacy: AtomicBool,
     span: Span,
 }
 
@@ -1387,6 +1393,7 @@ impl Client {
                 silent: SilentTimeouts::default(),
                 max_silent_timeouts: options.max_silent_timeouts,
                 siri_active: AtomicBool::new(false),
+                launch_legacy: AtomicBool::new(false),
                 span,
             }),
         };
@@ -2756,7 +2763,38 @@ impl Client {
     }
 
     /// Launches an app by bundle id.
+    ///
+    /// Sends the request `LaunchApp`, as the iPhone remote of iOS 27.3.1
+    /// does. The bundle id is sent as given, also when it is empty.
+    ///
+    /// `Ok` means that the device took the request, not that an app opened:
+    /// tvOS 27.3 answers `LaunchApp` without an error also for an app that it
+    /// does not have, and then opens nothing. A caller can check the bundle
+    /// id with [`apps`](Self::apps) first.
+    ///
+    /// When the device answers that it has no handler for `LaunchApp`
+    /// (error 58822), the call sends the legacy request `_launchApp` and
+    /// returns its result, and later calls on this connection send only
+    /// `_launchApp`. tvOS 27.3 answers `_launchApp` for an app that it does
+    /// not have with the error code 4 of
+    /// `FBSOpenApplicationServiceErrorDomain`, so after the fallback an
+    /// unknown app can give a device error. For an installed app, tvOS 27.3
+    /// answers `_launchApp` after about 1 s and `LaunchApp` after a few ms.
+    ///
+    /// Any other failure of `LaunchApp` is returned, and `_launchApp` is not
+    /// sent. When the call fails after the fallback,
+    /// [`Error::is_not_sent`] tells only about `_launchApp`: `LaunchApp`
+    /// was sent.
     pub async fn launch_app(&self, bundle_id: &str) -> Result<(), Error> {
+        let legacy = &self.inner.launch_legacy;
+        if !legacy.load(Ordering::Relaxed) {
+            match self.request(&LaunchAppById(bundle_id)).await {
+                Err(Error::Companion(ratv_companion::Error::Device {
+                    code: NO_HANDLER, ..
+                })) => legacy.store(true, Ordering::Relaxed),
+                result => return result.map(drop),
+            }
+        }
         self.request(&LaunchApp::BundleId(bundle_id))
             .await
             .map(drop)
@@ -2767,10 +2805,61 @@ impl Client {
         self.request(&LaunchApp::Url(url)).await.map(drop)
     }
 
-    /// Lists installed apps.
+    /// Lists installed apps. Each [`App`] has its bundle id and its name;
+    /// `image`, `app_type` and `genre` are `None`. See
+    /// [`app_details`](Self::app_details) for them.
     pub async fn apps(&self) -> Result<Vec<App>, Error> {
         let reply = self.request(&FetchApps).await?;
         Ok(message::apps_response(&Message::decode(&reply)?)?)
+    }
+
+    /// The app at `index` with its image, type and genre, and the number of
+    /// apps of the device.
+    ///
+    /// Sends one `FetchLaunchableApplicationsEvent` request with the keys of
+    /// the iPhone remote of iOS 27.3.1, for one app. One call reads one app,
+    /// so that the answer holds one image: tvOS 27.3 answered a request for
+    /// 16 apps with 1.39 MB, more than the largest frame that the library
+    /// accepts (1 MiB).
+    ///
+    /// - [`AppDetails::app`] is `None` when the device has no app at `index`, which is the case for
+    ///   each index from [`AppDetails::total`] on.
+    /// - The index is not the place of the app in the result of [`apps`](Self::apps). The bundle id
+    ///   of an index is known only from the answer.
+    /// - The library keeps no app data. When the app list of the device changes between two calls,
+    ///   an index can give another app, so match apps by bundle id.
+    /// - The icon of one known app needs a walk over the indexes until the bundle id matches, and
+    ///   each step transfers one image. A caller that shows icons keeps its own map of bundle id to
+    ///   image.
+    ///
+    /// ```no_run
+    /// # async fn run(client: ratv::companion::Client) -> Result<(), ratv::Error> {
+    /// let mut index = 0;
+    /// loop {
+    ///     let details = client.app_details(index).await?;
+    ///     let Some(app) = details.app else { break };
+    ///     if let Some(image) = &app.image {
+    ///         println!("{} {} ({} bytes)", app.bundle_id, app.name, image.len());
+    ///     }
+    ///     index += 1;
+    ///     if index >= details.total {
+    ///         break;
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Fails as [`request`](Self::request) does, and with a Companion error
+    /// for a missing or wrong field when the answer cannot be read. A device
+    /// that answers without `AppInfos`, as for [`apps`](Self::apps), gives
+    /// such an error that names `AppInfos`; `apps` still works then. An
+    /// answer above the frame limit closes the connection: the call fails
+    /// with [`Error::Disconnected`], and [`closed`](Self::closed) gives an
+    /// error where [`Error::is_too_large`] is true.
+    pub async fn app_details(&self, index: u32) -> Result<AppDetails, Error> {
+        let reply = self.request(&FetchAppDetails { index }).await?;
+        Ok(message::app_details_response(&Message::decode(&reply)?)?)
     }
 
     /// User accounts that can be switched to.

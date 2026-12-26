@@ -38,7 +38,8 @@ What you can do:
   `context_menu` and `control_center` open those screens.
 - Touch: swipe between two points and swipe by direction. `tap` presses Select.
 - Power: wake, sleep and the power state.
-- Apps: list installed apps, launch an app, open a URL.
+- Apps: list installed apps, read the icon, the type and the genre of each
+  app, launch an app, open a URL.
 - User accounts: list them and switch.
 - Text input: read the whole focused text field (text before and after
   the cursor, title, secure flag), set, append, delete and clear its text,
@@ -480,6 +481,9 @@ level `ERROR`. See
   answer. tvOS 26.6.1 and 27.3 answer.
 - User accounts: on tvOS 26.6.1, `switch_account` switched one time, but
   switching back to the first account failed.
+- Apps: on tvOS 27.3, `launch_app` gives no error for an app that the
+  device does not have, and nothing opens. Check the bundle id with `apps`
+  first.
 - `Key::TopMenu`: some apps go to the Home Screen, some do nothing.
 - `Key::PageUp` and `Key::PageDown` (Companion codes 15 and 16): on tvOS
   27.3 they showed nothing while a video played, and nothing in a list.

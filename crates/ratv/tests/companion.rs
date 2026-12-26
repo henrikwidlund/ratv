@@ -236,14 +236,6 @@ async fn session_commands() {
         .unwrap();
     client.tap().await.unwrap();
 
-    match client.launch_app("missing").await.unwrap_err() {
-        Error::Companion(ratv_companion::Error::Device { code, message, .. }) => {
-            assert_eq!(code, -6727);
-            assert_eq!(message, "App not found");
-        }
-        other => panic!("unexpected {other}"),
-    }
-
     client.close().await.unwrap();
     // `close` returns after the device closed, so the device has read all
     // that was sent.
@@ -259,7 +251,13 @@ async fn session_commands() {
     // The tap is Select down and up.
     assert_eq!(&log.hid[10..], &[(6, 1), (6, 2)]);
     assert_eq!(log.volume, Some(1.0));
-    assert_eq!(log.launched, ["com.netflix.Netflix", "https://example.com"]);
+    assert_eq!(
+        log.launches,
+        [
+            ("LaunchApp", "com.netflix.Netflix".to_owned()),
+            ("_launchApp", "https://example.com".to_owned()),
+        ]
+    );
     assert_eq!(log.account.as_deref(), Some("acc-2"));
     // Press, three moves ending at the target, release there, on a 1000 x 1000
     // touch area. The tap sends no touch event.
@@ -10027,5 +10025,382 @@ async fn debug_of_client_shows_no_text_field_content() {
     assert_hidden(&format!("{client:?}"));
     let err = client.text_field().await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
+    log.assert_closes(1).await;
+}
+
+/// The app request that `app_details` sends for the index `start`.
+fn app_range(start: &str) -> AppRequest {
+    AppRequest::Range {
+        start: start.to_owned(),
+        count: "1".to_owned(),
+    }
+}
+
+/// True for a Companion error that names `AppInfos`.
+fn names_app_infos(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Companion(ratv_companion::Error::InvalidField("AppInfos"))
+    )
+}
+
+/// `app_details` sends one request for one app, and reads the app with its
+/// image, type and genre and the number of apps. An index at or past the end
+/// gives no app. `apps` on the same connection has its answer without them.
+#[tokio::test]
+async fn app_details_reads_one_app() {
+    let (client, log) = connect().await;
+    let details = client.app_details(0).await.unwrap();
+    assert_eq!(log.lock().unwrap().app_requests, [app_range("0")]);
+    assert_eq!(details.total, 2);
+    let app = details.app.unwrap();
+    assert_eq!(app.bundle_id, "com.netflix.Netflix");
+    assert_eq!(app.name, "Netflix");
+    assert_eq!(app.image.as_deref(), Some(&DEFAULT_APP_IMAGE[..]));
+    assert_eq!((app.app_type, app.genre), (Some(2), Some(17)));
+
+    // The app with only a name.
+    let details = client.app_details(1).await.unwrap();
+    assert_eq!(details.total, 2);
+    let app = details.app.unwrap();
+    assert_eq!(app.bundle_id, "com.apple.TVSettings");
+    assert_eq!(app.name, "Settings");
+    assert_eq!((app.image, app.app_type, app.genre), (None, None, None));
+
+    for index in [2, u32::MAX] {
+        let details = client.app_details(index).await.unwrap();
+        assert_eq!(details.app, None, "{index}");
+        assert_eq!(details.total, 2, "{index}");
+    }
+
+    let apps = client.apps().await.unwrap();
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].bundle_id, "com.netflix.Netflix");
+    assert_eq!(apps[0].name, "Netflix");
+    for app in apps {
+        assert_eq!((app.image, app.app_type, app.genre), (None, None, None));
+    }
+    assert_eq!(
+        log.lock().unwrap().app_requests,
+        [
+            app_range("0"),
+            app_range("1"),
+            app_range("2"),
+            app_range("4294967295"),
+            AppRequest::EmptyContent,
+        ]
+    );
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// Two `app_details` calls at the same time get their own app each.
+#[tokio::test]
+async fn app_details_calls_at_once() {
+    let (client, log) = connect().await;
+    let (first, second) = tokio::join!(client.app_details(0), client.app_details(1));
+    assert_eq!(first.unwrap().app.unwrap().name, "Netflix");
+    assert_eq!(second.unwrap().app.unwrap().name, "Settings");
+    assert_eq!(log.lock().unwrap().app_requests.len(), 2);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// An answer that `app_details` cannot read fails the call with a Companion
+/// error that names `AppInfos`. The connection stays open, and no other
+/// request is sent.
+#[tokio::test]
+async fn app_details_answer_that_cannot_be_read() {
+    let (client, log) = connect().await;
+    // The answer in the form of `apps`.
+    log.lock().unwrap().app_fetch = AppFetch::Names;
+    let err = client.app_details(0).await.unwrap_err();
+    assert!(names_app_infos(&err), "{err}");
+    assert_eq!(log.lock().unwrap().app_requests, [app_range("0")]);
+    assert_eq!(client.apps().await.unwrap()[0].name, "Netflix");
+
+    log.lock().unwrap().app_fetch = AppFetch::TwoEntries;
+    let err = client.app_details(0).await.unwrap_err();
+    assert!(names_app_infos(&err), "{err}");
+    assert_eq!(log.lock().unwrap().app_requests.len(), 3);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// An error answer to `app_details` is returned. The request is not sent
+/// again in another form.
+#[tokio::test]
+async fn app_details_error_answer_has_no_fallback() {
+    let (client, log) = connect().await;
+    log.lock().unwrap().app_fetch = AppFetch::Error;
+    let err = client.app_details(0).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Companion(ratv_companion::Error::Device { code: -6705, .. })
+        ),
+        "{err}"
+    );
+    assert_eq!(log.lock().unwrap().app_requests, [app_range("0")]);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// `app_details` without an answer fails with `NoAnswer`, after one request.
+#[tokio::test]
+async fn app_details_without_answer() {
+    // The timeout of this connection is 100 ms.
+    let (client, log, _blocked) = connect_gated().await;
+    log.lock().unwrap().app_fetch = AppFetch::Silent;
+    let err = client.app_details(0).await.unwrap_err();
+    assert!(
+        matches!(err, Error::NoAnswer("FetchLaunchableApplicationsEvent")),
+        "{err}"
+    );
+    assert_eq!(log.lock().unwrap().app_requests, [app_range("0")]);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// An answer to `app_details` above the frame limit closes the connection:
+/// the call fails with `Disconnected`, and `closed` gives the frame too
+/// large error.
+#[tokio::test]
+async fn app_details_answer_above_the_frame_limit() {
+    let mut apps = default_apps();
+    apps[0].image = Some(vec![0; 2 << 20]);
+    let (client, log) = connect_with(Log {
+        apps: Some(apps),
+        ..Log::default()
+    })
+    .await;
+    let err = client.app_details(0).await.unwrap_err();
+    assert!(matches!(err, Error::Disconnected), "{err}");
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(
+        reason.as_deref().is_some_and(Error::is_too_large),
+        "{reason:?}"
+    );
+    log.no_close_check("the client closes while the device writes the frame");
+}
+
+/// `app_details` with a full outbox fails with `QueueFull` and sends
+/// nothing. After `close` it fails with `Closed`.
+#[tokio::test]
+async fn app_details_not_queued_sends_nothing() {
+    let (client, log, blocked) = connect_gated().await;
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let err = client.app_details(0).await.unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    assert!(err.is_not_sent());
+    unblock_writes(&blocked);
+    settle_full(&client).await;
+    assert_eq!(log.lock().unwrap().app_requests, []);
+    client.close().await.unwrap();
+    let err = client.app_details(0).await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().app_requests, []);
+}
+
+/// `AppleTv::app_details` gives the app of the Companion client.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn apple_tv_app_details() {
+    let (tv, log) = apple_tv_with(Log::default()).await;
+    let details = tv.app_details(0).await.unwrap();
+    assert_eq!(details.total, 2);
+    let app = details.app.unwrap();
+    assert_eq!(app.bundle_id, "com.netflix.Netflix");
+    assert_eq!(app.image.as_deref(), Some(&DEFAULT_APP_IMAGE[..]));
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// An entry of `Log::launches`.
+fn launch(request: &'static str, target: &str) -> (&'static str, String) {
+    (request, target.to_owned())
+}
+
+/// `launch_app` sends `LaunchApp` with the bundle id as given and no
+/// `_launchApp`. The device takes each bundle id, so the call returns `Ok`
+/// also for an app that the device does not have.
+#[tokio::test]
+async fn launch_app_sends_launch_app() {
+    let (client, log) = connect().await;
+    // In the app list, not in the app list, and empty.
+    let ids = ["com.netflix.Netflix", "com.example.none", ""];
+    for id in ids {
+        client.launch_app(id).await.unwrap();
+    }
+    assert_eq!(
+        log.lock().unwrap().launches,
+        ids.map(|id| launch("LaunchApp", id))
+    );
+    client.close().await.unwrap();
+    let err = client.launch_app("com.netflix.Netflix").await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().launches.len(), 3);
+}
+
+/// `open_url` sends `_launchApp` and no `LaunchApp`.
+#[tokio::test]
+async fn open_url_sends_the_legacy_request() {
+    let (client, log) = connect().await;
+    client.open_url("https://example.com").await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().launches,
+        [launch("_launchApp", "https://example.com")]
+    );
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// A device without a handler for `LaunchApp` gets `_launchApp` after it,
+/// and only `_launchApp` for later calls. An app that `_launchApp` refuses
+/// gives the error of the device.
+#[tokio::test]
+async fn launch_app_falls_back_to_the_legacy_request() {
+    let (client, log) = connect().await;
+    log.lock().unwrap().launch_app = LaunchAppAnswer::Refuse;
+    client.launch_app("com.netflix.Netflix").await.unwrap();
+    client.launch_app("com.apple.TVSettings").await.unwrap();
+    match client.launch_app("missing").await.unwrap_err() {
+        Error::Companion(ratv_companion::Error::Device {
+            code,
+            domain,
+            message,
+            ..
+        }) => {
+            assert_eq!(code, 4);
+            assert_eq!(domain, "FBSOpenApplicationServiceErrorDomain");
+            assert_eq!(message, "");
+        }
+        other => panic!("unexpected {other}"),
+    }
+    assert_eq!(
+        log.lock().unwrap().launches,
+        [
+            launch("LaunchApp", "com.netflix.Netflix"),
+            launch("_launchApp", "com.netflix.Netflix"),
+            launch("_launchApp", "com.apple.TVSettings"),
+            launch("_launchApp", "missing"),
+        ]
+    );
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// The fallback of `launch_app` to `_launchApp` also gives the error of an
+/// unknown app in the call that falls back.
+#[tokio::test]
+async fn launch_app_fallback_returns_the_legacy_error() {
+    let (client, log) = connect().await;
+    log.lock().unwrap().launch_app = LaunchAppAnswer::Refuse;
+    let err = client.launch_app("missing").await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::Companion(ratv_companion::Error::Device { code: 4, domain, .. })
+                if domain == "FBSOpenApplicationServiceErrorDomain"
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        log.lock().unwrap().launches,
+        [
+            launch("LaunchApp", "missing"),
+            launch("_launchApp", "missing")
+        ]
+    );
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// Another error answer to `LaunchApp` is returned, and `_launchApp` is not
+/// sent, also not by the next call.
+#[tokio::test]
+async fn launch_app_error_answer_has_no_fallback() {
+    let (client, log) = connect().await;
+    log.lock().unwrap().launch_app = LaunchAppAnswer::Error;
+    for _ in 0..2 {
+        let err = client.launch_app("com.netflix.Netflix").await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Companion(ratv_companion::Error::Device { code: -6727, .. })
+            ),
+            "{err}"
+        );
+    }
+    assert_eq!(
+        log.lock().unwrap().launches,
+        [(); 2].map(|()| launch("LaunchApp", "com.netflix.Netflix"))
+    );
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// `LaunchApp` without an answer fails with `NoAnswer`, and `_launchApp` is
+/// not sent.
+#[tokio::test]
+async fn launch_app_without_answer_has_no_fallback() {
+    // The timeout of this connection is 100 ms.
+    let (client, log, _blocked) = connect_gated().await;
+    log.lock().unwrap().launch_app = LaunchAppAnswer::Silent;
+    let err = client.launch_app("com.netflix.Netflix").await.unwrap_err();
+    assert!(matches!(err, Error::NoAnswer("LaunchApp")), "{err}");
+    assert_eq!(
+        log.lock().unwrap().launches,
+        [launch("LaunchApp", "com.netflix.Netflix")]
+    );
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// When `_launchApp` of the fallback does not fit in the outbox,
+/// `launch_app` fails with `QueueFull`, and `is_not_sent` is true though
+/// `LaunchApp` was sent.
+#[tokio::test]
+async fn launch_app_fallback_not_queued() {
+    let (client, log, blocked) = connect_gated().await;
+    pause_clock();
+    {
+        let mut log = log.lock().unwrap();
+        log.launch_app = LaunchAppAnswer::Refuse;
+        log.hold_launch_app = true;
+    }
+    // Boxed, so that its borrow of `client` ends when it is awaited.
+    let mut call = Box::pin(client.launch_app("com.netflix.Netflix"));
+    // Sends `LaunchApp`. The call is not polled again here after the device
+    // has read it.
+    tokio::select! {
+        biased;
+        () = log.wait(|l| !l.launches.is_empty()) => {}
+        result = &mut call => panic!("launch ended before the device read it: {result:?}"),
+    }
+    log.lock().unwrap().send_launch_app = true;
+    // The client reads the answer to `LaunchApp` before the writes are
+    // blocked: it does not read while a write waits.
+    settle(&client).await;
+    block_writes(&client, &blocked).await;
+    fill_outbox(&client).await;
+    let err = tokio::time::timeout(WAIT_LIMIT, call)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, Error::QueueFull), "{err}");
+    assert!(err.is_not_sent());
+    unblock_writes(&blocked);
+    settle_full(&client).await;
+    assert_eq!(
+        log.lock().unwrap().launches,
+        [launch("LaunchApp", "com.netflix.Netflix")]
+    );
+    drop(client);
     log.assert_closes(1).await;
 }

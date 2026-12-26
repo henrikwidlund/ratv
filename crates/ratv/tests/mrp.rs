@@ -2667,6 +2667,21 @@ async fn mute_and_power_keys_with_only_mrp() {
     );
 }
 
+/// With only MRP, `app_details` fails and sends nothing: it needs Companion.
+#[cfg(feature = "companion")]
+#[tokio::test]
+async fn app_details_with_only_mrp() {
+    let device = start_device().await;
+    let tv = mrp_only_tv(&device).await;
+    let err = tv.app_details(0).await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotConnected(ratv::Protocol::Companion)),
+        "{err}"
+    );
+    tv.close().await.unwrap();
+    device.log.assert_closes(3).await;
+}
+
 /// Handle with only MRP on `device`.
 #[cfg(feature = "companion")]
 async fn mrp_only_tv(device: &Device) -> ratv::AppleTv {

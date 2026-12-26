@@ -99,6 +99,14 @@ fuzz_target!(|data: &[u8]| {
         assert!(message::volume_response(&msg).map_or(true, f64::is_finite));
         let _ = message::media_control_status(&msg);
         let _ = message::apps_response(&msg);
+        // An image has bytes and fits the frame that held it, and a second
+        // read gives the same result.
+        let details = message::app_details_response(&msg);
+        if let Ok(details) = &details {
+            let image = details.app.as_ref().and_then(|app| app.image.as_ref());
+            assert!(image.is_none_or(|i| !i.is_empty() && i.len() <= frame.payload.len()));
+        }
+        assert_eq!(message::app_details_response(&msg), details);
         let _ = message::attention_response(&msg);
         let _ = message::siri_enabled(&msg);
         let _ = message::siri_status_enabled(&msg);

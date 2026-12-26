@@ -19,7 +19,11 @@ Each fact below has an evidence level:
   used the library as it is and wrote a results file that is not committed. Run C, on
   2026-12-24 with the probe `crates/ratv/examples/probe2.rs`, asked the index that run A did
   not ask (R8).
-- `source`: what the source of ratv does at commit `e8d0deb`.
+- `device (tvOS 27.3, 2026-12-26)`: seen in run B of the device check, on the same Apple TV
+  (Apple TV 4K, AppleTV18,1). The probe tool is `crates/ratv/examples/apps_probe.rs` with the
+  argument `b`; it called the library of this change and wrote a results file that is not
+  committed (R9 to R12).
+- `source`: what the source of ratv does at commit `f59229f`.
 - `not known`: not read and not seen.
 
 No capture of an iPhone exists.
@@ -75,6 +79,19 @@ What run A showed (`device (tvOS 27.3, 2026-12-24)`, 27 apps installed):
   index at or past the end gives an empty `AppInfos` with `AppCountKey`, and a range across
   the end is cut at the end.
 
+What run B showed (`device (tvOS 27.3, 2026-12-26)`, 27 apps installed, library calls):
+
+| # | Step | Result |
+|---|------|--------|
+| R9 | a walk with `app_details` from index 0, then `apps` | 27 apps and `total` 27 in each answer; each app had an image with the PNG signature, from 14 647 to 190 834 bytes. Each answer took 12 to 73 ms, and the walk took 1.07 s. The types were 1 (11 apps) and 2 (16 apps), the genres 0, 3, 9, 10 and 17. `apps` gave 27 apps with the same bundle ids. The walk gave the apps in ascending order of the bundle id. The maintainer opened three saved images: each is an app icon |
+| R10 | `launch_app` with `com.apple.TVSettings` | `Ok` after 10 ms, and the Settings app opened |
+| R11 | `launch_app` with a bundle id of no installed app | `Ok` after 7 ms, and nothing opened |
+| R12 | `open_url` with a URL of the Apple TV app | `Ok` after 877 ms, and the Apple TV app opened |
+
+No device with a tvOS version below 27 was at hand (tasks.md 6.3). The fallback of `launch_app`
+to `_launchApp` and the answer of an older tvOS version to `app_details` were tested only with
+the fake device.
+
 ### Why the request for 16 apps failed
 
 Proven by run A (R1): the answer was larger than the largest frame that ratv accepts. The
@@ -84,29 +101,29 @@ What the source shows:
 
 - The Companion client accepts frames of at most 1 MiB
   (`crates/ratv-companion/src/connection.rs:11`; the client uses the default,
-  `crates/ratv/src/companion/client.rs:490`). There is no client option for it.
+  `crates/ratv/src/companion/client.rs:1364`). There is no client option for it.
 - The limit is checked when the frame header has arrived
   (`crates/ratv-companion/src/connection.rs:116`). The background task then ends with the
-  frame too large error (`client.rs:1900`), and ratv closes the connection.
+  frame too large error (`client.rs:3485`), and ratv closes the connection.
 - A request that waits for its answer then fails with `Error::Disconnected`
-  (`client.rs:707`): that is the error that the probe got (P5, R1). The real reason is in
-  `closed()` and in a `debug` log line (`client.rs:1919`). Run A read `closed()`.
+  (`client.rs:1960`): that is the error that the probe got (P5, R1). The real reason is in
+  `closed()` and in a `debug` log line (`client.rs:3504`). Run A read `closed()`.
 
 ### Current State Analysis
 
-Measured against commit `e8d0deb`. Short names: `message.rs` is
+Measured against commit `f59229f`. Short names: `message.rs` is
 `crates/ratv-companion/src/message.rs`, `client.rs` is `crates/ratv/src/companion/client.rs`,
 `apple_tv.rs` is `crates/ratv/src/apple_tv.rs`, `companion_device.rs` is
 `crates/ratv/tests/support/companion_device.rs`.
 
 Counts today: `apps` sends 1 request with empty content and reads the answer as bundle id to
-name (`client.rs:1307`, `message.rs:476`, `message.rs:494`). `launch_app` sends 1 request,
-`_launchApp` with `_bundleID` (`client.rs:1295`, `message.rs:458`). `App` has 2 fields
-(`message.rs:486`). The fake device answers the app list with 1 fixed app
-(`companion_device.rs:724`), knows 1 launch request (`companion_device.rs:729`) and panics for
-a request that it does not know (`companion_device.rs:846`), so it does not know `LaunchApp`.
+name (`client.rs:2771`, `message.rs:577`, `message.rs:598`). `launch_app` sends 1 request,
+`_launchApp` with `_bundleID` (`client.rs:2759`, `message.rs:561`). `App` has 2 fields
+(`message.rs:590`). The fake device answers the app list with 1 fixed app
+(`companion_device.rs:1703`), knows 1 launch request (`companion_device.rs:1708`) and panics for
+a request that it does not know (`companion_device.rs:1885`), so it does not know `LaunchApp`.
 There are 12 fuzz targets (`fuzz/Cargo.toml`); the target `companion` calls `apps_response`
-(`fuzz/fuzz_targets/companion.rs:96`).
+(`fuzz/fuzz_targets/companion.rs:101`).
 
 ## Goals / Non-Goals
 
@@ -162,18 +179,18 @@ entry of `AppInfos`.
 - The number of requests is the caller's choice: one per call. A caller that walks all apps
   stops at `app` `None` or at `total`.
 
-Errors and edge cases, each as the nearest call of today (`apps`, `client.rs:1307`):
+Errors and edge cases, each as the nearest call of today (`apps`, `client.rs:2771`):
 
 - Every `u32` is a valid index. It is sent as decimal text.
-- Call after `close`: `Error::Closed`, nothing sent (`client.rs:1035`).
+- Call after `close`: `Error::Closed`, nothing sent (`client.rs:2275`).
 - `AppleTv::app_details` without Companion: `Error::NotConnected(Protocol::Companion)`,
-  nothing sent (`apple_tv.rs:710`).
+  nothing sent (`apple_tv.rs:742`).
 - The device does not answer: `Error::NoAnswer` after `ClientOptions::timeout`; it counts as
-  one silent timeout, as each request (`client.rs:692`).
-- Full outbox: `Error::QueueFull`, nothing sent (`client.rs:275`).
+  one silent timeout, as each request (`client.rs:1938`).
+- Full outbox: `Error::QueueFull`, nothing sent (`client.rs:895`).
 - An error answer of the device: that device error. No fallback to another request.
 - Two calls at once: two requests, each with its own answer. No lock and no shared state.
-- A dropped future: the request may still be sent (`client.rs:640`); its answer is dropped.
+- A dropped future: the request may still be sent (`client.rs:1901`); its answer is dropped.
 - An answer above the frame limit: the connection closes, the call fails with
   `Error::Disconnected`, and `closed()` gives the frame too large error ("Why the request for
   16 apps failed").
@@ -190,7 +207,7 @@ choice": the probe does not show this case; the rule is a choice of this change.
 
 | # | Part of the answer | Rule | From |
 |---|--------------------|------|------|
-| 1 | content | must be a dictionary, else `Error::InvalidField("_c")`, as `apps_response` (`message.rs:566`) | a dictionary: seen (P2). The error: ratv choice |
+| 1 | content | must be a dictionary, else `Error::InvalidField("_c")`, as `apps_response` (`message.rs:670`) | a dictionary: seen (P2). The error: ratv choice |
 | 2 | `AppInfos` | must be a dictionary, else `Error::InvalidField("AppInfos")` | a dictionary: seen (P2, P4). The error: ratv choice |
 | 3 | `AppInfos` with more than 1 entry | `Error::InvalidField("AppInfos")` | ratv choice. Seen is only that the device follows a count of 1 and of 2 (P3, R2) |
 | 4 | the key of the entry | must be text (the bundle id), else `Error::InvalidField("AppInfos")`. An empty text is kept | text that is not empty: seen (P2, R2). The error and the empty text: ratv choice |
@@ -210,7 +227,7 @@ choice": the probe does not show this case; the rule is a choice of this change.
 
 ### D3. `App` gets `image`, `app_type` and `genre`
 
-`App` (`message.rs:486`) is non-exhaustive, so new fields do not break callers.
+`App` (`message.rs:590`) is non-exhaustive, so new fields do not break callers.
 
 - `image: Option<Bytes>`: the bytes of `ImageKey`. They are copied out of the answer with one
   allocation, as the image of the now playing item
@@ -250,14 +267,14 @@ the maintainer decides about it. The maintainer decided to keep it (D7, Q2).
   `Error::SendTimeout`, `Error::QueueFull`, `Error::Closed`, `Error::Disconnected`. No
   `_launchApp` is sent then. After `Error::NoAnswer` and `Error::Disconnected` the request may
   have arrived.
-- An empty bundle id is not checked: it is sent as given, as today (`client.rs:1295`).
+- An empty bundle id is not checked: it is sent as given, as today (`client.rs:2759`).
 - Call after `close`: `Error::Closed`. `AppleTv::launch_app` without Companion:
-  `Error::NotConnected(Protocol::Companion)` (`apple_tv.rs:1744`).
+  `Error::NotConnected(Protocol::Companion)` (`apple_tv.rs:1811`).
 - Two calls at once: both can send `LaunchApp` and then `_launchApp`. The flag is set two times
   to the same value.
-- `open_url` does not change (`client.rs:1302`).
+- `open_url` does not change (`client.rs:2766`).
 - Two names are close: the new struct `LaunchAppById` sends the request `LaunchApp`, and the
-  enum `LaunchApp` of today (`message.rs:450`) sends `_launchApp`. The rustdoc of both names
+  enum `LaunchApp` of today (`message.rs:554`) sends `_launchApp`. The rustdoc of both names
   the other one and the request that each sends.
 
 Not known: if a tvOS version exists that does not know `LaunchApp`. The fallback follows the
@@ -268,7 +285,7 @@ device with an older tvOS version is at hand (tasks.md 6.3).
 
 No new fuzz target: `app_details_response` reads a decoded Companion message, as
 `apps_response`, and the target `companion` already feeds such messages
-(`fuzz/fuzz_targets/companion.rs:96`). For each result that is `Ok`, the target asserts:
+(`fuzz/fuzz_targets/companion.rs:101`). For each result that is `Ok`, the target asserts:
 
 - an `image` that is `Some` has at least 1 byte and at most the length of the payload;
 - reading the same message again gives the same result.
@@ -438,7 +455,7 @@ and `LaunchAppById` mirror the wire and are exhaustive, as the other message str
 None. The app calls are not hot paths and get no allocation test. Allocations of one
 `app_details` call: the decode of the answer (text and data are borrowed from it), the bundle
 id, the name and one copy of the image. `launch_app` allocates as one request today, two with
-the fallback. The message dispatch does not change; `dispatch_allocations` (`client.rs:2342`)
+the fallback. The message dispatch does not change; `dispatch_allocations` (`client.rs:3986`)
 must still pass.
 
 ## Risks / Trade-offs
@@ -450,8 +467,7 @@ Failure Mode Analysis (parsers, the public API, the connection):
   (`is_too_large`) and can skip that index after a new connect. A higher limit was weighed and not
   chosen (D7, Q1).
 - [The image bytes are not the icon of the app] → The maintainer opened one saved image of run
-  A, and it is an app icon (R5). In run B the maintainer confirms three more. Without that, the
-  `image` field is not shipped (ADR 0019).
+  A, and it is an app icon (R5). In run B the maintainer confirmed three more (R9).
 - [An older tvOS version answers the request of C1 in the form of P1, without `AppInfos`] →
   `app_details` fails with a Companion error that names `AppInfos`. `apps` still works there.
   The rustdoc says so. Not known for any older version; no fallback is built for it.
@@ -530,6 +546,9 @@ the library:
 - `launch_app` with an installed app: the app opens. With an id of no installed app: `Ok`, and
   nothing opens.
 - `open_url`: still works.
+
+Outcome of run B (2026-12-26, tvOS 27.3): every part passed (R9 to R12), so every part is
+shipped.
 
 If a part fails, that part is not shipped (ADR 0019), and design.md and the spec deltas say so.
 The pull request names the Apple TV model and the tvOS version of each run, and says if the

@@ -139,6 +139,17 @@ First release, version 0.1.0.
 - Output devices: list (`Volume::outputs`), set, add and remove, and set
   their volume.
 - Apps: list, launch, open a URL. Accounts: list and switch.
+- `app_details(index)` on `companion::Client` and `AppleTv` gives one app
+  with its image (the PNG icon, as the device sent it), type and genre, and
+  the number of apps of the device. It sends the request of the iPhone
+  remote (`FetchLaunchableApplicationsEvent` with a range) and asks for one
+  app per call.
+  `App` has the new fields `image`, `app_type` and `genre`; they are `None`
+  in the result of `apps`.
+- `launch_app` sends the request `LaunchApp` first, as the iPhone remote
+  does, and falls back to `_launchApp` when the device has no handler for
+  it. It returns `Ok` for an app that the device does not have: tvOS 27.3
+  reports no error for it and opens nothing.
 - `mrp::Client::set_volume` and `set_muted` use the output device UID of
   the last device info that the device sent. When the UID changes to
   another UID, the client asks the device for the volume again.
@@ -516,6 +527,10 @@ First release, version 0.1.0.
   for it. A device that sends both `_iMC` and `MediaControlStatus` for one
   change gives two values; a caller that parses events itself reads one of
   the two.
+- `ratv_companion::message`: `FetchAppDetails`, `AppDetails` and the reader
+  `app_details_response`, and `LaunchAppById` (the request `LaunchApp`).
+  `Debug` of `App` shows `image_len`, the length of the image, not its
+  bytes.
 - `ratv_codec::opack::Encoder::float32` writes a 32-bit float.
 - `ratv_codec::time`: `cocoa_time` and `system_time` convert between a
   `SystemTime` and Apple time (seconds since 2001-01-01). `ratv_mrp` gives

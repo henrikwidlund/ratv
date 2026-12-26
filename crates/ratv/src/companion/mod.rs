@@ -18,8 +18,8 @@ pub use ratv_codec::opack;
 /// Apple time, for `elapsed_timestamp` and `position` of [`NowPlaying`].
 pub use ratv_codec::time::{cocoa_time, system_time};
 pub use ratv_companion::message::{
-    Account, App, AttentionState, ButtonState, Event, HidCommand, MediaControl, MediaControlFlags,
-    Message, MessageType, Outgoing, TouchPhase,
+    Account, App, AppDetails, AttentionState, ButtonState, Event, HidCommand, MediaControl,
+    MediaControlFlags, Message, MessageType, Outgoing, TouchPhase,
 };
 pub use ratv_companion::now_playing::{NowPlaying, PlaybackState};
 pub use siri::{Siri, SiriOptions};

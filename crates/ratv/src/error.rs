@@ -584,9 +584,10 @@ impl Error {
     /// them. Then only the failing message was not sent. Examples: `press`
     /// over MRP (button down, then up; a Companion `press` queues both events
     /// or neither), `hold`, play and pause when they try another
-    /// command or protocol after the first one failed, and a Companion text
+    /// command or protocol after the first one failed, a Companion text
     /// call that sent `_tiStart` to start the text session and then fails
-    /// with [`Error::NoTextField`]: it sent no `_tiC` event.
+    /// with [`Error::NoTextField`]: it sent no `_tiC` event, and
+    /// `launch_app` when it sent `LaunchApp` and then fails at `_launchApp`.
     ///
     /// If the press of `press`, `hold`, `button_down`, `key_down` or Siri
     /// was not sent, the release is not sent either. `tap` is a key press

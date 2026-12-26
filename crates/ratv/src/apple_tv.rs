@@ -11,8 +11,8 @@ use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::companion::{
-    self, Account, App, AttentionState, ButtonState, HidCommand, MediaControl, MediaControlFlags,
-    SwipeDirection, TextField,
+    self, Account, App, AppDetails, AttentionState, ButtonState, HidCommand, MediaControl,
+    MediaControlFlags, SwipeDirection, TextField,
 };
 use crate::mrp::{
     self, Artwork, Button, ChapterJump, Command, LanguageOption, NowPlaying, PlaybackState,
@@ -1808,6 +1808,15 @@ impl AppleTv {
     }
 
     /// Launches an app by bundle id. Needs Companion.
+    ///
+    /// Sends the request `LaunchApp`, and the legacy request `_launchApp`
+    /// when the device has no handler for it. `Ok` means that the device took
+    /// the request, not that an app opened: tvOS 27.3 gives no error for an
+    /// app that it does not have. A caller can check the bundle id with
+    /// [`apps`](Self::apps) first. After the fallback, an unknown app can
+    /// give a device error: tvOS 27.3 answers `_launchApp` for it with the
+    /// error code 4 of `FBSOpenApplicationServiceErrorDomain`. See
+    /// [`companion::Client::launch_app`].
     pub async fn launch_app(&self, bundle_id: &str) -> Result<(), Error> {
         self.need_companion()?.launch_app(bundle_id).await
     }
@@ -1818,8 +1827,56 @@ impl AppleTv {
     }
 
     /// Installed apps. Needs Companion; not answered by all tvOS versions.
+    /// `image`, `app_type` and `genre` of each [`App`] are `None`; see
+    /// [`app_details`](Self::app_details) for them.
     pub async fn apps(&self) -> Result<Vec<App>, Error> {
         self.need_companion()?.apps().await
+    }
+
+    /// The app at `index` with its image, type and genre, and the number of
+    /// apps of the device. Needs Companion.
+    ///
+    /// Sends one `FetchLaunchableApplicationsEvent` request for one app, so
+    /// that the answer holds one image and stays below the largest frame
+    /// that the library accepts (1 MiB).
+    ///
+    /// - [`AppDetails::app`] is `None` when the device has no app at `index`, which is the case for
+    ///   each index from [`AppDetails::total`] on.
+    /// - The index is not the place of the app in the result of [`apps`](Self::apps). The bundle id
+    ///   of an index is known only from the answer.
+    /// - When the app list of the device changes between two calls, an index can give another app,
+    ///   so match apps by bundle id.
+    /// - The icon of one known app needs a walk over the indexes until the bundle id matches, and
+    ///   each step transfers one image. A caller that shows icons keeps its own map of bundle id to
+    ///   image.
+    ///
+    /// ```no_run
+    /// # async fn run(tv: ratv::AppleTv) -> Result<(), ratv::Error> {
+    /// let mut index = 0;
+    /// loop {
+    ///     let details = tv.app_details(index).await?;
+    ///     let Some(app) = details.app else { break };
+    ///     if let Some(image) = &app.image {
+    ///         println!("{} {} ({} bytes)", app.bundle_id, app.name, image.len());
+    ///     }
+    ///     index += 1;
+    ///     if index >= details.total {
+    ///         break;
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A device that answers without `AppInfos`, as for [`apps`](Self::apps),
+    /// gives a Companion error that names `AppInfos`; `apps` still works
+    /// then. An answer above the frame limit closes the Companion
+    /// connection: the call fails with [`Error::Disconnected`], and
+    /// [`closed`](Self::closed) gives an error where
+    /// [`Error::is_too_large`] is true. See
+    /// [`companion::Client::app_details`].
+    pub async fn app_details(&self, index: u32) -> Result<AppDetails, Error> {
+        self.need_companion()?.app_details(index).await
     }
 
     /// User accounts that can be switched to. Needs Companion.
