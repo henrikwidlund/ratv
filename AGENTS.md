@@ -34,16 +34,18 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Run the checks CI runs (CONTRIBUTING.md) before opening a pull request.
 - Add a CHANGELOG.md entry for each change that users notice, in the same commit.
 - If a change affects how the library talks to the device, test it with a real Apple TV. You choose
-  how to run the test; what matters is that it runs and that you check the results. The pull request
-  names the Apple TV model and tvOS version (CONTRIBUTING.md). A fix for a quirk known only from a
-  public report follows
+  how to run the test, but ask first (see below); what matters is that it runs and that you check
+  the results. The pull request names the Apple TV model and tvOS version (CONTRIBUTING.md). A fix
+  for a quirk known only from a public report follows
   [ADR 0039](docs/adr/0039-tvos-quirks-are-handled-only-with-device-evidence-reports-included.md) instead.
 - Write code, comments and docs in short, simple American English. Comments describe the code as
   it is; they never refer to chats or to earlier versions of the code.
 
 ### Ask First
 
-- Introduce new crates and dependencies.
+- Introduce new crates and dependencies. Name the license.
+- Any contact with a real device: each probe, example or test run against an Apple TV, also a
+  read-only one. A run can sleep the device, hold Siri, type text or add a pairing.
 - Large refactors, cross-cutting changes, or breaking changes to the public API. Breaking changes
   are allowed until the first stable release, but they need approval.
 
@@ -55,6 +57,8 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Put IP addresses, device names, email addresses or other details of a test setup into a file
   that is committed.
 - Edit an accepted ADR; supersede it with a new one instead.
+- Put a link to a session of a coding agent, or the id of one, into a commit message, a pull
+  request or a comment.
 
 ---
 
@@ -69,8 +73,8 @@ Non-trivial work is planned as an **OpenSpec change** under
   in order and do not exceed its scope. Re-verify every `file:line` reference in `design.md`
   against the current source.
 - **Blocked?** If an Open Question in `design.md` blocks you, or an approval a task needs is
-  missing, stop and say so. Fix the change's artifacts in the same pull request; do not
-  write code that works around them.
+  missing, stop and report it. When the code must differ from the artifacts, change the artifacts
+  in the same pull request; do not only change the code.
 - **Do not archive a change in its implementation pull request.** Archiving happens after the
   merge to `main`: it merges the requirements into the living specs under `openspec/specs/`.
 - **Durable decisions** become new, immutable ADRs in [docs/adr/](docs/adr/README.md). Anything
