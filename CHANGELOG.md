@@ -175,6 +175,23 @@ First release, version 0.1.0.
   Each change sends one `_tiC` event; `set_text` and `clear_text` send a
   delete count with the length of the kept text, and no `textToAssert`.
   The text calls can run at the same time.
+- Companion media control has the form of the iPhone remote, the status
+  form: the connect registers `MediaControlStatus` and sends
+  `FetchMediaControlStatus`. When the device answers it without an error
+  within the connect step limit, `media`, `volume` and `set_volume` of
+  `companion::Client` send `MediaControlCommand`, the flags of
+  `media_controls` and `Event::MediaControl` come from that answer and
+  from `MediaControlStatus` events, and `refresh` asks for the flags with
+  `FetchMediaControlStatus`. Else the connection uses the legacy form:
+  commands as `_mcc`, flags from `_iMC` events. The form is set at connect
+  and does not change while the connection is open. A command that fails
+  is not sent again in the other form.
+- Behavior change on a device that uses the legacy form, for example one
+  with an older tvOS version that does not know the fetch: the first
+  media control flags can come after `connect` returned, as an
+  `Event::MediaControl`, so `media_controls` can be `None` right after
+  `connect`. At commit `3be1bcb` the flags were usually there when
+  `connect` returned.
 
 **Power and now playing**
 
@@ -359,7 +376,8 @@ First release, version 0.1.0.
   to `_siriEndpoint` is not.
 - Companion `close` sends the close messages of the iPhone remote before
   `_sessionStop`: `TVRCSessionStop`, one `_interest` event each that
-  removes `SupportedActions`, `NowPlayingInfo`, `SiriStatus` and `_iMC`,
+  removes `SupportedActions`, `NowPlayingInfo`, `SiriStatus` and
+  `MediaControlStatus`, and `_iMC` in the legacy media control form,
   `_tiStop` when the text session is started, and `_touchStop` with the
   touch id of the connect, when the connect got one. It waits at most 2 s
   for their answers, within `timeout`. The drop of the last clone and a
@@ -486,6 +504,18 @@ First release, version 0.1.0.
   responses of the device have none.
 - `ratv_companion::message`: `HidClick` (a `_hidC` click, `_hBtS` 0),
   `FetchSiriStatus` and the reader `siri_status_enabled`.
+- `ratv_companion::message`: `FetchMediaControlStatus`,
+  `MediaControlCommand` (a `MediaControl` in the status form, with the
+  keys `MediaControlCommand`, `MessageKeyVolume` and
+  `MessageKeySkipSeconds`) and the reader `media_control_status`, which
+  gives the `MediaControlFlags` of a `MediaControlStatus` event or of a
+  `FetchMediaControlStatus` answer. `volume_response` reads
+  `MessageKeyVolume` if the answer has that key, else `_vol`.
+- `ratv_companion::message::Event::parse` reads a `MediaControlStatus`
+  event as `Event::MediaControl`. At commit `3be1bcb` it returned `None`
+  for it. A device that sends both `_iMC` and `MediaControlStatus` for one
+  change gives two values; a caller that parses events itself reads one of
+  the two.
 - `ratv_codec::opack::Encoder::float32` writes a 32-bit float.
 - `ratv_codec::time`: `cocoa_time` and `system_time` convert between a
   `SystemTime` and Apple time (seconds since 2001-01-01). `ratv_mrp` gives

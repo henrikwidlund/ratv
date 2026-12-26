@@ -234,6 +234,20 @@ async fn control() -> Result<(), Box<dyn std::error::Error>> {
   protocol does not answer or has closed. If
   `companion::Client::refresh_checks_connection` is false, `refresh` does
   not check the Companion connection.
+- Companion media control has two forms. The status form
+  (`FetchMediaControlStatus`, `MediaControlStatus`, `MediaControlCommand`)
+  is used when the device answers `FetchMediaControlStatus` without an
+  error during connect. Else the legacy form (`_mcc`, `_iMC`) is used. The
+  form is set at connect and does not change while the connection is open.
+  `refresh` asks for the flags in the form in use and does not wait for
+  them. `volume` and `set_volume` were tested in the status form only by
+  a read of the value after a set: the output was a receiver with
+  relative volume only, where the sound volume does not change in either
+  form.
+- On a device that uses the legacy form, the first media control flags can
+  come after the connect, as an `Event::MediaControl`. So `media_controls`
+  can be `None` right after the connect: call `events` first, then read
+  `media_controls`.
 - `AppleTv::closed` returns when one of its connections closes, and at once
   if one is already closed. `AppleTv::closed_protocol` waits only on open
   connections and says which one closed. It returns `None` at once if none

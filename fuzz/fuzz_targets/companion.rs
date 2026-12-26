@@ -97,6 +97,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = message::session_start_response(&msg);
         // A volume that is not finite is an error.
         assert!(message::volume_response(&msg).map_or(true, f64::is_finite));
+        let _ = message::media_control_status(&msg);
         let _ = message::apps_response(&msg);
         let _ = message::attention_response(&msg);
         let _ = message::siri_enabled(&msg);

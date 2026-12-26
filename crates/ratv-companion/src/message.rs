@@ -385,7 +385,8 @@ impl Outgoing for HidClick {
     }
 }
 
-/// Media control command (`_mcc`).
+/// Media control command. Sent as is, it is the legacy form (`_mcc`);
+/// [`MediaControlCommand`] sends it in the status form.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(missing_docs)]
 pub enum MediaControl {
@@ -393,7 +394,8 @@ pub enum MediaControl {
     Pause,
     NextTrack,
     PreviousTrack,
-    /// Response has the volume in `_vol`, see [`volume_response`].
+    /// Response has the volume in `MessageKeyVolume` or `_vol`, see
+    /// [`volume_response`].
     GetVolume,
     /// Volume from 0.0 to 1.0. Sent as is: not limited, and NaN and -0.0 are
     /// not changed.
@@ -444,17 +446,72 @@ impl Outgoing for MediaControl {
     }
 }
 
-/// Reads the volume from a [`MediaControl::GetVolume`] response. The device
-/// sends 0.0 to 1.0; the value is not limited here. A value that is not
-/// finite is an error.
+/// Media control command in the status form (`MediaControlCommand`).
+///
+/// It has the codes of [`MediaControl`]. The volume goes in
+/// `MessageKeyVolume` and the seconds in `MessageKeySkipSeconds`, as 64-bit
+/// floats, sent as is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediaControlCommand(pub MediaControl);
+
+impl Outgoing for MediaControlCommand {
+    const ID: &str = "MediaControlCommand";
+
+    fn content(&self, e: &mut Encoder<'_>) {
+        let arg = match self.0 {
+            MediaControl::SetVolume(v) => Some(("MessageKeyVolume", v)),
+            MediaControl::SkipBy(s) => Some(("MessageKeySkipSeconds", s)),
+            _ => None,
+        };
+        e.dict(1 + usize::from(arg.is_some()), |e| {
+            e.str(Self::ID).int(self.0.code());
+            if let Some((k, v)) = arg {
+                e.str(k).float(v);
+            }
+        });
+    }
+}
+
+/// Asks for the media control flags (`FetchMediaControlStatus`). See
+/// [`media_control_status`].
+#[derive(Debug, Clone, Copy)]
+pub struct FetchMediaControlStatus;
+
+impl Outgoing for FetchMediaControlStatus {
+    const ID: &str = "FetchMediaControlStatus";
+
+    fn content(&self, e: &mut Encoder<'_>) {
+        empty(e);
+    }
+}
+
+/// Reads the media control flags (`MediaControlFlags`), cut to 32 bits.
+///
+/// They are in the content of an [`event::MEDIA_CONTROL_STATUS`] event and
+/// of a [`FetchMediaControlStatus`] response. `None` if the key is missing
+/// or is not an integer.
+#[must_use]
+pub fn media_control_status(msg: &Message<'_>) -> Option<MediaControlFlags> {
+    let flags = msg.field("MediaControlFlags").and_then(Value::as_u64)?;
+    Some(MediaControlFlags(flags as u32))
+}
+
+/// Reads the volume from a [`MediaControl::GetVolume`] response.
+///
+/// Reads `MessageKeyVolume` if the response has that key, else `_vol`. The
+/// device sends 0.0 to 1.0; the value is not limited here. A value that is
+/// missing or not finite is an error.
 pub fn volume_response(msg: &Message<'_>) -> Result<f64, Error> {
-    msg.field("_vol")
+    msg.field("MessageKeyVolume")
+        .or_else(|| msg.field("_vol"))
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite())
         .ok_or(Error::InvalidField("_vol"))
 }
 
-/// Supported media controls from the `_iMC` event (`_mcF`).
+/// Supported media controls: `_mcF` of the `_iMC` event, or
+/// `MediaControlFlags` of the `MediaControlStatus` event and of the
+/// [`FetchMediaControlStatus`] response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MediaControlFlags(pub u32);
 
@@ -737,8 +794,9 @@ impl Outgoing for FetchSupportedActions {
 #[allow(missing_docs)]
 pub mod event {
     pub const MEDIA_CONTROL: &str = "_iMC";
-    /// Sent with each `_iMC` on tvOS 27, with the same flags in the
-    /// `MediaControlFlags` key. Not parsed, `_iMC` has the same data.
+    /// Flags event of the status form, with the flags in the
+    /// `MediaControlFlags` key. tvOS 27 sends it after each `_iMC` that
+    /// reports a change, with the same flags.
     pub const MEDIA_CONTROL_STATUS: &str = "MediaControlStatus";
     pub const SYSTEM_STATUS: &str = "SystemStatus";
     pub const TV_SYSTEM_STATUS: &str = "TVSystemStatus";
@@ -1063,7 +1121,9 @@ impl Outgoing for NoHandlerReply {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Event {
-    /// Media controls that the now playing app supports. Sent on a change,
+    /// Media controls that the now playing app supports. Read from `_mcF`
+    /// of an `_iMC` event or from `MediaControlFlags` of a
+    /// `MediaControlStatus` event. `_iMC` is sent on a change,
     /// and also after each interest registration that includes it, even
     /// without a change.
     MediaControl(MediaControlFlags),
@@ -1095,6 +1155,10 @@ pub enum Event {
 
 impl Event {
     /// Parses a known event. Returns `None` for other messages.
+    ///
+    /// Both `_iMC` and `MediaControlStatus` give [`Event::MediaControl`],
+    /// with flags 0 when the flags key is missing. A device that sends both
+    /// for one change gives two values; the caller picks the form to read.
     #[must_use]
     pub fn parse(msg: &Message<'_>) -> Option<Self> {
         if msg.kind() == Some(MessageType::Request) && msg.id() == Some(event::SIRI_ENDPOINT) {
@@ -1108,6 +1172,9 @@ impl Event {
                 let flags = msg.field("_mcF").and_then(Value::as_u64).unwrap_or(0);
                 Some(Self::MediaControl(MediaControlFlags(flags as u32)))
             }
+            event::MEDIA_CONTROL_STATUS => Some(Self::MediaControl(
+                media_control_status(msg).unwrap_or_default(),
+            )),
             event::SYSTEM_STATUS | event::TV_SYSTEM_STATUS => Some(Self::SystemStatus(
                 AttentionState::from_code(msg.field("state").and_then(Value::as_i64).unwrap_or(0)),
             )),
@@ -1416,7 +1483,20 @@ mod tests {
         ];
         for (code, cmd) in (1..).zip(all.iter()) {
             let m = roundtrip(cmd);
+            assert_eq!(m.id(), Some("_mcc"));
             assert_eq!(int(&m, "_mcc"), Some(code));
+            assert_eq!(int(&m, "MediaControlCommand"), None);
+
+            let m = roundtrip(&MediaControlCommand(*cmd));
+            assert_eq!(m.id(), Some("MediaControlCommand"));
+            assert_eq!(int(&m, "MediaControlCommand"), Some(code));
+            assert_eq!(int(&m, "_mcc"), None);
+            // Only the commands 6 and 7 have a value key.
+            let keys = 1 + usize::from(matches!(code, 6 | 7));
+            assert_eq!(
+                m.content().and_then(Value::as_dict).map(<[_]>::len),
+                Some(keys)
+            );
         }
         let m = roundtrip(&MediaControl::SetVolume(0.5));
         assert!((volume_response(&m).unwrap() - 0.5).abs() < f64::EPSILON);
@@ -1425,6 +1505,199 @@ mod tests {
             Some(-10.0)
         );
         assert!(volume_response(&roundtrip(&MediaControl::Play)).is_err());
+    }
+
+    #[test]
+    fn media_control_command_values() {
+        /// The encoded command, and where the 64-bit float `v` starts in it.
+        fn encoded(cmd: MediaControl, v: f64) -> (Message<'static>, Option<usize>) {
+            let mut out = Vec::new();
+            encode(&MediaControlCommand(cmd), 7, &mut out);
+            let mut float = vec![0x36];
+            float.extend_from_slice(&v.to_le_bytes());
+            let at = find(&out, &float);
+            (Message::decode(&out).unwrap().into_owned(), at)
+        }
+
+        let (m, at) = encoded(MediaControl::SkipBy(-10.0), -10.0);
+        assert_eq!(float(&m, "MessageKeySkipSeconds"), Some(-10.0));
+        assert!(at.is_some());
+        assert_eq!(float(&m, "_skpS"), None);
+        assert_eq!(float(&m, "MessageKeyVolume"), None);
+
+        let (m, at) = encoded(MediaControl::SetVolume(0.5), 0.5);
+        assert_eq!(float(&m, "MessageKeyVolume"), Some(0.5));
+        assert!(at.is_some());
+        assert_eq!(float(&m, "_vol"), None);
+        assert_eq!(float(&m, "MessageKeySkipSeconds"), None);
+
+        // Sent as is.
+        let (m, at) = encoded(MediaControl::SetVolume(2.0), 2.0);
+        assert_eq!(float(&m, "MessageKeyVolume"), Some(2.0));
+        assert!(at.is_some());
+    }
+
+    /// Message of type `ty` with `content` as its `_c`, or without `_c`.
+    fn with_content(ty: i64, content: Option<&dyn Fn(&mut Encoder<'_>)>) -> Message<'static> {
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(2 + usize::from(content.is_some()), |e| {
+            e.str("_i").str(event::MEDIA_CONTROL_STATUS);
+            e.str("_t").int(ty);
+            if let Some(content) = content {
+                e.str("_c");
+                content(e);
+            }
+        });
+        Message::decode(&out).unwrap().into_owned()
+    }
+
+    #[test]
+    fn media_control_status_flags() {
+        let flags = |ty, v: i64| {
+            with_content(
+                ty,
+                Some(&|e| {
+                    e.dict(1, |e| {
+                        e.str("MediaControlFlags").int(v);
+                    });
+                }),
+            )
+        };
+        // An event and an answer.
+        for ty in [1, 3] {
+            assert_eq!(
+                media_control_status(&flags(ty, 0x103)),
+                Some(MediaControlFlags(0x103))
+            );
+        }
+        // Cut to 32 bits.
+        assert_eq!(
+            media_control_status(&flags(3, 0x1_0000_0003)),
+            Some(MediaControlFlags(3))
+        );
+        let no_flags = with_content(3, Some(&|e| empty(e)));
+        assert_eq!(media_control_status(&no_flags), None);
+        assert_eq!(media_control_status(&with_content(3, None)), None);
+        let text = with_content(
+            3,
+            Some(&|e| {
+                e.dict(1, |e| {
+                    e.str("MediaControlFlags").str("259");
+                });
+            }),
+        );
+        assert_eq!(media_control_status(&text), None);
+        // Flags under the key of the legacy event are not read.
+        let legacy = with_content(
+            1,
+            Some(&|e| {
+                e.dict(1, |e| {
+                    e.str("_mcF").int(0x103);
+                });
+            }),
+        );
+        assert_eq!(media_control_status(&legacy), None);
+        assert_eq!(
+            roundtrip(&FetchMediaControlStatus)
+                .content()
+                .and_then(Value::as_dict)
+                .map(<[_]>::len),
+            Some(0)
+        );
+    }
+
+    /// A `MediaControlStatus` event is parsed as the flags of the status
+    /// form, with flags 0 when the key is missing or is not an integer.
+    #[test]
+    fn media_control_status_event_is_parsed() {
+        let event = with_content(
+            1,
+            Some(&|e| {
+                e.dict(1, |e| {
+                    e.str("MediaControlFlags").int(0x103);
+                });
+            }),
+        );
+        assert_eq!(event.kind(), Some(MessageType::Event));
+        assert_eq!(
+            Event::parse(&event),
+            Some(Event::MediaControl(MediaControlFlags(0x103)))
+        );
+        let no_flags = Some(Event::MediaControl(MediaControlFlags(0)));
+        assert_eq!(
+            Event::parse(&with_content(1, Some(&|e| empty(e)))),
+            no_flags
+        );
+        assert_eq!(Event::parse(&with_content(1, None)), no_flags);
+        let text = with_content(
+            1,
+            Some(&|e| {
+                e.dict(1, |e| {
+                    e.str("MediaControlFlags").str("259");
+                });
+            }),
+        );
+        assert_eq!(Event::parse(&text), no_flags);
+        // The flags of the legacy key are not read from this event.
+        let legacy = with_content(
+            1,
+            Some(&|e| {
+                e.dict(1, |e| {
+                    e.str("_mcF").int(0x103);
+                });
+            }),
+        );
+        assert_eq!(Event::parse(&legacy), no_flags);
+        // A response with the same name is no event.
+        let response = with_content(
+            3,
+            Some(&|e| {
+                e.dict(1, |e| {
+                    e.str("MediaControlFlags").int(0x103);
+                });
+            }),
+        );
+        assert_eq!(Event::parse(&response), None);
+    }
+
+    #[test]
+    fn volume_keys() {
+        /// Answer with the given volume keys.
+        fn reply(keys: &[(&str, f64)], first_as_f32: bool) -> Message<'static> {
+            with_content(
+                3,
+                Some(&|e| {
+                    e.dict(keys.len(), |e| {
+                        for (i, (k, v)) in keys.iter().enumerate() {
+                            if first_as_f32 && i == 0 {
+                                #[allow(clippy::cast_possible_truncation)]
+                                e.str(k).float32(*v as f32);
+                            } else {
+                                e.str(k).float(*v);
+                            }
+                        }
+                    });
+                }),
+            )
+        }
+        let read = |keys: &[(&str, f64)]| volume_response(&reply(keys, false));
+
+        assert_eq!(read(&[("MessageKeyVolume", 0.5)]).unwrap(), 0.5);
+        assert_eq!(read(&[("_vol", 0.25)]).unwrap(), 0.25);
+        // The form that the device sends.
+        let short = reply(&[("MessageKeyVolume", 0.5)], true);
+        assert_eq!(volume_response(&short).unwrap(), 0.5);
+        // `MessageKeyVolume` wins, in both orders.
+        let both = [("MessageKeyVolume", 0.5), ("_vol", 0.25)];
+        assert_eq!(read(&both).unwrap(), 0.5);
+        let both = [("_vol", 0.25), ("MessageKeyVolume", 0.5)];
+        assert_eq!(read(&both).unwrap(), 0.5);
+        // `_vol` is not tried when `MessageKeyVolume` is there.
+        let bad = read(&[("MessageKeyVolume", f64::NAN), ("_vol", 0.25)]);
+        assert_eq!(bad, Err(Error::InvalidField("_vol")));
+        // Not limited.
+        assert_eq!(read(&[("MessageKeyVolume", 1.5)]).unwrap(), 1.5);
+        assert_eq!(read(&[]), Err(Error::InvalidField("_vol")));
     }
 
     #[test]

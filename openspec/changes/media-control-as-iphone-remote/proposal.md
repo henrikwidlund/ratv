@@ -103,6 +103,8 @@ No new dependencies.
 - `companion-connection`: the `MediaControlStatus` registration and `FetchMediaControlStatus`
   are start messages; the `_iMC` registration is made only in the legacy form and is optional;
   the close removes `MediaControlStatus`, and `_iMC` in the legacy form.
+- `connection-lifecycle`: the close after a connect that failed at a start request removes the
+  media control registrations of the form.
 - `logging-and-privacy`: a media control event of the form that is not in use is not logged as
   unknown.
 

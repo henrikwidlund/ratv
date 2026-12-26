@@ -35,12 +35,23 @@ const PIN: &str = "0428";
 #[allow(clippy::struct_excessive_bools)]
 struct Log {
     hid: Vec<(i64, i64)>,
-    /// `_mcc` codes of media commands, without volume reads and changes.
+    /// Codes of the `_mcc` and `MediaControlCommand` media commands, without
+    /// volume reads and changes. `media_forms` has the form of each.
     media: Vec<i64>,
+    /// Form of each entry of `media`, in the same order.
+    media_forms: Vec<MediaForm>,
+    /// `_skpS` or `MessageKeySkipSeconds` of the last media command that had
+    /// the key.
+    #[allow(dead_code, reason = "each test file reads only some of these")]
+    skip: Option<f64>,
     launched: Vec<String>,
     account: Option<String>,
+    /// `_vol` or `MessageKeyVolume` of the last volume change (command 6).
     volume: Option<f64>,
-    /// `_vol` in the volume reply; 0.25 when `None`.
+    /// Form of each volume read (command 5), in the order read.
+    #[allow(dead_code, reason = "each test file reads only some of these")]
+    volume_reads: Vec<MediaForm>,
+    /// `_vol` or `MessageKeyVolume` in the volume reply; 0.25 when `None`.
     reply_volume: Option<f64>,
     session_stopped: bool,
     /// The client closed its side of the session. Set before the device
@@ -152,8 +163,41 @@ struct Log {
     /// The now playing event that answers `FetchCurrentNowPlayingInfoEvent`
     /// says paused.
     paused: bool,
-    /// `_mcF` in the `_iMC` event that answers `_interest`: 0x103 when `None`.
+    /// `_mcF` in the `_iMC` event that answers `_interest`, and
+    /// `MediaControlFlags` in the answer to `FetchMediaControlStatus`: 0x103
+    /// when `None`.
     media_flags: Option<i64>,
+    /// How the device answers `FetchMediaControlStatus`, at connect and
+    /// later. A test can change it after the connect.
+    media_fetch: MediaFetch,
+    /// Number of `FetchMediaControlStatus` requests that the device leaves
+    /// without an answer before it uses `media_fetch`. Each such request
+    /// lowers it by one. A test can set it after the connect.
+    silent_media_fetches: usize,
+    /// How the device answers `MediaControlCommand`. A test can change it
+    /// after the connect.
+    media_command: MediaCommandAnswer,
+    /// Media control events that the device sends at once, in this order.
+    /// The open session that sees them first takes and sends them all, also
+    /// when it did not register their names.
+    media_events: Vec<MediaEvent>,
+    /// Media control events that the device sends before it answers or
+    /// holds the next `FetchMediaControlStatus`, in this order. Taken when
+    /// sent. A fetch without an answer leaves them.
+    media_events_before_fetch: Vec<MediaEvent>,
+    /// Media control events that the device sends right after the next
+    /// answer to `FetchMediaControlStatus` that it sends, in this order.
+    /// Taken when sent. A held answer counts when it is released.
+    media_events_after_fetch: Vec<MediaEvent>,
+    /// The device releases this held answer, as [`Log::release`] does, after
+    /// it sent the next answer to `FetchMediaControlStatus` and the events
+    /// of `media_events_after_fetch`. Taken when used. With the matching
+    /// option set to hold that answer, a call that waits for it returns
+    /// after the client got the fetch answer and those events.
+    release_after_media_fetch: Option<Held>,
+    /// Turns off the checks of `_mcc` and `MediaControlCommand` that
+    /// [`ConnectFetch`] lists, for a test that sends its own requests.
+    no_media_command_checks: bool,
     /// Number of `_interest` events.
     interests: usize,
     /// `_tiD` in the answer to `_tiStart`, if set. Else the archive of the
@@ -223,8 +267,10 @@ struct Log {
     echo_text_changes: bool,
 }
 
-/// Names that an `_interest` event of the client can have, see [`interest`].
-const REGISTERED_EVENTS: [&str; 9] = [
+/// Names that an `_interest` event of the client can have, see [`interest`],
+/// which has one more rule for `_iMC`.
+const REGISTERED_EVENTS: [&str; 10] = [
+    "MediaControlStatus",
     "_iMC",
     "SiriStatus",
     "TVSystemStatus",
@@ -271,6 +317,9 @@ struct Seen {
     /// `_x` of each response of the client, which must be the no-handler
     /// answer to a request of the device.
     no_handler_replies: Vec<i64>,
+    /// Index in `messages` of each `FetchMediaControlStatus` request, of all
+    /// sessions. Its length is the number of these requests.
+    media_fetches: Vec<usize>,
 }
 
 #[allow(dead_code, reason = "each test file reads only some of these")]
@@ -406,6 +455,93 @@ enum Held {
     /// The answer to the key event with this `_hidC` and `_hBtS`, see
     /// [`Log::held_keys`].
     Key(i64, i64),
+    /// The answers to `FetchMediaControlStatus` that the device holds, see
+    /// [`MediaFetch::Late`]. One release sends all of them, in the order of
+    /// their requests.
+    MediaFetch,
+}
+
+/// Media control form of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum MediaForm {
+    /// The status form: the request `MediaControlCommand` and the event
+    /// `MediaControlStatus`.
+    Status,
+    /// The legacy form: the request `_mcc` and the event `_iMC`.
+    Legacy,
+}
+
+/// Answer of the fake device to `FetchMediaControlStatus`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum MediaFetch {
+    /// `MediaControlFlags` in the content, as an integer with the value of
+    /// [`Log::media_flags`].
+    #[default]
+    Flags,
+    /// An empty content.
+    NoFlags,
+    /// The no-handler error.
+    Refuse,
+    /// Another error: code -6705, with a message and no domain.
+    Error,
+    /// The answer of `Flags`, with the flags of the time of the request,
+    /// held until the test releases it with [`Held::MediaFetch`], see
+    /// [`Log::release`]. The device can hold more than one.
+    Late,
+    /// No answer.
+    Silent,
+}
+
+/// Answer of the fake device to `MediaControlCommand`. The device logs the
+/// command and stores its values with each answer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+enum MediaCommandAnswer {
+    /// The answer that `_mcc` gets: the volume for command 5, else an empty
+    /// content.
+    #[default]
+    Accept,
+    /// An error: code -6705, with a message.
+    Error,
+    /// No answer.
+    Silent,
+}
+
+/// A media control flags event that the fake device sends on request of a
+/// test, see [`Log::media_events`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "each test file uses only some of these")]
+struct MediaEvent {
+    /// `MediaControlStatus` with the key `MediaControlFlags`, or `_iMC` with
+    /// the key `_mcF`.
+    form: MediaForm,
+    /// The flags. `None` leaves the key out.
+    flags: Option<i64>,
+}
+
+/// How the fake device answered the fetch of the connect: the first
+/// `FetchMediaControlStatus` of a session. The device answered it in time
+/// when it sent an answer without an error at once: an error answer, no
+/// answer and a held answer ([`MediaFetch::Late`]) do not count.
+///
+/// The media control checks use this state of the session. The device
+/// fails the test when:
+/// - an `_interest` event registers or removes `_iMC`, and the session had
+///   no fetch of the connect or the device answered it in time;
+/// - a `_mcc` request comes and the device answered the fetch of the
+///   connect in time;
+/// - a `MediaControlCommand` request comes and the device did not answer
+///   the fetch of the connect in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectFetch {
+    /// The session had no such request.
+    NotSeen,
+    /// With an answer without an error, sent at once.
+    InTime,
+    /// With an error, not at all, or with a held answer.
+    NotInTime,
 }
 
 /// A request that the fake device sends on its own: `_t` 2, `_btHP` false
@@ -429,11 +565,12 @@ impl Log {
         self.released.push(which);
     }
 
-    /// Whether a device request or a text event waits, or a released answer
-    /// is held for the session `connection`.
+    /// Whether a device request, a text event or a media control event
+    /// waits, or a released answer is held for the session `connection`.
     fn has_work(&self, connection: usize) -> bool {
         !self.device_requests.is_empty()
             || !self.text_events.is_empty()
+            || !self.media_events.is_empty()
             || self.released.iter().any(|w| {
                 self.held
                     .iter()
@@ -1211,11 +1348,15 @@ impl ratv_companion::message::Outgoing for SendSystemStatus {
 }
 
 /// Fails unless the fake recorded exactly these key events and media
-/// commands. Used by the `AppleTv` tests, which need MRP.
+/// commands, each media command in the status form, which the connection
+/// to a fake device with the default options uses. Used by the `AppleTv`
+/// tests, which need MRP.
 #[cfg(feature = "mrp")]
 fn assert_sent(log: &Watched<Log>, hid: &[(i64, i64)], media: &[i64]) {
     let log = log.lock().unwrap();
     assert_eq!((log.hid.as_slice(), log.media.as_slice()), (hid, media));
+    let status = log.media_forms.iter().all(|f| *f == MediaForm::Status);
+    assert!(status, "{:?}", log.media_forms);
 }
 
 fn empty(e: &mut Encoder<'_>) {
@@ -1224,8 +1365,9 @@ fn empty(e: &mut Encoder<'_>) {
 
 /// Fake device side of a session: pair-verify, then answers requests. Notes
 /// each message of the client in [`Log::seen`], and sends
-/// [`Log::device_requests`], [`Log::text_events`] and released held answers
-/// when the test asks for them. Counts the close of the client in
+/// [`Log::device_requests`], [`Log::text_events`], [`Log::media_events`] and
+/// released held answers when the test asks for them. Counts the close of
+/// the client in
 /// [`Log::closes`].
 #[allow(clippy::too_many_lines)]
 async fn device_session(
@@ -1257,6 +1399,8 @@ async fn device_session(
     let mut late_system_info = None;
     // The device sent an answer to `_tiStart`.
     let mut text_answered = false;
+    // How the device answered the first `FetchMediaControlStatus`.
+    let mut connect_fetch = ConnectFetch::NotSeen;
     // `_x` and `_i` of each request of the device that the client did not answer yet.
     let mut asked = Vec::new();
     let mut device_closed = false;
@@ -1293,12 +1437,17 @@ async fn device_session(
                     let error = no_handler_reply(xid);
                     send(&mut s, &mut conn, FrameType::E_OPACK, &error).await;
                 }
+                if which == Held::MediaFetch {
+                    after_media_fetch(&mut s, &mut conn, &log).await;
+                }
             }
             let events = std::mem::take(&mut log.lock().unwrap().text_events);
             for TextEvent { id, payload } in events {
                 send_text_event(&mut s, &mut conn, &log, connection, &mut text, id, &payload)
                     .await;
             }
+            let events = std::mem::take(&mut log.lock().unwrap().media_events);
+            send_media_events(&mut s, &mut conn, &events).await;
             continue;
         };
         let Some(frame) = frame else { break };
@@ -1346,7 +1495,7 @@ async fn device_session(
             text.closing = true;
         }
         let reply = match id.as_str() {
-            "_interest" => interest(&log, &msg),
+            "_interest" => interest(&log, &msg, connect_fetch),
             "_systemInfo" if log.lock().unwrap().fail_system_info => {
                 if log.lock().unwrap().late_system_info_error && !text_answered {
                     late_system_info = Some(xid);
@@ -1458,7 +1607,53 @@ async fn device_session(
                     reply => reply,
                 }
             }
-            "_mcc" => Some(media_control(&log, &msg, xid)),
+            "_mcc" => {
+                let checked = !log.lock().unwrap().no_media_command_checks;
+                assert!(
+                    !checked || connect_fetch != ConnectFetch::InTime,
+                    "_mcc after an answered FetchMediaControlStatus"
+                );
+                Some(media_control(&log, &msg, xid, MediaForm::Legacy))
+            }
+            "MediaControlCommand" => {
+                let (checked, answer) = {
+                    let log = log.lock().unwrap();
+                    let checked = !log.no_media_command_checks;
+                    (checked, log.media_command)
+                };
+                assert!(
+                    !checked || connect_fetch == ConnectFetch::InTime,
+                    "MediaControlCommand without an answered FetchMediaControlStatus"
+                );
+                let reply = media_control(&log, &msg, xid, MediaForm::Status);
+                match answer {
+                    MediaCommandAnswer::Accept => Some(reply),
+                    MediaCommandAnswer::Error => {
+                        Some(error_response(xid, -6705, "Media command failed"))
+                    }
+                    MediaCommandAnswer::Silent => None,
+                }
+            }
+            "FetchMediaControlStatus" => {
+                let (fetch, answer) = media_fetch(&log, xid);
+                if connect_fetch == ConnectFetch::NotSeen {
+                    connect_fetch = match fetch {
+                        MediaFetch::Flags | MediaFetch::NoFlags => ConnectFetch::InTime,
+                        _ => ConnectFetch::NotInTime,
+                    };
+                }
+                if answer.is_some() {
+                    let events =
+                        std::mem::take(&mut log.lock().unwrap().media_events_before_fetch);
+                    send_media_events(&mut s, &mut conn, &events).await;
+                }
+                match answer {
+                    Some(answer) if fetch == MediaFetch::Late => {
+                        hold(&log, connection, Held::MediaFetch, answer)
+                    }
+                    answer => answer,
+                }
+            }
             "FetchAttentionState" if log.lock().unwrap().no_attention => None,
             "FetchAttentionState" if std::mem::take(&mut log.lock().unwrap().fail_attention) => {
                 Some(no_handler_reply(xid))
@@ -1701,6 +1896,9 @@ async fn device_session(
                 let error = no_handler_reply(xid);
                 send(&mut s, &mut conn, FrameType::E_OPACK, &error).await;
             }
+            if id == "FetchMediaControlStatus" {
+                after_media_fetch(&mut s, &mut conn, &log).await;
+            }
         }
         if let Some(ev) = after_reply {
             let idle = system_status_event(4);
@@ -1759,7 +1957,8 @@ fn hold(log: &Watched<Log>, connection: usize, which: Held, answer: Vec<u8>) -> 
 
 /// Takes the requests that the device sends on its own, and the held
 /// answers of the session `connection` that the test released, in the order
-/// of the releases.
+/// of the releases. A release takes the first held answer of its kind;
+/// [`Held::MediaFetch`] takes all of them.
 fn take_work(log: &Watched<Log>, connection: usize) -> (Vec<DeviceRequest>, Vec<(Held, Vec<u8>)>) {
     let mut log = log.lock().unwrap();
     let log = &mut *log;
@@ -1767,15 +1966,19 @@ fn take_work(log: &Watched<Log>, connection: usize) -> (Vec<DeviceRequest>, Vec<
     let mut answers = Vec::new();
     let held = &mut log.held;
     log.released.retain(|which| {
-        let Some(i) = held
+        let mut waits = true;
+        while let Some(i) = held
             .iter()
             .position(|(c, h, _)| *c == connection && h == which)
-        else {
-            return true;
-        };
-        let (_, which, answer) = held.remove(i);
-        answers.push((which, answer));
-        false
+        {
+            let (_, which, answer) = held.remove(i);
+            answers.push((which, answer));
+            waits = false;
+            if which != Held::MediaFetch {
+                break;
+            }
+        }
+        waits
     });
     (requests, answers)
 }
@@ -1843,8 +2046,10 @@ async fn send_text_event(
 
 /// Checks an `_interest` event in the form of the iPhone remote: one name
 /// from [`REGISTERED_EVENTS`] in `_regEvents` or in `_deregEvents`, not
-/// both. Returns the `_iMC` event that answers it when it registers `_iMC`.
-fn interest(log: &Watched<Log>, msg: &Message<'_>) -> Option<Vec<u8>> {
+/// both. The name can be `_iMC` only when `connect_fetch` is
+/// [`ConnectFetch::NotInTime`]. Returns the `_iMC` event that answers it
+/// when it registers `_iMC`.
+fn interest(log: &Watched<Log>, msg: &Message<'_>, connect_fetch: ConnectFetch) -> Option<Vec<u8>> {
     let names = |key: &str| msg.field(key).map(|v| v.as_array().unwrap());
     let (reg, dereg) = (names("_regEvents"), names("_deregEvents"));
     let has = |name: &str| reg.is_some_and(|r| r.iter().any(|v| v.as_str() == Some(name)));
@@ -1859,9 +2064,10 @@ fn interest(log: &Watched<Log>, msg: &Message<'_>) -> Option<Vec<u8>> {
         panic!("not one name in {msg:?}");
     };
     let name = name.as_str();
+    assert!(name.is_some_and(|n| REGISTERED_EVENTS.contains(&n)), "{msg:?}");
     assert!(
-        name.is_some_and(|n| REGISTERED_EVENTS.contains(&n)),
-        "{msg:?}"
+        name != Some("_iMC") || connect_fetch == ConnectFetch::NotInTime,
+        "_iMC without a failed FetchMediaControlStatus: {msg:?}"
     );
     if !has("_iMC") {
         return None;
@@ -1876,6 +2082,71 @@ fn interest(log: &Watched<Log>, msg: &Message<'_>) -> Option<Vec<u8>> {
         });
     });
     Some(ev)
+}
+
+/// Notes a `FetchMediaControlStatus` request, the last message read, in
+/// [`Seen::media_fetches`]. Returns how the device answers it and the
+/// answer, if it has one: [`MediaFetch::Silent`] and no answer while
+/// [`Log::silent_media_fetches`] is not 0, else by [`Log::media_fetch`]. The
+/// caller holds the answer of [`MediaFetch::Late`].
+fn media_fetch(log: &Watched<Log>, xid: u32) -> (MediaFetch, Option<Vec<u8>>) {
+    let mut log = log.lock().unwrap();
+    let place = log.seen.messages.len() - 1;
+    log.seen.media_fetches.push(place);
+    if log.silent_media_fetches > 0 {
+        log.silent_media_fetches -= 1;
+        return (MediaFetch::Silent, None);
+    }
+    let flags = log.media_flags.unwrap_or(0x103);
+    let fetch = log.media_fetch;
+    drop(log);
+    let answer = match fetch {
+        MediaFetch::Flags | MediaFetch::Late => Some(response(xid, |e| {
+            e.dict(1, |e| {
+                e.str("MediaControlFlags").int(flags);
+            });
+        })),
+        MediaFetch::NoFlags => Some(response(xid, empty)),
+        MediaFetch::Refuse => Some(no_handler_reply(xid)),
+        MediaFetch::Error => Some(error_response(xid, -6705, "Fetch failed")),
+        MediaFetch::Silent => None,
+    };
+    (fetch, answer)
+}
+
+/// Sends each of `events`: `MediaControlStatus` with `MediaControlFlags`, or
+/// `_iMC` with `_mcF`, without the key when the event has no flags.
+async fn send_media_events(s: &mut impl DeviceIo, conn: &mut Connection, events: &[MediaEvent]) {
+    for event in events {
+        let (id, key) = match event.form {
+            MediaForm::Status => ("MediaControlStatus", "MediaControlFlags"),
+            MediaForm::Legacy => ("_iMC", "_mcF"),
+        };
+        let mut ev = Vec::new();
+        Encoder::new(&mut ev).dict(4, |e| {
+            e.str("_i").str(id);
+            e.str("_x").int(5);
+            e.str("_t").int(MessageType::Event as i64);
+            e.str("_c").dict(usize::from(event.flags.is_some()), |e| {
+                if let Some(flags) = event.flags {
+                    e.str(key).int(flags);
+                }
+            });
+        });
+        send(s, conn, FrameType::E_OPACK, &ev).await;
+    }
+}
+
+/// Called after the device sent an answer to `FetchMediaControlStatus`:
+/// sends [`Log::media_events_after_fetch`], then releases the held answer of
+/// [`Log::release_after_media_fetch`].
+async fn after_media_fetch(s: &mut impl DeviceIo, conn: &mut Connection, log: &Watched<Log>) {
+    let events = std::mem::take(&mut log.lock().unwrap().media_events_after_fetch);
+    send_media_events(s, conn, &events).await;
+    let mut log = log.lock().unwrap();
+    if let Some(which) = log.release_after_media_fetch.take() {
+        log.release(which);
+    }
 }
 
 /// Sends `MediaControlStatus` and `_iMC` with flags 0.
@@ -2024,23 +2295,49 @@ async fn hid_command(
     }
 }
 
-/// Answer to a `_mcc` media command.
-fn media_control(log: &Watched<Log>, msg: &Message<'_>, xid: u32) -> Vec<u8> {
-    match msg.field("_mcc").and_then(Value::as_i64).unwrap() {
+/// Answer to a media command in `form`: `_mcc` with `_skpS` and `_vol`, or
+/// `MediaControlCommand` with `MessageKeySkipSeconds` and `MessageKeyVolume`.
+/// Logs the command; for command 5 it logs only the form. The volume of
+/// command 5 is a 64-bit float in the legacy
+/// form. In the status form it is a 32-bit float, as a real device sends it,
+/// or a 64-bit float when the value is too large for a 32-bit float.
+fn media_control(log: &Watched<Log>, msg: &Message<'_>, xid: u32, form: MediaForm) -> Vec<u8> {
+    let (command, skip, volume) = match form {
+        MediaForm::Status => ("MediaControlCommand", "MessageKeySkipSeconds", "MessageKeyVolume"),
+        MediaForm::Legacy => ("_mcc", "_skpS", "_vol"),
+    };
+    let float = |key: &str| msg.field(key).and_then(Value::as_f64);
+    if let Some(seconds) = float(skip) {
+        log.lock().unwrap().skip = Some(seconds);
+    }
+    match msg.field(command).and_then(Value::as_i64).unwrap() {
         5 => {
-            let vol = log.lock().unwrap().reply_volume.unwrap_or(0.25);
+            let vol = {
+                let mut log = log.lock().unwrap();
+                log.volume_reads.push(form);
+                log.reply_volume.unwrap_or(0.25)
+            };
+            let wide = vol.is_finite() && vol.abs() > f64::from(f32::MAX);
             response(xid, |e| {
                 e.dict(1, |e| {
-                    e.str("_vol").float(vol);
+                    e.str(volume);
+                    if form == MediaForm::Legacy || wide {
+                        e.float(vol);
+                    } else {
+                        e.float32(vol as f32);
+                    }
                 });
             })
         }
         6 => {
-            log.lock().unwrap().volume = msg.field("_vol").and_then(Value::as_f64);
+            log.lock().unwrap().volume = float(volume);
             response(xid, empty)
         }
         code => {
-            log.lock().unwrap().media.push(code);
+            let mut log = log.lock().unwrap();
+            log.media.push(code);
+            log.media_forms.push(form);
+            drop(log);
             response(xid, empty)
         }
     }

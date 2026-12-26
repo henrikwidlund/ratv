@@ -166,6 +166,8 @@ async fn session_commands() {
 
     let (creds, controller) = pair().await;
     let log = Fake::default();
+    // The test sends its own `_mcc` on a connection in the status form.
+    log.lock().unwrap().no_media_command_checks = true;
     let (client_io, device_io) = tokio::io::duplex(8192);
     let device = tokio::spawn(device_session(device_io, controller, log.clone()));
 
@@ -2539,14 +2541,62 @@ async fn connect_with(log: Log) -> (companion::Client, Fake) {
     (client, log)
 }
 
-/// Labels of the start messages: the order of the iPhone remote, then the
-/// touch start, the three text registrations and the text start after the
-/// `TVRCSessionStart` answer.
-const START: [&str; 18] = [
+/// A fake device that makes the connection use the media control form
+/// `form`: it answers the `FetchMediaControlStatus` of the connect with its
+/// flags, or with the error of a request without a handler.
+fn log_in(form: MediaForm) -> Log {
+    let media_fetch = match form {
+        MediaForm::Status => MediaFetch::Flags,
+        MediaForm::Legacy => MediaFetch::Refuse,
+    };
+    Log {
+        media_fetch,
+        ..Log::default()
+    }
+}
+
+/// Like [`connect`], with a connection in the media control form `form`.
+async fn connect_in(form: MediaForm) -> (companion::Client, Fake) {
+    connect_with(log_in(form)).await
+}
+
+/// Waits until `client` has media control flags. In the legacy form the
+/// first flags can come after the connect returned. `events` is a receiver
+/// from right after the connect, so it gets the flags event if the flags
+/// are not there yet.
+async fn wait_for_flags(
+    client: &companion::Client,
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+) {
+    while client.media_controls().is_none() {
+        let event = tokio::time::timeout(WAIT_LIMIT, events.recv()).await;
+        event.unwrap().unwrap();
+    }
+}
+
+/// The media commands that the device got, without volume reads and
+/// changes: the code and the form of each.
+fn media_commands(log: &Watched<Log>) -> Vec<(i64, MediaForm)> {
+    let log = log.lock().unwrap();
+    let forms = log.media_forms.iter().copied();
+    log.media.iter().copied().zip(forms).collect()
+}
+
+/// Number of messages with the identifier `id` that the device got.
+fn count_of(log: &Watched<Log>, id: &str) -> usize {
+    let log = log.lock().unwrap();
+    log.seen.messages.iter().filter(|m| m.id == id).count()
+}
+
+/// Labels of the start messages in the status form of media control: the
+/// order of the iPhone remote, then the touch start, the three text
+/// registrations and the text start after the `TVRCSessionStart` answer.
+const START: [&str; 19] = [
     "_systemInfo",
     "_sessionStart",
     "TVRCSessionStart",
-    "_interest +_iMC",
+    "_interest +MediaControlStatus",
+    "FetchMediaControlStatus",
     "_interest +SiriStatus",
     "FetchSiriStatus",
     "FetchAttentionState",
@@ -2562,6 +2612,10 @@ const START: [&str; 18] = [
     "_interest +_tiC",
     "_tiStart",
 ];
+
+/// Number of start messages that the connect queues at once: the ones of
+/// [`START`] before `_touchStart`.
+const QUEUED_AT_ONCE: usize = 14;
 
 /// [`Seen::labels`] of the fake device so far.
 fn labels(log: &Watched<Log>) -> Vec<String> {
@@ -2609,6 +2663,8 @@ async fn start_messages_follow_iphone_order() {
             let names = m.register.as_deref().unwrap();
             assert_eq!(names.len(), 1, "{m:?}");
             assert_ne!(names[0], "_siriEndpoint");
+            // The device answers the fetch: the status form.
+            assert_ne!(names[0], "_iMC");
             assert_eq!(m.deregister, None, "{m:?}");
         }
         let info = &l.seen.system_infos[0];
@@ -2708,7 +2764,7 @@ async fn touch_and_text_wait_for_tv_remote_answer() {
     // The clock moves only when all tasks wait, so the device has read all
     // that the client sent.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(labels(&log), START[..13]);
+    assert_eq!(labels(&log), START[..QUEUED_AT_ONCE]);
     let released = tokio::time::Instant::now();
     log.lock().unwrap().release(Held::TvRemote);
     let client = tokio::time::timeout(WAIT_LIMIT, connect)
@@ -2988,14 +3044,14 @@ async fn request_known_only_as_event_gets_no_handler_answer() {
     log.assert_closes(1).await;
 }
 
-/// Labels of the close messages of a connection whose touch and text
-/// sessions started.
+/// Labels of the close messages of a connection in the status form of
+/// media control whose touch and text sessions started.
 const CLOSE: [&str; 11] = [
     "TVRCSessionStop",
     "_interest -SupportedActions",
     "_interest -NowPlayingInfo",
     "_interest -SiriStatus",
-    "_interest -_iMC",
+    "_interest -MediaControlStatus",
     "_interest -_tiStarted",
     "_interest -_tiStopped",
     "_interest -_tiC",
@@ -3733,6 +3789,21 @@ async fn mute_key_is_sent_without_volume_flag() {
     tv.close().await.unwrap();
     log.assert_closes(1).await;
     assert_sent(&log, &[(18, 1), (18, 2)], &[]);
+}
+
+/// Without MRP, `AppleTv::set_volume` sends the Companion media control
+/// command 6 in the form of the connection, with the volume limited to 1.0.
+#[cfg(feature = "mrp")]
+#[tokio::test]
+async fn apple_tv_set_volume_uses_companion_status_form() {
+    let (tv, log) = apple_tv_with(Log::default()).await;
+    tv.set_volume(2.0).await.unwrap();
+    tv.close().await.unwrap();
+    log.assert_closes(1).await;
+    // Read from `MessageKeyVolume`.
+    assert_eq!(log.lock().unwrap().volume, Some(1.0));
+    assert_eq!(count_of(&log, "MediaControlCommand"), 1);
+    assert_eq!(count_of(&log, "_mcc"), 0);
 }
 
 /// `control_center` presses the power key: code 19 down, then up.
@@ -4634,13 +4705,21 @@ async fn state_read_when_connecting() {
     log.assert_closes(1).await;
 }
 
-/// A refresh registers the media control event again and fetches now
-/// playing. Both answers replace the stored values.
+/// A refresh asks for the media control flags again, in the form of the
+/// connection, and fetches now playing. Both answers replace the stored
+/// values. The receivers get one `Event::MediaControl`.
 #[tokio::test]
 async fn refresh_reads_state_again() {
-    let (client, log) = connect().await;
+    for form in [MediaForm::Status, MediaForm::Legacy] {
+        refresh_reads_state_again_in(form).await;
+    }
+}
+
+async fn refresh_reads_state_again_in(form: MediaForm) {
+    let (client, log) = connect_in(form).await;
     assert!(client.refresh_checks_connection());
     let mut events = client.events();
+    wait_for_flags(&client, &mut events).await;
     assert_eq!(client.media_controls(), Some(MediaControlFlags(0x103)));
     assert_eq!(
         client.now_playing().borrow().state,
@@ -4662,13 +4741,22 @@ async fn refresh_reads_state_again() {
         events.try_recv().unwrap(),
         Event::MediaControl(MediaControlFlags(0x603))
     );
-    assert_eq!(log.lock().unwrap().interests, 10);
+    assert!(events.try_recv().is_err(), "{form:?}");
     assert_eq!(log.lock().unwrap().now_playing_fetches, 2);
-    // One `_interest` event with `_iMC`, then the fetch.
-    assert_eq!(
-        labels(&log)[START.len()..],
-        ["_interest +_iMC", "FetchCurrentNowPlayingInfoEvent"]
-    );
+    // The flags request of the form and nothing of the other form, then
+    // the fetch.
+    let labels = labels(&log);
+    let sent = &labels[labels.len() - 2..];
+    let (flags, interests, fetches) = match form {
+        MediaForm::Status => ("FetchMediaControlStatus", 9, 2),
+        MediaForm::Legacy => ("_interest +_iMC", 11, 1),
+    };
+    assert_eq!(sent, [flags, "FetchCurrentNowPlayingInfoEvent"], "{form:?}");
+    {
+        let l = log.lock().unwrap();
+        assert_eq!(l.interests, interests, "{form:?}");
+        assert_eq!(l.seen.media_fetches.len(), fetches, "{form:?}");
+    }
     client.close().await.unwrap();
     log.assert_closes(1).await;
 }
@@ -4691,7 +4779,7 @@ async fn refresh_answer_without_event_keeps_value() {
     {
         let l = log.lock().unwrap();
         assert_eq!(l.now_playing_fetches, 2);
-        assert_eq!(l.interests, 10);
+        assert_eq!(l.seen.media_fetches.len(), 2);
     }
     assert_eq!(
         client.now_playing().borrow().state,
@@ -4720,7 +4808,7 @@ async fn refresh_error_answer_and_closed() {
     {
         let l = log.lock().unwrap();
         assert_eq!(l.now_playing_fetches, 2);
-        assert_eq!(l.interests, 10);
+        assert_eq!(l.seen.media_fetches.len(), 2);
     }
     assert_eq!(
         client.now_playing().borrow().state,
@@ -4787,7 +4875,7 @@ async fn refresh_asks_power_state_without_now_playing_answer() {
     {
         let mut l = log.lock().unwrap();
         assert_eq!((l.now_playing_fetches, l.attention_fetches), (1, 2));
-        assert_eq!(l.interests, 10);
+        assert_eq!(l.seen.media_fetches.len(), 2);
         l.fail_attention = true;
     }
     client.refresh().await.unwrap();
@@ -4827,10 +4915,10 @@ async fn refresh_power_answer_sets_last_power_state() {
     log.assert_closes(1).await;
 }
 
-/// When both fetches of the connect got no answer, a refresh only registers
-/// the media control event.
+/// When both fetches of the connect got no answer, a refresh only asks for
+/// the media control flags, here in the status form.
 #[tokio::test]
-async fn refresh_without_fetch_answers_only_registers() {
+async fn refresh_without_fetch_answers_only_asks_for_flags() {
     let log = Log {
         no_attention: true,
         ..Log::default()
@@ -4849,12 +4937,947 @@ async fn refresh_without_fetch_answers_only_registers() {
     {
         let l = log.lock().unwrap();
         assert_eq!((l.now_playing_fetches, l.attention_fetches), (1, 1));
-        assert_eq!(l.interests, 10);
+        assert_eq!(l.interests, 9);
+        assert_eq!(l.seen.media_fetches.len(), 2);
+        let last = l.seen.messages.last().map(|m| m.id.as_str());
+        assert_eq!(last, Some("FetchMediaControlStatus"));
     }
     client.close().await.unwrap();
     let err = client.refresh().await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
     log.assert_closes(1).await;
+}
+
+/// Connects to a fake device with `log` on a paused clock, with a connect
+/// step limit of 5 s and `max_silent_timeouts`. Returns the time that the
+/// connect took as well.
+async fn connect_with_step_limit(
+    log: Log,
+    max_silent_timeouts: u32,
+) -> (companion::Client, Fake, Duration) {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(log);
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let mut opts = step_options();
+    opts.max_silent_timeouts = max_silent_timeouts;
+    pause_clock();
+    let start = tokio::time::Instant::now();
+    let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+    let client = tokio::time::timeout(WAIT_LIMIT, connect)
+        .await
+        .unwrap()
+        .unwrap();
+    (client, log, start.elapsed())
+}
+
+/// A media control flags event of the device.
+const fn media_event(form: MediaForm, flags: Option<i64>) -> MediaEvent {
+    MediaEvent { form, flags }
+}
+
+/// Makes the device send `events`, and waits until the client has read
+/// them.
+async fn device_sends_media(client: &companion::Client, log: &Watched<Log>, events: &[MediaEvent]) {
+    log.lock().unwrap().media_events = events.to_vec();
+    log.wait(|l| l.media_events.is_empty()).await;
+    // Its answer comes after the events.
+    settle(client).await;
+}
+
+/// The next event of `events`, which must be there.
+fn next_event(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Event {
+    events.try_recv().unwrap()
+}
+
+/// Fails unless `events` has no event that waits.
+fn assert_no_event(events: &mut tokio::sync::broadcast::Receiver<Event>) {
+    let next = events.try_recv();
+    assert!(
+        matches!(
+            next,
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "{next:?}"
+    );
+}
+
+/// Whether an `_interest` event that the device got names `name`, in
+/// `_regEvents` or in `_deregEvents`.
+fn interest_names(log: &Watched<Log>, name: &str) -> bool {
+    let log = log.lock().unwrap();
+    let has = |names: &Option<Vec<String>>| names.iter().flatten().any(|n| n == name);
+    let mut messages = log.seen.messages.iter();
+    messages.any(|m| has(&m.register) || has(&m.deregister))
+}
+
+/// [`CLOSE`] of a connection in the legacy form: with the `_iMC` removal
+/// right after the one for `MediaControlStatus`.
+fn legacy_close() -> Vec<&'static str> {
+    let mut close = CLOSE.to_vec();
+    let status = "_interest -MediaControlStatus";
+    let at = close.iter().position(|l| *l == status).unwrap();
+    close.insert(at + 1, "_interest -_iMC");
+    close
+}
+
+/// A device that answers the `FetchMediaControlStatus` of the connect
+/// without an error gives the status form: the flags of the answer are
+/// there when the connect returns, a command goes as `MediaControlCommand`,
+/// and no `_interest` event names `_iMC`, also not at the close. The flags
+/// stay after the close.
+#[tokio::test]
+async fn answered_fetch_gives_the_status_form() {
+    let (client, log) = connect().await;
+    assert_eq!(client.media_controls(), Some(MediaControlFlags(0x103)));
+    // The fetch comes right after its registration, and both after
+    // `TVRCSessionStart` and before the registration of `SiriStatus`.
+    assert_eq!(labels(&log), START);
+    assert_eq!(
+        START[2..6],
+        [
+            "TVRCSessionStart",
+            "_interest +MediaControlStatus",
+            "FetchMediaControlStatus",
+            "_interest +SiriStatus"
+        ]
+    );
+    assert_eq!(log.lock().unwrap().seen.media_fetches, [4]);
+    client.media(companion::MediaControl::Play).await.unwrap();
+    assert_eq!(media_commands(&log), [(1, MediaForm::Status)]);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(count_of(&log, "_mcc"), 0);
+    assert!(!interest_names(&log, "_iMC"));
+    assert_eq!(close_labels(&log), CLOSE);
+    assert_eq!(client.media_controls(), Some(MediaControlFlags(0x103)));
+}
+
+/// An error answer to the `FetchMediaControlStatus` of the connect, the
+/// error of a missing handler or another one, gives the legacy form: ten
+/// registrations, one of them `_iMC`, queued after the messages that the
+/// connect queues at once. The flags come from the `_iMC` event, and a
+/// command goes as `_mcc`.
+#[tokio::test]
+async fn fetch_error_gives_the_legacy_form() {
+    for fetch in [MediaFetch::Refuse, MediaFetch::Error] {
+        let (client, log) = connect_with(Log {
+            media_fetch: fetch,
+            ..Log::default()
+        })
+        .await;
+        let mut events = client.events();
+        wait_for_flags(&client, &mut events).await;
+        assert_eq!(client.media_controls(), Some(MediaControlFlags(0x103)));
+        client
+            .media(companion::MediaControl::NextTrack)
+            .await
+            .unwrap();
+        assert_eq!(media_commands(&log), [(3, MediaForm::Legacy)], "{fetch:?}");
+        assert_eq!(count_of(&log, "MediaControlCommand"), 0, "{fetch:?}");
+        {
+            let l = log.lock().unwrap();
+            assert_eq!(l.seen.media_fetches, [4], "{fetch:?}");
+            let messages = l.seen.messages.iter().enumerate();
+            let interests: Vec<_> = messages.filter(|(_, m)| m.id == "_interest").collect();
+            assert_eq!(interests.len(), 10, "{fetch:?}");
+            let mut legacy = Vec::new();
+            for (at, m) in interests {
+                let names = m.register.as_deref().unwrap();
+                assert_eq!(names.len(), 1, "{m:?}");
+                assert_ne!(names[0], "_siriEndpoint");
+                assert_eq!(m.deregister, None, "{m:?}");
+                if names[0] == "_iMC" {
+                    legacy.push(at);
+                }
+            }
+            // One registration of `_iMC`, sent after the device answered
+            // the fetch: it is not one of the messages queued at once.
+            let [at] = legacy[..] else {
+                panic!("{legacy:?}");
+            };
+            assert!(at >= QUEUED_AT_ONCE, "{fetch:?}: {at}");
+        }
+        client.close().await.unwrap();
+        log.assert_closes(1).await;
+    }
+}
+
+/// The `_iMC` registration of the legacy form is sent when the error answer
+/// to the fetch comes, not at the end of the connect: the device gets it
+/// while it still holds the answer to `TVRCSessionStart`. A drop of the
+/// connect future then removes `MediaControlStatus` and `_iMC`.
+#[tokio::test]
+async fn legacy_registration_follows_the_error_answer() {
+    let (connect, log) = waiting_connect(Log {
+        media_fetch: MediaFetch::Refuse,
+        tv_remote_start: Answer::Held,
+        ..Log::default()
+    })
+    .await;
+    let start = [&START[..QUEUED_AT_ONCE], &["_interest +_iMC"]].concat();
+    assert_eq!(labels(&log), start);
+    {
+        let l = log.lock().unwrap();
+        let interests = l.seen.messages.iter().filter(|m| m.id == "_interest");
+        let names: Vec<_> = interests.map(|m| m.register.clone().unwrap()).collect();
+        assert_eq!(names.len(), 7);
+        assert_eq!(names[6], ["_iMC"]);
+    }
+    drop(connect);
+    log.assert_closes(1).await;
+    let close = [
+        "TVRCSessionStop",
+        "_interest -SupportedActions",
+        "_interest -NowPlayingInfo",
+        "_interest -SiriStatus",
+        "_interest -MediaControlStatus",
+        "_interest -_iMC",
+        "_sessionStop",
+    ];
+    assert_eq!(close_labels(&log), close);
+}
+
+/// Without an answer to the `FetchMediaControlStatus` of the connect, the
+/// connect returns at the step limit with the legacy form. The fetch is no
+/// silent timeout. The flags are not there when the connect returns: they
+/// come with the `_iMC` event that follows the registration.
+#[tokio::test]
+async fn unanswered_fetch_gives_the_legacy_form_at_the_step_limit() {
+    let log = Log {
+        media_fetch: MediaFetch::Silent,
+        media_flags: Some(0x003),
+        ..Log::default()
+    };
+    let (client, log, elapsed) = connect_with_step_limit(log, 1).await;
+    // The paused clock moves in steps of 1 ms.
+    assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(5100), "{elapsed:?}");
+    assert_eq!(client.media_controls(), None);
+    let mut events = client.events();
+    let event = tokio::time::timeout(WAIT_LIMIT, events.recv()).await;
+    let flags = MediaControlFlags::PLAY | MediaControlFlags::PAUSE;
+    assert_eq!(event.unwrap().unwrap(), Event::MediaControl(flags));
+    assert_eq!(client.media_controls(), Some(flags));
+    // The fetch without an answer was not counted: one silent timeout
+    // would close the connection.
+    assert!(client.is_connected());
+    client.media(companion::MediaControl::Pause).await.unwrap();
+    assert_eq!(media_commands(&log), [(2, MediaForm::Legacy)]);
+    assert_eq!(count_of(&log, "MediaControlCommand"), 0);
+    // The registration was queued at the step limit, after all else.
+    let labels = labels(&log);
+    assert_eq!(labels[..START.len()], START);
+    assert_eq!(labels[START.len()..], ["_interest +_iMC", "_mcc"]);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// An answer to the `FetchMediaControlStatus` of the connect that comes
+/// after the step limit is dropped: the form stays the legacy form, and
+/// the flags of the answer reach neither `media_controls` nor the
+/// receivers of `events()`.
+#[tokio::test]
+async fn late_fetch_answer_is_dropped() {
+    // The held answer has the flags 0x103.
+    let log = Log {
+        media_fetch: MediaFetch::Late,
+        ..Log::default()
+    };
+    let (client, log, elapsed) = connect_with_step_limit(log, 2).await;
+    assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
+    let mut events = client.events();
+    wait_for_flags(&client, &mut events).await;
+    // Other flags than the ones of the held answer.
+    let legacy = media_event(MediaForm::Legacy, Some(0x003));
+    device_sends_media(&client, &log, &[legacy]).await;
+    let flags = Some(MediaControlFlags(0x003));
+    assert_eq!(client.media_controls(), flags);
+    while events.try_recv().is_ok() {}
+    log.lock().unwrap().release(Held::MediaFetch);
+    log.wait(|l| l.held.is_empty() && l.released.is_empty())
+        .await;
+    // Its answer comes after the late one.
+    settle(&client).await;
+    assert_eq!(client.media_controls(), flags);
+    assert_no_event(&mut events);
+    client.media(companion::MediaControl::Play).await.unwrap();
+    assert_eq!(media_commands(&log), [(1, MediaForm::Legacy)]);
+    assert_eq!(count_of(&log, "MediaControlCommand"), 0);
+    assert_eq!(count_of(&log, "FetchMediaControlStatus"), 1);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// An answer without an error and without flags gives the status form, and
+/// the flags stay unknown until an event comes.
+#[tokio::test]
+async fn fetch_answer_without_flags_gives_the_status_form() {
+    let (client, log) = connect_with(Log {
+        media_fetch: MediaFetch::NoFlags,
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(client.media_controls(), None);
+    let mut events = client.events();
+    client.media(companion::MediaControl::Play).await.unwrap();
+    assert_eq!(media_commands(&log), [(1, MediaForm::Status)]);
+    assert_eq!(client.media_controls(), None);
+    assert_no_event(&mut events);
+    let status = media_event(MediaForm::Status, Some(0x103));
+    device_sends_media(&client, &log, &[status]).await;
+    assert_eq!(client.media_controls(), Some(MediaControlFlags(0x103)));
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(count_of(&log, "_mcc"), 0);
+    assert!(!interest_names(&log, "_iMC"));
+}
+
+/// The form belongs to one connection: after a connection in the legacy
+/// form, a new one to a device that answers the fetch uses the status
+/// form.
+#[tokio::test]
+async fn new_connection_gets_its_own_form() {
+    let (creds, controller) = pair().await;
+    let log = Fake::new(log_in(MediaForm::Legacy));
+    for form in [MediaForm::Legacy, MediaForm::Status] {
+        log.lock().unwrap().media_fetch = log_in(form).media_fetch;
+        let (client_io, device_io) = tokio::io::duplex(8192);
+        tokio::spawn(device_session(device_io, controller.clone(), log.clone()));
+        let client = companion::Client::connect_stream(client_io, &creds, &options())
+            .await
+            .unwrap();
+        client.media(companion::MediaControl::Play).await.unwrap();
+        client.close().await.unwrap();
+    }
+    log.assert_closes(2).await;
+    let commands = [(1, MediaForm::Legacy), (1, MediaForm::Status)];
+    assert_eq!(media_commands(&log), commands);
+    let labels = labels(&log);
+    let registrations = labels.iter().filter(|l| *l == "_interest +_iMC");
+    assert_eq!(registrations.count(), 1);
+    // The close of the first connection removed `_iMC`. The close of the
+    // second one did not.
+    let removals = labels.iter().filter(|l| *l == "_interest -_iMC");
+    assert_eq!(removals.count(), 1);
+    let second = labels.iter().rposition(|l| l == "_systemInfo").unwrap();
+    assert!(!labels[second..].iter().any(|l| l.contains("_iMC")));
+}
+
+/// In the status form, a `MediaControlStatus` event sets the flags and
+/// gives one `Event::MediaControl`. An event without the flags key gives
+/// flags 0.
+#[tokio::test]
+async fn status_event_sets_the_flags() {
+    let (client, log) = connect_with(Log {
+        media_flags: Some(0x003),
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(client.media_controls(), Some(MediaControlFlags(0x003)));
+    let mut events = client.events();
+    let status = media_event(MediaForm::Status, Some(0x103));
+    device_sends_media(&client, &log, &[status]).await;
+    let flags = MediaControlFlags::PLAY | MediaControlFlags::PAUSE | MediaControlFlags::VOLUME;
+    assert_eq!(client.media_controls(), Some(flags));
+    assert_eq!(next_event(&mut events), Event::MediaControl(flags));
+    assert_no_event(&mut events);
+    let no_key = media_event(MediaForm::Status, None);
+    device_sends_media(&client, &log, &[no_key]).await;
+    assert_eq!(client.media_controls(), Some(MediaControlFlags(0)));
+    let none = Event::MediaControl(MediaControlFlags(0));
+    assert_eq!(next_event(&mut events), none);
+    assert_no_event(&mut events);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// When the device sends both flags events for one change, only the one of
+/// the form in use sets the flags, and the receivers get one
+/// `Event::MediaControl`.
+#[tokio::test]
+async fn both_flags_events_give_one_event() {
+    let status = |flags| media_event(MediaForm::Status, Some(flags));
+    let legacy = |flags| media_event(MediaForm::Legacy, Some(flags));
+    // The status form: `_iMC` is ignored, before and after the other one.
+    let (client, log) = connect().await;
+    let mut events = client.events();
+    device_sends_media(&client, &log, &[legacy(0x003), status(0x503)]).await;
+    let flags = MediaControlFlags(0x503);
+    assert_eq!(client.media_controls(), Some(flags));
+    assert_eq!(next_event(&mut events), Event::MediaControl(flags));
+    assert_no_event(&mut events);
+    device_sends_media(&client, &log, &[legacy(0x001)]).await;
+    assert_eq!(client.media_controls(), Some(flags));
+    assert_no_event(&mut events);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+
+    // The legacy form: `MediaControlStatus` is ignored.
+    let (client, log) = connect_in(MediaForm::Legacy).await;
+    let mut events = client.events();
+    wait_for_flags(&client, &mut events).await;
+    assert_eq!(client.media_controls(), Some(MediaControlFlags(0x103)));
+    device_sends_media(&client, &log, &[status(0x503), legacy(0x003)]).await;
+    let flags = MediaControlFlags::PLAY | MediaControlFlags::PAUSE;
+    assert_eq!(client.media_controls(), Some(flags));
+    assert_eq!(next_event(&mut events), Event::MediaControl(flags));
+    assert_no_event(&mut events);
+    device_sends_media(&client, &log, &[status(0x001)]).await;
+    assert_eq!(client.media_controls(), Some(flags));
+    assert_no_event(&mut events);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// A flags event that comes before the answer to the fetch of the connect
+/// is ignored: the form is not set yet.
+#[tokio::test]
+async fn flags_event_before_the_fetch_answer_is_ignored() {
+    // A status event, then an answer without flags: no flags.
+    let (client, log) = connect_with(Log {
+        media_fetch: MediaFetch::NoFlags,
+        media_events_before_fetch: vec![media_event(MediaForm::Status, Some(0x003))],
+        ..Log::default()
+    })
+    .await;
+    assert_eq!(client.media_controls(), None);
+    settle(&client).await;
+    assert_eq!(client.media_controls(), None);
+    assert_eq!(log.lock().unwrap().media_events_before_fetch, []);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+
+    // A legacy event, then an answer with flags: the flags of the answer.
+    let (client, log) = connect_with(Log {
+        media_events_before_fetch: vec![media_event(MediaForm::Legacy, Some(0x003))],
+        ..Log::default()
+    })
+    .await;
+    let flags = MediaControlFlags::PLAY | MediaControlFlags::PAUSE | MediaControlFlags::VOLUME;
+    assert_eq!(client.media_controls(), Some(flags));
+    settle(&client).await;
+    assert_eq!(client.media_controls(), Some(flags));
+    assert_eq!(log.lock().unwrap().media_events_before_fetch, []);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+
+    // Both events, then an error answer: the flags of the `_iMC` event
+    // that follows the registration.
+    let both = [MediaForm::Status, MediaForm::Legacy].map(|form| media_event(form, Some(0x003)));
+    let (client, log) = connect_with(Log {
+        media_fetch: MediaFetch::Refuse,
+        media_events_before_fetch: both.to_vec(),
+        ..Log::default()
+    })
+    .await;
+    let mut events = client.events();
+    wait_for_flags(&client, &mut events).await;
+    assert_eq!(client.media_controls(), Some(flags));
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// A `MediaControlStatus` event that comes right after the answer to the
+/// fetch of the connect is read after the answer: its flags are there when
+/// the connect returns. The device holds the answer to `TVRCSessionStart`
+/// until it sent both, so the connect returns after them.
+#[tokio::test]
+async fn status_event_right_after_the_fetch_answer_is_read() {
+    let (client, log) = connect_with(Log {
+        media_flags: Some(0x003),
+        media_events_after_fetch: vec![media_event(MediaForm::Status, Some(0x103))],
+        tv_remote_start: Answer::Held,
+        release_after_media_fetch: Some(Held::TvRemote),
+        ..Log::default()
+    })
+    .await;
+    let flags = MediaControlFlags::PLAY | MediaControlFlags::PAUSE | MediaControlFlags::VOLUME;
+    assert_eq!(client.media_controls(), Some(flags));
+    {
+        let l = log.lock().unwrap();
+        assert_eq!(l.media_events_after_fetch, []);
+        assert_eq!(l.release_after_media_fetch, None);
+    }
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// In the status form each of the 12 commands goes as `MediaControlCommand`
+/// with its code, `SkipBy` with its seconds and `SetVolume` with its
+/// volume. No `_mcc` is sent.
+#[tokio::test]
+async fn each_command_uses_the_status_form() {
+    use companion::MediaControl as M;
+
+    let (client, log) = connect().await;
+    let commands = [
+        M::Play,
+        M::Pause,
+        M::NextTrack,
+        M::PreviousTrack,
+        M::GetVolume,
+        M::SetVolume(0.5),
+        M::SkipBy(10.0),
+        M::FastForwardBegin,
+        M::FastForwardEnd,
+        M::RewindBegin,
+        M::RewindEnd,
+        M::GetCaptionSettings,
+    ];
+    for command in commands {
+        client.media(command).await.unwrap();
+    }
+    // The device logs the commands 5 and 6 on their own.
+    let codes = [1, 2, 3, 4, 7, 8, 9, 10, 11, 12];
+    assert_eq!(media_commands(&log), codes.map(|c| (c, MediaForm::Status)));
+    {
+        let l = log.lock().unwrap();
+        assert_eq!(l.volume_reads, [MediaForm::Status]);
+        // Read from `MessageKeyVolume` and `MessageKeySkipSeconds`.
+        assert_eq!(l.volume, Some(0.5));
+        assert_eq!(l.skip, Some(10.0));
+    }
+    assert_eq!(count_of(&log, "MediaControlCommand"), commands.len());
+    // Limited to 1.0 on the wire.
+    client.media(M::SetVolume(2.0)).await.unwrap();
+    assert_eq!(log.lock().unwrap().volume, Some(1.0));
+    client.media(M::SkipBy(-10.0)).await.unwrap();
+    assert_eq!(log.lock().unwrap().skip, Some(-10.0));
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(count_of(&log, "_mcc"), 0);
+}
+
+/// `volume` and `set_volume` use the form of the connection:
+/// `MediaControlCommand` with `MessageKeyVolume`, or `_mcc` with `_vol`.
+#[tokio::test]
+async fn volume_calls_use_the_form_of_the_connection() {
+    for form in [MediaForm::Status, MediaForm::Legacy] {
+        let (client, log) = connect_in(form).await;
+        log.lock().unwrap().reply_volume = Some(0.5);
+        assert_eq!(client.volume().await.unwrap(), 0.5, "{form:?}");
+        client.set_volume(0.4).await.unwrap();
+        client.close().await.unwrap();
+        log.assert_closes(1).await;
+        {
+            let l = log.lock().unwrap();
+            assert_eq!(l.volume_reads, [form]);
+            // The device reads the volume from the key of the form.
+            assert_eq!(l.volume, Some(f64::from(0.4_f32)), "{form:?}");
+        }
+        let (used, other) = match form {
+            MediaForm::Status => ("MediaControlCommand", "_mcc"),
+            MediaForm::Legacy => ("_mcc", "MediaControlCommand"),
+        };
+        assert_eq!(count_of(&log, used), 2, "{form:?}");
+        assert_eq!(count_of(&log, other), 0, "{form:?}");
+    }
+}
+
+/// A `MediaControlCommand` that the device answers with an error returns
+/// that error. It is not sent again as `_mcc`.
+#[tokio::test]
+async fn failed_status_command_has_no_fallback() {
+    let (client, log) = connect().await;
+    log.lock().unwrap().media_command = MediaCommandAnswer::Error;
+    let err = client
+        .media(companion::MediaControl::Play)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Companion(ratv_companion::Error::Device { code: -6705, .. })
+        ),
+        "{err}"
+    );
+    let err = client.volume().await.unwrap_err();
+    assert!(matches!(err, Error::Companion(_)), "{err}");
+    log.lock().unwrap().media_command = MediaCommandAnswer::Accept;
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(media_commands(&log), [(1, MediaForm::Status)]);
+    assert_eq!(count_of(&log, "MediaControlCommand"), 2);
+    assert_eq!(count_of(&log, "_mcc"), 0);
+}
+
+/// A `MediaControlCommand` without an answer fails with `NoAnswer` and
+/// counts as a silent timeout, as a `_mcc` does: with one allowed, the
+/// connection closes. It is not sent again as `_mcc`.
+#[tokio::test]
+async fn status_command_without_answer_has_no_fallback() {
+    let (creds, controller) = pair().await;
+    let log = Fake::default();
+    let (client_io, device_io) = tokio::io::duplex(8192);
+    tokio::spawn(device_session(device_io, controller, log.clone()));
+    let mut opts = ClientOptions::default();
+    // Short, so the command without an answer ends soon.
+    opts.timeout = Duration::from_millis(100);
+    opts.connect_timeout = Some(WAIT_LIMIT);
+    opts.max_silent_timeouts = 1;
+    let client = companion::Client::connect_stream(client_io, &creds, &opts)
+        .await
+        .unwrap();
+    log.lock().unwrap().media_command = MediaCommandAnswer::Silent;
+    let err = client
+        .media(companion::MediaControl::Pause)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::NoAnswer("MediaControlCommand")),
+        "{err}"
+    );
+    let reason = tokio::time::timeout(WAIT_LIMIT, client.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason.as_deref(), Some(Error::NoAnswer("requests"))),
+        "{reason:?}"
+    );
+    log.assert_closes(1).await;
+    assert_eq!(media_commands(&log), [(2, MediaForm::Status)]);
+    assert_eq!(count_of(&log, "_mcc"), 0);
+}
+
+/// A `SkipBy` value that is not finite and a `SetVolume` value of NaN fail
+/// with `InvalidArgument` and send nothing, in both forms.
+#[tokio::test]
+async fn invalid_media_values_send_nothing() {
+    use companion::MediaControl::{SetVolume, SkipBy};
+
+    for form in [MediaForm::Status, MediaForm::Legacy] {
+        let (client, log) = connect_in(form).await;
+        settle(&client).await;
+        let before = log.lock().unwrap().seen.messages.len();
+        for (command, argument) in [
+            (SkipBy(f64::NAN), Argument::Seconds),
+            (SkipBy(f64::INFINITY), Argument::Seconds),
+            (SetVolume(f64::NAN), Argument::Volume),
+        ] {
+            let err = client.media(command).await.unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument(a) if a == argument),
+                "{form:?}: {err}"
+            );
+        }
+        let err = client.set_volume(f32::NAN).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(Argument::Volume)),
+            "{form:?}: {err}"
+        );
+        settle(&client).await;
+        {
+            let l = log.lock().unwrap();
+            // Only the request of the second `settle`.
+            assert_eq!(l.seen.messages.len(), before + 1, "{form:?}");
+            assert_eq!((l.skip, l.volume), (None, None), "{form:?}");
+        }
+        client.close().await.unwrap();
+        log.assert_closes(1).await;
+    }
+}
+
+/// A media control call after `close` fails with `Closed` and sends
+/// nothing, in both forms.
+#[tokio::test]
+async fn media_calls_after_close_send_nothing() {
+    for form in [MediaForm::Status, MediaForm::Legacy] {
+        let (client, log) = connect_in(form).await;
+        client.close().await.unwrap();
+        for err in [
+            client
+                .media(companion::MediaControl::Play)
+                .await
+                .unwrap_err(),
+            client.volume().await.unwrap_err(),
+            client.set_volume(0.5).await.unwrap_err(),
+        ] {
+            assert!(matches!(err, Error::Closed), "{form:?}: {err}");
+            assert!(err.is_not_sent());
+        }
+        log.assert_closes(1).await;
+        assert_eq!(count_of(&log, "MediaControlCommand"), 0, "{form:?}");
+        assert_eq!(count_of(&log, "_mcc"), 0, "{form:?}");
+    }
+}
+
+/// In the status form, the answer to the flags fetch of a refresh gives one
+/// `Event::MediaControl`, also when the flags did not change.
+#[tokio::test]
+async fn refresh_gives_an_event_for_the_same_flags() {
+    let (client, log) = connect_with(Log {
+        media_flags: Some(0x001),
+        ..Log::default()
+    })
+    .await;
+    let flags = MediaControlFlags::PLAY;
+    assert_eq!(client.media_controls(), Some(flags));
+    let mut events = client.events();
+    client.refresh().await.unwrap();
+    assert_eq!(client.media_controls(), Some(flags));
+    assert_eq!(next_event(&mut events), Event::MediaControl(flags));
+    assert_no_event(&mut events);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert!(!interest_names(&log, "_iMC"));
+}
+
+/// `refresh` does not wait for the answer to its flags fetch. An answer
+/// that comes after `refresh` returned sets the flags and gives one
+/// `Event::MediaControl`.
+#[tokio::test]
+async fn refresh_flags_answer_after_return_is_read() {
+    let (client, log) = connect().await;
+    let mut events = client.events();
+    {
+        let mut l = log.lock().unwrap();
+        l.media_fetch = MediaFetch::Late;
+        l.media_flags = Some(0x603);
+    }
+    client.refresh().await.unwrap();
+    assert_eq!(client.media_controls(), Some(MediaControlFlags(0x103)));
+    assert_no_event(&mut events);
+    log.lock().unwrap().release(Held::MediaFetch);
+    let event = tokio::time::timeout(WAIT_LIMIT, events.recv()).await;
+    let flags = MediaControlFlags(0x603);
+    assert_eq!(event.unwrap().unwrap(), Event::MediaControl(flags));
+    assert_eq!(client.media_controls(), Some(flags));
+    settle(&client).await;
+    assert_no_event(&mut events);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// A flags fetch of a refresh that gets no answer is no timeout: `refresh`
+/// returns `Ok`, and the connection stays open also with one allowed
+/// silent timeout.
+#[tokio::test]
+async fn refresh_flags_fetch_without_answer_is_no_timeout() {
+    let (client, log, _) = connect_with_step_limit(Log::default(), 1).await;
+    log.lock().unwrap().media_fetch = MediaFetch::Silent;
+    let mut events = client.events();
+    client.refresh().await.unwrap();
+    // Past the limit of a request.
+    tokio::time::sleep(WAIT_LIMIT * 2).await;
+    assert!(client.is_connected());
+    assert_eq!(client.media_controls(), Some(MediaControlFlags(0x103)));
+    assert_no_event(&mut events);
+    client.press(HidCommand::Select).await.unwrap();
+    {
+        let l = log.lock().unwrap();
+        assert_eq!(l.seen.media_fetches.len(), 2);
+        assert_eq!(l.now_playing_fetches, 2);
+    }
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// An error answer to the flags fetch of a refresh changes nothing: the
+/// flags and the form stay, and no event is sent.
+#[tokio::test]
+async fn refresh_flags_fetch_error_changes_nothing() {
+    let (client, log) = connect().await;
+    let mut events = client.events();
+    {
+        let mut l = log.lock().unwrap();
+        l.media_fetch = MediaFetch::Error;
+        l.media_flags = Some(0x603);
+    }
+    client.refresh().await.unwrap();
+    // Its answer comes after the error answer.
+    settle(&client).await;
+    assert_eq!(client.media_controls(), Some(MediaControlFlags(0x103)));
+    assert_no_event(&mut events);
+    client.media(companion::MediaControl::Play).await.unwrap();
+    assert_eq!(media_commands(&log), [(1, MediaForm::Status)]);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().seen.media_fetches.len(), 2);
+    assert_eq!(count_of(&log, "_mcc"), 0);
+    assert!(!interest_names(&log, "_iMC"));
+}
+
+/// Two refresh calls, and the device answers only the second flags fetch:
+/// one `Event::MediaControl`, with the flags of that answer.
+#[tokio::test]
+async fn second_refresh_answer_alone_gives_one_event() {
+    let (client, log) = connect().await;
+    let mut events = client.events();
+    {
+        let mut l = log.lock().unwrap();
+        l.silent_media_fetches = 1;
+        l.media_flags = Some(0x003);
+    }
+    client.refresh().await.unwrap();
+    assert_no_event(&mut events);
+    client.refresh().await.unwrap();
+    let flags = MediaControlFlags::PLAY | MediaControlFlags::PAUSE;
+    assert_eq!(client.media_controls(), Some(flags));
+    assert_eq!(next_event(&mut events), Event::MediaControl(flags));
+    assert_no_event(&mut events);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(log.lock().unwrap().seen.media_fetches.len(), 3);
+}
+
+/// Two refresh calls whose flags answers come later, the older one first:
+/// the answer to the older fetch is dropped, so the receivers get one
+/// `Event::MediaControl`, with the flags of the second answer.
+#[tokio::test]
+async fn older_refresh_flags_answer_is_dropped() {
+    let (client, log) = connect().await;
+    let mut events = client.events();
+    {
+        let mut l = log.lock().unwrap();
+        l.media_fetch = MediaFetch::Late;
+        // The flags of the first held answer.
+        l.media_flags = Some(0x001);
+    }
+    client.refresh().await.unwrap();
+    // The flags of the second held answer.
+    log.lock().unwrap().media_flags = Some(0x603);
+    client.refresh().await.unwrap();
+    assert_no_event(&mut events);
+    let held = |l: &Log| {
+        l.held
+            .iter()
+            .filter(|(_, h, _)| *h == Held::MediaFetch)
+            .count()
+    };
+    assert_eq!(held(&log.lock().unwrap()), 2);
+    log.lock().unwrap().release(Held::MediaFetch);
+    log.wait(|l| held(l) == 0).await;
+    // Its answer comes after the two held ones.
+    settle(&client).await;
+    let flags = MediaControlFlags(0x603);
+    assert_eq!(client.media_controls(), Some(flags));
+    assert_eq!(next_event(&mut events), Event::MediaControl(flags));
+    assert_no_event(&mut events);
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+}
+
+/// With a full outbox, `refresh` fails with `QueueFull` in both forms and
+/// sends neither its flags request nor a fetch.
+#[tokio::test]
+async fn refresh_with_full_outbox_sends_nothing() {
+    for form in [MediaForm::Status, MediaForm::Legacy] {
+        let mut opts = options();
+        opts.max_silent_timeouts = 0;
+        let log = Fake::new(log_in(form));
+        let (client, log, blocked) = connect_gated_options(log, opts).await;
+        let mut events = client.events();
+        wait_for_flags(&client, &mut events).await;
+        settle(&client).await;
+        let before = labels(&log).len();
+        block_writes(&client, &blocked).await;
+        fill_outbox(&client).await;
+        let err = client.refresh().await.unwrap_err();
+        assert!(matches!(err, Error::QueueFull), "{form:?}: {err}");
+        assert!(err.is_not_sent());
+        unblock_writes(&blocked);
+        settle_full(&client).await;
+        // Only what filled the outbox, and the volume read of
+        // `settle_full`.
+        let command = match form {
+            MediaForm::Status => "MediaControlCommand",
+            MediaForm::Legacy => "_mcc",
+        };
+        let sent = labels(&log)[before..].to_vec();
+        assert_eq!(sent.last().map(String::as_str), Some(command), "{form:?}");
+        assert!(
+            sent.iter()
+                .all(|l| l == "silent" || l == "filler" || l == command),
+            "{form:?}: {sent:?}"
+        );
+        assert_eq!(log.lock().unwrap().now_playing_fetches, 1, "{form:?}");
+        // The next refresh works.
+        client.refresh().await.unwrap();
+        assert_eq!(log.lock().unwrap().now_playing_fetches, 2, "{form:?}");
+        client.close().await.unwrap();
+        log.assert_closes(1).await;
+    }
+}
+
+/// In the legacy form, `close` removes `_iMC` right after
+/// `MediaControlStatus`: eight removals, each with one name.
+#[tokio::test]
+async fn close_in_the_legacy_form_removes_imc() {
+    let (client, log) = connect_in(MediaForm::Legacy).await;
+    client.close().await.unwrap();
+    log.assert_closes(1).await;
+    assert_eq!(close_labels(&log), legacy_close());
+    let l = log.lock().unwrap();
+    let removals = l.seen.messages.iter().filter(|m| m.deregister.is_some());
+    let removals: Vec<_> = removals.collect();
+    assert_eq!(removals.len(), 8);
+    for m in removals {
+        assert_eq!(m.register, None, "{m:?}");
+        assert_eq!(m.deregister.as_ref().map(Vec::len), Some(1), "{m:?}");
+    }
+}
+
+/// A connect that fails at `_systemInfo` after the session started closes
+/// in the legacy form when the fetch got an error answer, a held answer or
+/// no answer: the close removes `MediaControlStatus` and then `_iMC`.
+#[tokio::test]
+async fn failed_connect_in_the_legacy_form_removes_imc() {
+    for fetch in [MediaFetch::Refuse, MediaFetch::Late, MediaFetch::Silent] {
+        let (creds, controller) = pair().await;
+        let log = Fake::new(Log {
+            fail_system_info: true,
+            media_fetch: fetch,
+            ..Log::default()
+        });
+        let (client_io, device_io) = tokio::io::duplex(8192);
+        tokio::spawn(device_session(device_io, controller, log.clone()));
+        // Without an answer to the fetch, the connect ends at its step
+        // limit.
+        pause_clock();
+        let opts = step_options();
+        let connect = companion::Client::connect_stream(client_io, &creds, &opts);
+        let err = tokio::time::timeout(WAIT_LIMIT, connect)
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err,
+                Error::Companion(ratv_companion::Error::Device { code: 58_822, .. })
+            ),
+            "{fetch:?}: {err}"
+        );
+        log.assert_closes(1).await;
+        assert_eq!(close_labels(&log), legacy_close(), "{fetch:?}");
+        let labels = labels(&log);
+        let registrations = labels.iter().filter(|l| *l == "_interest +_iMC");
+        assert_eq!(registrations.count(), 1, "{fetch:?}");
+        tokio::time::resume();
+    }
+}
+
+/// A connect future that is dropped while the device holds the answers to
+/// the fetch and to `TVRCSessionStart` has no media control form: the
+/// close removes `MediaControlStatus` and not `_iMC`.
+#[tokio::test]
+async fn dropped_connect_without_a_form_removes_no_imc() {
+    let (connect, log) = waiting_connect(Log {
+        media_fetch: MediaFetch::Late,
+        tv_remote_start: Answer::Held,
+        ..Log::default()
+    })
+    .await;
+    drop(connect);
+    log.assert_closes(1).await;
+    let close = close_before_text();
+    assert!(close.contains(&"_interest -MediaControlStatus"));
+    assert_eq!(
+        labels(&log),
+        [&START[..QUEUED_AT_ONCE], close.as_slice()].concat()
+    );
+    assert!(!interest_names(&log, "_iMC"));
 }
 
 #[tokio::test]
@@ -5122,7 +6145,7 @@ async fn media_control_event_updates_state() {
         event.unwrap().unwrap(),
         Event::MediaControl(MediaControlFlags(0))
     );
-    // `MediaControlStatus` sends no event.
+    // In the status form, `_iMC` sends no event.
     assert!(matches!(
         events.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
@@ -5372,29 +6395,33 @@ async fn siri_endpoint_then_closed() {
 }
 
 /// Device volumes outside 0.0 to 1.0 are limited; a value too large for f32
-/// is an error.
+/// is an error. The same in both media control forms: for the volume in
+/// `MessageKeyVolume` and for the one in `_vol`.
 #[tokio::test]
 async fn volume_limited() {
-    let (client, log) = connect().await;
-    for (device, expected) in [(1.5, 1.0), (-0.2, 0.0), (-0.0, 0.0)] {
-        log.lock().unwrap().reply_volume = Some(device);
-        let volume = client.volume().await.unwrap();
-        assert_eq!(volume, expected);
-        // Never -0.0.
-        assert!(volume.is_sign_positive());
+    for form in [MediaForm::Status, MediaForm::Legacy] {
+        let (client, log) = connect_in(form).await;
+        for (device, expected) in [(1.5, 1.0), (-0.2, 0.0), (-0.0, 0.0)] {
+            log.lock().unwrap().reply_volume = Some(device);
+            let volume = client.volume().await.unwrap();
+            assert_eq!(volume, expected, "{form:?}");
+            // Never -0.0.
+            assert!(volume.is_sign_positive());
+        }
+        // Finite, but too large for f32.
+        log.lock().unwrap().reply_volume = Some(1e300);
+        let err = client.volume().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Companion(ratv_companion::Error::InvalidField("_vol"))
+            ),
+            "{form:?}: {err}"
+        );
+        assert_eq!(log.lock().unwrap().volume_reads, [form; 4]);
+        drop(client);
+        log.assert_closes(1).await;
     }
-    // Finite, but too large for f32.
-    log.lock().unwrap().reply_volume = Some(1e300);
-    let err = client.volume().await.unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::Companion(ratv_companion::Error::InvalidField("_vol"))
-        ),
-        "{err}"
-    );
-    drop(client);
-    log.assert_closes(1).await;
 }
 
 /// After a Menu press ended the session, sending and `finish` are not errors,
@@ -7061,10 +8088,10 @@ async fn apple_tv_from_companion_client() {
     assert_eq!(np.borrow().state, Some(ratv::mrp::PlaybackState::Playing));
     // Without an MRP client, only Companion is asked.
     let fetches = log.lock().unwrap().now_playing_fetches;
-    assert_eq!(log.lock().unwrap().interests, 9);
+    assert_eq!(log.lock().unwrap().seen.media_fetches.len(), 1);
     log.lock().unwrap().paused = true;
     tv.refresh().await.unwrap();
-    assert_eq!(log.lock().unwrap().interests, 10);
+    assert_eq!(log.lock().unwrap().seen.media_fetches.len(), 2);
     assert_eq!(log.lock().unwrap().now_playing_fetches, fetches + 1);
     // The merged value gets the answer shortly after.
     let paused = np.wait_for(|n| n.state == Some(ratv::mrp::PlaybackState::Paused));
@@ -8562,7 +9589,7 @@ async fn dropped_connect_sends_the_close_messages_of_its_state() {
                 tv_remote_start: Answer::Held,
                 ..Log::default()
             },
-            &START[..13],
+            &START[..QUEUED_AT_ONCE],
             close_before_text(),
         ),
         // The `_tiStart` waits: the text session is not started.
@@ -8604,7 +9631,7 @@ async fn dropped_connect_after_the_task_read_the_session_answer_stops_the_sessio
         ..Log::default()
     })
     .await;
-    assert_eq!(labels(&log), START[..13]);
+    assert_eq!(labels(&log), START[..QUEUED_AT_ONCE]);
     log.lock().unwrap().release(Held::Session);
     // The clock moves only when all tasks wait, so the task has read the
     // answer. The connect future is not polled.
@@ -8612,7 +9639,10 @@ async fn dropped_connect_after_the_task_read_the_session_answer_stops_the_sessio
     drop(connect);
     log.assert_closes(1).await;
     let close = close_before_text();
-    assert_eq!(labels(&log), [&START[..13], close.as_slice()].concat());
+    assert_eq!(
+        labels(&log),
+        [&START[..QUEUED_AT_ONCE], close.as_slice()].concat()
+    );
 }
 
 /// A `_sessionStart` answer without a `_sid` fails the connect, and the

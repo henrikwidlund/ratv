@@ -15,13 +15,16 @@ The iPhone side comes from a code read of iOS 27.3.1 (iPhone17,3, build 24C101: 
 Rapport). The device side comes from a code read of tvOS 27.3.1 (AppleTV18,1, build 24K330:
 rapportd, tvremoted). No capture of an iPhone exists. A probe on a real Apple TV with tvOS 27.3
 on 2026-12-24 sent `FetchMediaControlStatus` and `MediaControlCommand` 1, 2 and 5 as extra
-messages on connections of the library of today, and logged the answers and events.
+messages on connections of the library of today, and logged the answers and events. The device
+check of this change ran on the same device on 2026-12-26, with the code of this change
+("Device check" below).
 
 Each row of the table below has an evidence level:
 
 - `code`: read in the iOS code.
 - `capture`: seen in a message log of a real Apple TV.
 - `device (tvOS 27.3, 2026-12-24)`: seen in the probe.
+- `device (tvOS 27.3, 2026-12-26)`: seen in the device check.
 - `assumed`: not read. The row says what is assumed.
 
 Media control uses the names of the status form without a feature flag. That differs from keys,
@@ -29,50 +32,54 @@ touch and text input, where release iOS still uses the legacy names.
 
 ### Current State Analysis
 
-Measured against commit `3be1bcb`. Short names: `message.rs` is
+Measured against commit `5f2705f`. Short names: `message.rs` is
 `crates/ratv-companion/src/message.rs`, `client.rs` is `crates/ratv/src/companion/client.rs`,
 `apple_tv.rs` is `crates/ratv/src/apple_tv.rs`, `companion_device.rs` is
-`crates/ratv/tests/support/companion_device.rs`. The changes that are implemented before this
-one move these lines; verify each reference again before the work starts.
+`crates/ratv/tests/support/companion_device.rs`.
 
 Counts today:
 
-- The connect sends 10 start messages in one `tokio::join!` (`client.rs:547`). One of them is
-  an `_interest` event with 6 event names, `_iMC` among them (`client.rs:556`). It sends no
+- The connect queues 18 start messages, 9 requests and 9 `_interest` events, and waits for
+  the answers in one `tokio::join!` (`client.rs:1339`). One `_interest` event registers `_iMC`,
+  right after `TVRCSessionStart` (`client.rs:1317`). The connect sends no
   `FetchMediaControlStatus`, and it does not register `MediaControlStatus`.
-- `MediaControl` has 12 commands with the codes 1 to 12 (`message.rs:344`, `message.rs:364`).
-  It has one wire form: the request `_mcc` with `_vol` or `_skpS` (`message.rs:382`).
-- 3 calls of `companion::Client` send a media control request: `media` (`client.rs:1253`),
-  `volume` (`client.rs:1273`) and `set_volume` (`client.rs:1289`, through `media`).
+- The close removes 7 registrations: the 4 of `DEREGISTERED`, with `_iMC` last
+  (`client.rs:78`), and the 3 text events (`client.rs:579`).
+- `MediaControl` has 12 commands with the codes 1 to 12 (`message.rs:391`, `message.rs:411`).
+  It has one wire form: the request `_mcc` with `_vol` or `_skpS` (`message.rs:429`).
+- 3 calls of `companion::Client` send a media control request: `media` (`client.rs:2506`),
+  `volume` (`client.rs:2526`) and `set_volume` (`client.rs:2542`, through `media`).
 - The flags have one source: `Event::parse` reads `_mcF` of an `_iMC` event
-  (`message.rs:1029`), and `dispatch` stores them and sends `Event::MediaControl`
-  (`client.rs:1991`). A `MediaControlStatus` event is dropped without a log line
-  (`client.rs:1997`, `message.rs:695`).
-- `refresh` registers `_iMC` again to make the device send the flags (`client.rs:1364`), and
+  (`message.rs:1107`), and `dispatch` stores them and sends `Event::MediaControl`
+  (`client.rs:3353`). A `MediaControlStatus` event is dropped without a log line
+  (`client.rs:3364`, `message.rs:742`).
+- `refresh` registers `_iMC` again to make the device send the flags (`client.rs:2616`), and
   does not wait for them.
-- The fake device answers `_mcc` (`companion_device.rs:677`, `companion_device.rs:1028`) and
-  answers each `_interest` with an `_iMC` event (`companion_device.rs:866`). It fails a test
-  with "unexpected request" for a request that it does not know (`companion_device.rs:846`),
-  so it does not know `FetchMediaControlStatus` or `MediaControlCommand`.
-- The allocation test `dispatch_allocations` measures one `_iMC` event (`client.rs:2342`).
+- The fake device answers `_mcc` (`companion_device.rs:1461`, `companion_device.rs:2029`) and
+  answers an `_interest` event that registers `_iMC` with an `_iMC` event
+  (`companion_device.rs:1866`). It fails a test with "unexpected request" for a request that
+  it does not know (`companion_device.rs:1690`), so it does not know `FetchMediaControlStatus`
+  or `MediaControlCommand`.
+- The allocation test `dispatch_allocations` measures one `_iMC` event (`client.rs:3711`).
 - The fuzz target `companion` calls `Event::parse` and `volume_response`
-  (`fuzz/fuzz_targets/companion.rs:91`).
+  (`fuzz/fuzz_targets/companion.rs:92`).
 
 ### The differences
 
-| # | iPhone | ratv at `3be1bcb` | Evidence | This change |
+| # | iPhone | ratv at `5f2705f` | Evidence | This change |
 |---|--------|-------------------|----------|-------------|
-| 1 | At start: registers `MediaControlStatus`, sends the request `FetchMediaControlStatus`, and reads the flags from its answer | registers `_iMC`; no fetch (`client.rs:556`) | code; device (tvOS 27.3, 2026-12-24): the fetch with empty content is answered without an error, with the content `MediaControlFlags` as an integer and no other key | sent (D1) |
+| 1 | At start: registers `MediaControlStatus`, sends the request `FetchMediaControlStatus`, and reads the flags from its answer | registers `_iMC`; no fetch (`client.rs:1317`) | code; device (tvOS 27.3, 2026-12-24): the fetch with empty content is answered without an error, with the content `MediaControlFlags` as an integer and no other key; device (tvOS 27.3, 2026-12-26): the library connects in the status form, and `media_controls` has the flags when `connect` returns | sent (D1) |
 | 2 | When the fetch fails: logs that the device does not support it, registers `_iMC` and uses the legacy session (`_mcc`) | always `_iMC` and `_mcc` | code | fallback (D1) |
-| 3 | Command: request `MediaControlCommand` with the keys `MediaControlCommand` (integer), `MessageKeySkipSeconds` (double), `MessageKeyVolume` (double). Legacy: `_mcc`, `_skpS`, `_vol` | `_mcc` with `_skpS` or `_vol` (`message.rs:382`) | code; device (tvOS 27.3, 2026-12-24): commands 1 and 2 work (play, pause) and are answered with an empty content; assumed: the iPhone sends the doubles as 64-bit floats, as ratv does; commands 6 and 7 were not probed | status form first (D2) |
-| 4 | Command numbers 1 to 12 are the same in both forms | 1 to 12 (`message.rs:364`) | code | no change |
-| 5 | Flags: `MediaControlStatus` with the key `MediaControlFlags`, or `_iMC` with `_mcF`. The bits have the same meaning | `_iMC` with `_mcF` (`message.rs:1029`); a device with tvOS 27.2.1 sends `MediaControlStatus` with each `_iMC` | code; capture for the event; device (tvOS 27.3, 2026-12-24): the event content is `MediaControlFlags` as an integer, with the same value as the `_mcF` of the `_iMC` event that comes just before it (about 10 to 30 ms), also on a connection that did not register `MediaControlStatus`; the probe saw it only on connections that registered `_iMC`; no `MediaControlStatus` event comes right after its registration | read from the form in use (D3) |
-| 6 | The volume commands 5 and 6 exist in the code, with the answer key `MessageKeyVolume` or `_vol`. The iPhone remote never calls them | `volume` sends 5 and reads `_vol`; `set_volume` sends 6 (`client.rs:1273`, `client.rs:1289`) | code; device (tvOS 27.3, 2026-12-24): command 5 is answered with `MessageKeyVolume` as a 32-bit float (0.5) | kept; they follow the form (D2) |
+| 3 | Command: request `MediaControlCommand` with the keys `MediaControlCommand` (integer), `MessageKeySkipSeconds` (double), `MessageKeyVolume` (double). Legacy: `_mcc`, `_skpS`, `_vol` | `_mcc` with `_skpS` or `_vol` (`message.rs:429`) | code; device (tvOS 27.3, 2026-12-24): commands 1 and 2 work (play, pause) and are answered with an empty content; device (tvOS 27.3, 2026-12-26): commands 1 to 4 and 7 to 11 have their effect, and command 12 is answered; commands 3 and 4 were tested in the Music app, because the TV app does not set their flags and ignores them in both forms; the 64-bit floats that ratv sends work for commands 6 and 7; assumed: the iPhone sends the doubles as 64-bit floats | status form first (D2) |
+| 4 | Command numbers 1 to 12 are the same in both forms | 1 to 12 (`message.rs:411`) | code | no change |
+| 5 | Flags: `MediaControlStatus` with the key `MediaControlFlags`, or `_iMC` with `_mcF`. The bits have the same meaning | `_iMC` with `_mcF` (`message.rs:1107`); a device with tvOS 27.2.1 sends `MediaControlStatus` with each `_iMC` | code; capture for the event; device (tvOS 27.3, 2026-12-24): the event content is `MediaControlFlags` as an integer, with the same value as the `_mcF` of the `_iMC` event that comes just before it (about 10 to 30 ms), also on a connection that did not register `MediaControlStatus`; the probe saw it only on connections that registered `_iMC`; no `MediaControlStatus` event comes right after its registration; device (tvOS 27.3, 2026-12-26): on a connection without the `_iMC` registration the event comes with each change of the flags, one event per change | read from the form in use (D3) |
+| 6 | The volume commands 5 and 6 exist in the code, with the answer key `MessageKeyVolume` or `_vol`. The iPhone remote never calls them | `volume` sends 5 and reads `_vol`; `set_volume` sends 6 (`client.rs:2526`, `client.rs:2542`) | code; device (tvOS 27.3, 2026-12-24): command 5 is answered with `MessageKeyVolume` as a 32-bit float (0.5); device (tvOS 27.3, 2026-12-26): after command 6, command 5 answers the set value, in both forms; the output was a receiver with relative volume only, and the sound volume did not change in either form | kept; they follow the form (D2) |
 | 7 | Command 13 and the caption setting (`MediaCaptionSetting`, `_mcs`); the request `ToggleCaptions` | not sent | code | not in this change (non-goal) |
 
 A device with tvOS 27.3 answers `FetchMediaControlStatus` within a few milliseconds (device,
-2026-12-24). Not known: whether older tvOS versions answer it. The device check runs the oldest
-tvOS at hand ("Device check" below). The same probe shows that tvOS 27.3 answers a request
+2026-12-24). Not known: whether older tvOS versions answer it. No older tvOS was at hand for the
+device check, so no device ran the legacy form; the tests against the fake device cover it
+("Device check" below). The same probe shows that tvOS 27.3 answers a request
 without a handler at once with an error (code 58822, domain `RPErrorDomain`).
 
 Not read: whether the registration of `MediaControlStatus` carries options on the wire. The
@@ -106,38 +113,34 @@ one starts. This change builds on `companion-session-as-iphone-remote` (the firs
 which owns the order of all start messages, the form of the `_interest` messages (one message
 per event name), the set of registered events and the close sequence.
 
-What `companion-session-as-iphone-remote` leaves for this change, as its plan says at the time
-of writing, and what this change does with it:
+What `companion-session-as-iphone-remote` left for this change, and what this change does with
+it:
 
 | Point | After `companion-session-as-iphone-remote` | This change |
 |-------|--------------------------------------------|-------------|
 | The media control registration at connect | `_iMC`, in its own `_interest` event, right after `TVRCSessionStart`: the place where the iPhone registers its media control event | `MediaControlStatus` takes that place. `_iMC` is registered only in the legacy form, when the form is set (D1) |
 | `FetchMediaControlStatus` | not sent | Sent right after the `MediaControlStatus` registration (D1) |
-| The removal of the registrations at close | `SupportedActions`, `NowPlayingInfo`, `SiriStatus`, `_iMC`, one `_interest` event each | `MediaControlStatus` takes the place of `_iMC`. `_iMC` follows it when the form is the legacy form (D1) |
+| The removal of the registrations at close | `SupportedActions`, `NowPlayingInfo`, `SiriStatus`, `_iMC`, then the three text events, one `_interest` event each | `MediaControlStatus` takes the place of `_iMC`. `_iMC` follows it when the form is the legacy form (D1) |
 | Which start steps are required | Each event registration of the connect must be queued | The `MediaControlStatus` registration is one of them. The `_iMC` registration of the legacy form is optional (D1) |
 
-Task 1.2 checks these points against the source before the work starts.
+These points were checked against the source at commit `5f2705f`.
 
-Requirements of the living specs that an earlier change of the series also modifies. The deltas
-of this change are written against the living specs at commit `3be1bcb`, plus only the media
-control part. Task 1.1 writes them again on the living specs as they are then:
+The spec deltas of this change are written on the living specs at commit `5f2705f`: each
+MODIFIED block is the living text with every living scenario, plus only the media control part.
 
-| Capability | Requirement (title at `3be1bcb`) | Also modified by | Part of this change |
-|------------|----------------------------------|------------------|---------------------|
-| `companion-connection` | Connect runs pair verify and then the start requests | `companion-session-as-iphone-remote` (new order; it moves the list of messages into the new requirement "The start messages follow the order of the iPhone remote"); `text-input-as-iphone-remote` (it names the text event registrations as a third place of the start messages) | `FetchMediaControlStatus` is a start message, after the `MediaControlStatus` registration. The delta shortens "at once, without waiting between them" to "at once" for the length limit; task 1.1 puts the words back if the list is still there |
-| `companion-connection` | Only three start steps are required | `companion-session-as-iphone-remote` (it renames the requirement to "Only some start steps are required" and takes the event registration out of the required list; that `connect` fails when a registration cannot be queued stays a code rule of its design D1) | The `_iMC` registration of the legacy form is optional |
-| `connection-lifecycle` | A Companion connect that fails at a start request closes in the background | `companion-session-as-iphone-remote` (its scenario "A Companion start request fails after the session started" lists the close messages); `text-input-as-iphone-remote` (the same scenario also removes the three text event registrations) | The media control removals of that close follow the form, which is set when `connect` fails (D1, "Close"); task 1.1 (f) |
-| `logging-and-privacy` | Some ignored Companion data is logged only at trace | none expected | The event of the form that is not in use |
-| `apple-tv-handle` | Companion refresh checks the connection only with a fetch the device answers; Companion refresh returns with the now playing answer | none expected | The flags request of each form |
+| Capability | Requirement | Part of this change |
+|------------|-------------|---------------------|
+| `companion-connection` | Only some start steps are required | The `_iMC` registration of the legacy form is optional; `FetchMediaControlStatus` is an optional start request |
+| `companion-connection` | The start messages follow the order of the iPhone remote | The `MediaControlStatus` registration and then `FetchMediaControlStatus` are in the place of the `_iMC` registration |
+| `companion-connection` | Each event registration is its own message | `MediaControlStatus` is in the place of `_iMC` in the list of the connect |
+| `companion-connection` | The registrations are removed in the order of the iPhone remote | `MediaControlStatus` is in the place of `_iMC`; `_iMC` follows it in the legacy form |
+| `connection-lifecycle` | A Companion connect that fails at a start request closes in the background | The media control removals of that close follow the form, which is set when `connect` fails (D1, "Close") |
+| `logging-and-privacy` | Some ignored Companion data is logged only at trace | The event of the form that is not in use |
+| `apple-tv-handle` | Companion refresh checks the connection only with a fetch the device answers; Companion refresh returns with the now playing answer | The flags request of each form |
 
-Two ADDED requirements of this change in `companion-connection` build on behavior that
-`companion-session-as-iphone-remote` adds: "The media control registrations follow the form"
-(one `_interest` message per name) and "Close removes the media control registrations" (the
-close removes registrations). That change adds requirements that name the `_iMC` registration
-and its removal; their titles are "The start messages follow the order
-of the iPhone remote", "Each event registration is its own message" and "The registrations are
-removed in the order of the iPhone remote". Task 1.1 adds MODIFIED deltas for the ones that are
-in the living specs then, so no living requirement says that `_iMC` is always registered.
+One ADDED requirement of `companion-connection`, "_iMC is registered only in the legacy form",
+holds the rule and the counts of the legacy form, so no living requirement says that `_iMC` is
+always registered.
 
 Later changes do not change what this file says. `captions-toggle` adds command 13 and the
 caption setting on top of the two forms.
@@ -156,7 +159,7 @@ The connect registers `MediaControlStatus` and then sends the request `FetchMedi
 with an empty dictionary, after `TVRCSessionStart` and before the other `Fetch` requests. It is
 one of the start requests: it is sent without a wait for other answers, its time limit is the
 connect step limit, and its timeout does not count toward `max_silent_timeouts`, as for the
-other start requests (`client.rs:547`).
+other start requests (`client.rs:1339`).
 
 The result sets the media control form of the connection. The form is set one time and does not
 change later:
@@ -196,7 +199,7 @@ change later:
   the case is logged at `debug`. `media_controls` then stays `None` until a `refresh`
   registers `_iMC`. This rule and the rule for a fetch that cannot be queued are code rules
   without a test against the fake device: no test can fill the outbox during the connect,
-  because no caller has the client yet (`client.rs:63`, `client.rs:274`).
+  because no caller has the client yet (`client.rs:71`, `client.rs:864`).
 - **The registration of `MediaControlStatus` stays in the legacy form.** The iPhone registers
   it before the fetch and the code read shows no removal after the fallback.
 - **Close.** Where the close removes the event registrations, it removes `MediaControlStatus`
@@ -206,9 +209,9 @@ change later:
   connect waits for each start request or the connect step limit, so the fetch was answered or
   reached the limit by then. So the close after a connect that failed with the fetch not
   answered removes `MediaControlStatus` and `_iMC`. The form is not set only when the future
-  of `connect` was dropped. The code then removes no `_iMC`. This is a code rule without a
-  test: such a close has no session and sends no close message (`client.rs:580`,
-  `client.rs:114`).
+  of `connect` was dropped before the fetch was answered or reached the limit. `_iMC` was
+  then not registered, and the close removes no `_iMC`. When the session started, it still
+  removes `MediaControlStatus` (`client.rs:579`).
   Each removal is queued as the other removals of the close are. Assumed: the legacy media
   control session of the iPhone was not read, so its removal of `_iMC` is not shown by code.
 - **A new connection starts again.** The form belongs to one connection (ADR 0010). Nothing is
@@ -244,10 +247,10 @@ comes right after the answer could be handled before the answer and be ignored.
   sets the form decides, and the other side follows it: an answer that matches after the
   connect call set the legacy form stores no flags (step 2).
 - An answer whose id is not kept any more takes the path of today for a response without a
-  request: no effect, and one `debug` line or none (`client.rs:2014`).
+  request: no effect, and one `debug` line or none (`client.rs:3379`).
 
 Alternative: the connect call reads the answer after all start requests are done, as it does for
-the other fetches (`client.rs:582`). Rejected: a `MediaControlStatus` event between the answer
+the other fetches (`client.rs:1345`). Rejected: a `MediaControlStatus` event between the answer
 and that point would be ignored, and the older flags of the answer would then replace it.
 
 Alternative: send `_mcc` first and the status form never. Rejected by the maintainer
@@ -257,16 +260,16 @@ Alternative: send `_mcc` first and the status form never. Rejected by the mainta
 
 - `media`, `volume` and `set_volume` of `companion::Client` send `MediaControlCommand` in the
   status form and `_mcc` in the legacy form. `AppleTv` calls them as today
-  (`apple_tv.rs:1072`, `apple_tv.rs:1641`); the routing between MRP and Companion does not
+  (`apple_tv.rs:1101`, `apple_tv.rs:1715`); the routing between MRP and Companion does not
   change (ADR 0020).
 - `MediaControlCommand` has the key `MediaControlCommand` with the same numbers as `_mcc`,
   `MessageKeySkipSeconds` for `SkipBy` and `MessageKeyVolume` for `SetVolume`, both as 64-bit
-  floats, as `_skpS` and `_vol` today (`message.rs:387`). `GetCaptionSettings` (12) is sent in
+  floats, as `_skpS` and `_vol` today (`message.rs:432`). `GetCaptionSettings` (12) is sent in
   the form of the connection and its answer is dropped, as today.
 - The answer to `GetVolume` has `MessageKeyVolume`. `volume_response` reads `MessageKeyVolume`
   when the key is there, else `_vol`. It does not try `_vol` when `MessageKeyVolume` is there
   but is not a finite number. The error is `Error::InvalidField("_vol")` in every case, as
-  today (`message.rs:407`, `client.rs:1281`), so no caller sees a new value. A device with
+  today (`message.rs:450`, `client.rs:2534`), so no caller sees a new value. A device with
   tvOS 27.3 sends `MessageKeyVolume` as a 32-bit float (device, 2026-12-24). The OPACK reader
   gives both float sizes as one value (`crates/ratv-codec/src/opack.rs:700`), so the reader
   needs no extra case.
@@ -275,20 +278,20 @@ Alternative: send `_mcc` first and the status form never. Rejected by the mainta
 - **The volume commands stay.** The iPhone remote never sends 5 and 6. The maintainer decided
   that ratv keeps every message that only ratv sends.
 - A caller that sends `MediaControl` with its own `request` call still sends `_mcc`
-  (`client.rs:640`). The type keeps its wire form.
+  (`client.rs:1720`). The type keeps its wire form.
 
 Edge cases. Each follows what the call does today:
 
 | Case | Result | As today in |
 |------|--------|-------------|
-| `SkipBy` not finite, `SetVolume` NaN | `Error::InvalidArgument`, nothing sent, in both forms. The check comes before the form is read | `client.rs:1254` |
-| `SetVolume` out of range | limited to 0.0 to 1.0, -0.0 as 0.0, in both forms | `client.rs:1263` |
-| Call after close | `Error::Closed`, nothing sent | `client.rs:1034` |
-| Call on a handle without Companion | as today: MRP is used, or `Error::NotConnected` | `apple_tv.rs:935` |
-| The device does not answer a command | `Error::NoAnswer` after `timeout`; it counts toward `max_silent_timeouts` | `client.rs:694` |
-| Outbox full | `Error::QueueFull`, nothing sent | `client.rs:275` |
-| Two commands at the same time | each is its own request with its own answer | `client.rs:675` |
-| A command during the connect | not possible: the client is returned after the form is set | `client.rs:598` |
+| `SkipBy` not finite, `SetVolume` NaN | `Error::InvalidArgument`, nothing sent, in both forms. The check comes before the form is read | `client.rs:2507` |
+| `SetVolume` out of range | limited to 0.0 to 1.0, -0.0 as 0.0, in both forms | `client.rs:2516` |
+| Call after close | `Error::Closed`, nothing sent | `client.rs:2093` |
+| Call on a handle without Companion | as today: MRP is used, or `Error::NotConnected` | `apple_tv.rs:757` |
+| The device does not answer a command | `Error::NoAnswer` after `timeout`; it counts toward `max_silent_timeouts` | `client.rs:1758` |
+| Outbox full | `Error::QueueFull`, nothing sent | `client.rs:865` |
+| Two commands at the same time | each is its own request with its own answer | `client.rs:1740` |
+| A command during the connect | not possible: the client is returned after the form is set | `client.rs:1368` |
 
 ### D3. Flags come from the form in use only
 
@@ -298,15 +301,15 @@ Edge cases. Each follows what the call does today:
   the event.
 - `Event::parse` of `ratv-companion` reads `MediaControlStatus` as `Event::MediaControl`, with
   flags 0 when `MediaControlFlags` is missing, as it does for `_iMC` without `_mcF`
-  (`message.rs:1030`). The protocol crate does not choose between the forms; `ratv` does.
+  (`message.rs:1108`). The protocol crate does not choose between the forms; `ratv` does.
 - An answer to `FetchMediaControlStatus` with flags, at connect and in `refresh`, is handled as
   a flags event: it sets the kept flags and sends one `Event::MediaControl`. The flags are not
   compared with the kept ones first. This is the rule of today for `_iMC`: each `_iMC` event
-  gives one `Event::MediaControl`, also with the same flags (`client.rs:1991`).
+  gives one `Event::MediaControl`, also with the same flags (`client.rs:3353`).
 - An answer without an error and without `MediaControlFlags` changes no flags and sends no
   event. This differs from an event without flags (flags 0), because an answer with another
   layout than the one seen on the device must not clear the flags.
-- The flags value is read as today: an integer, cut to 32 bits (`message.rs:1031`).
+- The flags value is read as today: an integer, cut to 32 bits (`message.rs:1109`).
 - After a close, `media_controls` keeps its last value, as today.
 - The `device-services` requirement "Media control flags" loses the sentence "The device usually
   sends the flags during connect." It is true only for the status form: the fetch answer
@@ -314,23 +317,23 @@ Edge cases. Each follows what the call does today:
 
 ### D4. `refresh` asks in the form in use
 
-- Legacy form: the `_iMC` registration, as today (`client.rs:1364`).
+- Legacy form: the `_iMC` registration, as today (`client.rs:2616`).
 - Status form: `FetchMediaControlStatus`. `refresh` queues it and does not wait: the task reads
   the answer (D1) and sends the `Event::MediaControl`. So `refresh` gives one
   `Event::MediaControl` in both forms.
 - The rest of `refresh` does not change: the now playing fetch, or the power state fetch, or no
-  fetch, and `refresh_checks_connection` (`client.rs:1369`).
+  fetch, and `refresh_checks_connection` (`client.rs:2622`).
 
 Edge cases:
 
 | Case | Result | As today in |
 |------|--------|-------------|
-| The flags request cannot be queued (full outbox, closed) | `refresh` returns that error and sends no other fetch, in both forms | `client.rs:1368` |
+| The flags request cannot be queued (full outbox, closed) | `refresh` returns that error and sends no other fetch, in both forms | `client.rs:2621` |
 | The device does not answer the flags fetch | nothing. No call waits, so there is no timeout and no silent timeout. The flags stay | new |
 | The device answers the flags fetch with an error | one `debug` line. The flags and the form stay | new |
 | The device answers the flags fetch after `refresh` returned | the task reads it: flags stored, one `Event::MediaControl`, no `debug` line | new |
 | Two `refresh` calls at the same time, or a second one before the first answer | the kept id is replaced by the newer one. An answer to the older fetch is dropped as a response without a request | new |
-| `refresh` after close | `Error::Closed` | `client.rs:1034` |
+| `refresh` after close | `Error::Closed` | `client.rs:2093` |
 | The connection closes while a flags fetch waits | nothing to clean up: the kept id is one atomic value | new |
 
 ## Public API
@@ -368,7 +371,7 @@ values per change. `CHANGELOG.md` names it. `MediaControl` and `Interest` keep t
 the legacy form.
 
 The new message types are not re-exported in `ratv::companion`. The list there has no request
-struct such as `Interest` (`crates/ratv/src/companion/mod.rs:19`), and `ratv` needs no public
+struct such as `Interest` (`crates/ratv/src/companion/mod.rs:20`), and `ratv` needs no public
 name for them. A caller that sends them with an own `request` call takes them from
 `ratv_companion::message`. All values are typed (ADR 0040): the command is the existing enum,
 and the flags are `MediaControlFlags`.
@@ -378,8 +381,8 @@ and the flags are `MediaControlFlags`.
 - Connect: one more start request, `FetchMediaControlStatus`, with the connect step limit. In
   the legacy form one more `_interest` event. The connect does not take longer than the
   connect step limit, as today.
-- Close: in the legacy form one more `_interest` event than in the status form. It has the
-  limits of the other removals of the close.
+- Close: in the legacy form one more `_interest` event than in the status form (at most 12
+  close messages, 8 of them removals). It has the limits of the other removals of the close.
 - The `FetchMediaControlStatus` whose answer the task reads: at most one kept transaction id
   per connection, in one atomic value. A fetch of `refresh` replaces the one that still waits.
   No timer and no queue entry is kept for it.
@@ -390,7 +393,7 @@ and the flags are `MediaControlFlags`.
 ## Hot paths
 
 - The read of an event (`dispatch`): the check of the form is one atomic load before the event
-  is parsed. `dispatch_allocations` (`client.rs:2342`) stays and gets a `MediaControlStatus`
+  is parsed. `dispatch_allocations` (`client.rs:3711`) stays and gets a `MediaControlStatus`
   event in the status form: it must allocate no more than the `_iMC` event of today (the OPACK
   message), and the stored flags must change to a value that differs from the one before
   (ADR 0037). It also gets an event of the form that is not in use: no more allocations, and
@@ -404,12 +407,12 @@ Failure Mode Analysis (the connection, parsers, the public API, hot paths):
 
 - [The device does not answer `FetchMediaControlStatus` at all, so each connect waits for the
   connect step limit] → tvOS 27.3 answers the fetch within a few milliseconds, and it answers a
-  request without a handler with an error at once (device, 2026-12-24). The device check
-  measures the connect time on the oldest tvOS at hand. If a version is silent, the change is
-  not committed as it is ("Device check").
+  request without a handler with an error at once (device, 2026-12-24). In the device
+  check the connect took 39 to 104 ms (device, 2026-12-26). No older tvOS was at hand, so the
+  risk stays for older versions.
 - [A device answers `FetchMediaControlStatus` but ignores `MediaControlCommand`] → On tvOS 27.3
-  the commands 1, 2 and 5 work (device, 2026-12-24). The device check tests each command. If
-  one fails, the status form is not shipped ("Device check").
+  the commands 1, 2 and 5 work (device, 2026-12-24). In the device check each command had its effect
+  (device, 2026-12-26).
 - [Both `_iMC` and `MediaControlStatus` arrive and a caller gets two events] → A device with
   tvOS 27.3 sends both for each change, `MediaControlStatus` just after `_iMC` (device,
   2026-12-24). Only the form in use is read, and no flags event is read before the form is set
@@ -421,8 +424,8 @@ Failure Mode Analysis (the connection, parsers, the public API, hot paths):
   status form was set (D1); tests in tasks.md 4.2 for an answer before and after the limit.
 - [In the status form, with no `_iMC` registration, the device sends no `MediaControlStatus`
   event when the flags change] → The probe saw the event only next to `_iMC` on connections
-  that registered `_iMC`. Device check step 4 tests it. If no event comes, the status form is
-  not shipped.
+  that registered `_iMC`. In the device check the event came with each change, without the `_iMC`
+  registration (device, 2026-12-26).
 - [A device that answers the fetch stops sending `_iMC`, and an older ratv release is used next
   to this one] → No effect on this change: each connection has its own registrations.
 - [The legacy registration comes later than today, so the first flags come after `connect`
@@ -435,7 +438,8 @@ Failure Mode Analysis (the connection, parsers, the public API, hot paths):
 - [`Event::parse` gives two values per change to a caller of `ratv-companion`] →
   `CHANGELOG.md` names the behavior change. `ratv` reads one form only.
 - [A double goes over the wire with another size than the iPhone uses] → The size was not read.
-  The device check tests `SkipBy` and `SetVolume` with their effect.
+  In the device check `SkipBy` moved the position by 10 seconds, and the device answered the
+  volume that `SetVolume` set (device, 2026-12-26).
 - [The fake device differs from a real device] → It answers the fetch and the commands in the
   forms of this file, and its error answer has the form that the fake device uses for a
   request without a handler. Tests, fake devices and fuzz targets meet the same rules as

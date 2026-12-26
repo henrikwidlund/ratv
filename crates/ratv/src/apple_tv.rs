@@ -2070,7 +2070,10 @@ impl AppleTv {
     /// Media controls that the now playing app supports, see
     /// [`companion::Client::media_controls`]. Only Companion sends this.
     /// `None` without an open Companion connection or if the device did not
-    /// say.
+    /// say. On a device that uses the legacy media control form, the first
+    /// flags can come after the connect, as a
+    /// [`companion::Event::MediaControl`], so this can be `None` right after
+    /// the connect.
     #[must_use]
     pub fn media_controls(&self) -> Option<MediaControlFlags> {
         self.open_companion()?.media_controls()

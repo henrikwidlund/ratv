@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ratv_companion::message::{
     self, Account, App, AttentionState, ButtonState, Event, FetchAccounts, FetchApps,
-    FetchAttentionState, FetchSiriStatus, FetchSupportedActions, Hid, HidClick, HidCommand,
-    Interest, LaunchApp, MediaControl, MediaControlFlags, Message, MessageType, NoHandlerReply,
-    Outgoing, SessionStart, SessionStop, SiriStop, SwitchAccount, SystemInfo, TextInputStart,
-    TextInputStop, Touch, TouchPhase, TouchStart, TouchStop, TvRemoteSessionStart,
-    TvRemoteSessionStop, event,
+    FetchAttentionState, FetchMediaControlStatus, FetchSiriStatus, FetchSupportedActions, Hid,
+    HidClick, HidCommand, Interest, LaunchApp, MediaControl, MediaControlCommand,
+    MediaControlFlags, Message, MessageType, NoHandlerReply, Outgoing, SessionStart, SessionStop,
+    SiriStop, SwitchAccount, SystemInfo, TextInputStart, TextInputStop, Touch, TouchPhase,
+    TouchStart, TouchStop, TvRemoteSessionStart, TvRemoteSessionStop, event,
 };
 use ratv_companion::now_playing::{FetchNowPlaying, NowPlaying};
 use ratv_companion::text_input::{self, TextEdit, TextInputCommand, TextPayload};
@@ -62,7 +62,7 @@ const WAKE_AFTER_SLEEP: Duration = Duration::from_secs(6);
 /// end of `swipe` and of each stroke of `swipe_direction`, the releases
 /// from the drop guards of these and of `double_tap`, the Siri stop, the answer to
 /// `_siriEndpoint`, and the close messages of `close` and of the drop of the
-/// last clone (at most 11, three of them the `_interest` events that remove
+/// last clone (at most 12, three of them the `_interest` events that remove
 /// the registrations of [`TEXT_EVENTS`], see [`Inner::queue_stops`]).
 /// Releases sent with
 /// the public `button` and `touch`, also the ones `double_tap` sends, do
@@ -74,12 +74,13 @@ const MAX_OUTBOX: usize = 1 << 20;
 const STOP_WAIT: Duration = Duration::from_secs(2);
 /// Registrations that the close removes, in the order of the iPhone remote
 /// of iOS 27.3.1. It removes none for `TVSystemStatus`, and the library none
-/// for `SystemStatus`.
+/// for `SystemStatus`. In the legacy media control form the close removes
+/// `_iMC` right after these, see [`Inner::queue_stops`].
 const DEREGISTERED: [&str; 4] = [
     event::SUPPORTED_ACTIONS,
     event::NOW_PLAYING_INFO,
     event::SIRI_STATUS,
-    event::MEDIA_CONTROL,
+    event::MEDIA_CONTROL_STATUS,
 ];
 /// Text events that the connect registers right before its `_tiStart` and
 /// that the close removes after [`DEREGISTERED`], in this order, as the
@@ -568,14 +569,18 @@ impl Inner {
 
     /// Queues the close messages before `_sessionStop`, in the order of the
     /// iPhone remote of iOS 27.3.1: `TVRCSessionStop`, one `_interest` event
-    /// for each of [`DEREGISTERED`], one for each of [`TEXT_EVENTS`] when
+    /// for each of [`DEREGISTERED`], one for `_iMC` in the legacy media
+    /// control form, one for each of [`TEXT_EVENTS`] when
     /// the connect queued their registration, `_tiStop` when the text
     /// session is started, and `_touchStop` when the touch id is kept. With
     /// `wait`, returns the waits for the answers of the requests. Queues
     /// them once for a connection, and not without a session.
     ///
     /// All that decides the messages is read from `out`, under its lock,
-    /// so a close sees the kept state of the session whole.
+    /// so a close sees the kept state of the session whole. The media
+    /// control form is the exception: it is read from
+    /// [`Shared::media_form`], which is set before the `_iMC` registration
+    /// is queued. The form alone decides whether `_iMC` is removed.
     fn queue_stops(&self, out: &mut Outbox, wait: bool) -> [StopWait; 3] {
         if out.stop != Stop::None || !self.has_session(out) {
             return [None, None, None];
@@ -587,7 +592,12 @@ impl Inner {
         } else {
             &[]
         };
-        for name in DEREGISTERED.iter().chain(text_events) {
+        let legacy: &[&str] = if self.shared.media_form.load(Ordering::Relaxed) == FORM_LEGACY {
+            &[event::MEDIA_CONTROL]
+        } else {
+            &[]
+        };
+        for name in DEREGISTERED.iter().chain(legacy).chain(text_events) {
             let interest = Interest {
                 register: &[],
                 deregister: &[*name],
@@ -680,6 +690,14 @@ struct Shared {
     siri_enabled: AtomicU8,
     /// Last [`Event::MediaControl`] flags with [`MEDIA_KNOWN`] set, or 0 if unknown.
     media_controls: AtomicU64,
+    /// Media control form of the connection: [`FORM_UNSET`] until the
+    /// `FetchMediaControlStatus` of the connect is answered or reaches its
+    /// time limit, then [`FORM_STATUS`] or [`FORM_LEGACY`]. Set one time.
+    media_form: AtomicU8,
+    /// `_x` of the one `FetchMediaControlStatus` whose answer the background
+    /// task reads, see [`Shared::media_fetch_answered`]. 0 when none waits;
+    /// no request has the `_x` 0. A newer fetch replaces the id.
+    media_fetch: AtomicU32,
     /// [`STOP_OWED`] or [`STOP_OWED_PTT`] while a [`Siri`](super::Siri) has
     /// queued `_siriStart` and no side has taken the `_siriStop` for it, else
     /// [`STOP_NOT_OWED`]. Only the side that swaps it to [`STOP_NOT_OWED`]
@@ -771,6 +789,17 @@ const fn attention_from(code: u8) -> AttentionState {
 
 /// Bit in [`Shared::media_controls`] that marks the flags as known.
 const MEDIA_KNOWN: u64 = 1 << 32;
+
+/// Value of [`Shared::media_form`]: the form is not set. A flags event is
+/// ignored, and the close removes no `_iMC` registration.
+const FORM_UNSET: u8 = 0;
+/// Value of [`Shared::media_form`]: the status form. Commands go as
+/// `MediaControlCommand`, and the flags come from `MediaControlStatus`
+/// events and from the answers to `FetchMediaControlStatus`.
+const FORM_STATUS: u8 = 1;
+/// Value of [`Shared::media_form`]: the legacy form. Commands go as `_mcc`,
+/// and the flags come from `_iMC` events.
+const FORM_LEGACY: u8 = 2;
 
 #[derive(Default)]
 // Facts about the session for the close, not a state machine.
@@ -1074,6 +1103,71 @@ impl Shared {
         let _ = flag.compare_exchange(NO_ATTENTION, code, Ordering::Relaxed, Ordering::Relaxed);
     }
 
+    /// Sets the media control form to `form` if no form is set, and logs
+    /// it. Returns the form of the connection after the call.
+    fn set_media_form(&self, form: u8) -> u8 {
+        let set = self.media_form.compare_exchange(
+            FORM_UNSET,
+            form,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        match set {
+            Ok(_) => {
+                let name = if form == FORM_STATUS {
+                    "status"
+                } else {
+                    "legacy"
+                };
+                tracing::debug!(form = name, "media control form");
+                form
+            }
+            Err(set) => set,
+        }
+    }
+
+    /// True if `id` names a media control flags event that does not count
+    /// for this connection: the event of the form that is not in use, or
+    /// either event while no form is set. Reads the form only for these
+    /// two names.
+    fn unused_flags_event(&self, id: Option<&str>) -> bool {
+        let form = match id {
+            Some(event::MEDIA_CONTROL) => FORM_LEGACY,
+            Some(event::MEDIA_CONTROL_STATUS) => FORM_STATUS,
+            _ => return false,
+        };
+        self.media_form.load(Ordering::Relaxed) != form
+    }
+
+    /// Clears the kept id of [`Shared::media_fetch`] if it is still `xid`,
+    /// so the id of a newer fetch stays.
+    fn forget_media_fetch(&self, xid: u32) {
+        let kept = &self.media_fetch;
+        let _ = kept.compare_exchange(xid, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// Called by the background task for the response `msg` whose `_x` is
+    /// the kept id `xid` of [`Shared::media_fetch`], so the form and the
+    /// flags change in the order in which the device sent its messages.
+    ///
+    /// An answer without an error sets the status form if no form is set.
+    /// When the form is then the status form and the answer has flags,
+    /// they are stored and one [`Event::MediaControl`] is sent, as for a
+    /// flags event. An error answer, an answer without flags, and an
+    /// answer in the legacy form store nothing and send no event. Then
+    /// the kept id is cleared.
+    fn media_fetch_answered(&self, xid: u32, msg: &Message<'_>, events: &broadcast::Sender<Event>) {
+        if msg.error().is_none()
+            && self.set_media_form(FORM_STATUS) == FORM_STATUS
+            && let Some(flags) = message::media_control_status(msg)
+        {
+            self.media_controls
+                .store(MEDIA_KNOWN | u64::from(flags.0), Ordering::Relaxed);
+            let _ = events.send(Event::MediaControl(flags));
+        }
+        self.forget_media_fetch(xid);
+    }
+
     /// Locks the outbox. A panic while locked cannot leave it invalid.
     fn outbox(&self) -> MutexGuard<'_, Outbox> {
         self.outbox.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1167,15 +1261,30 @@ impl Client {
     /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of zero.
     ///
     /// The start messages follow the order of the iPhone remote of iOS
-    /// 27.3.1. The connect registers for the events `_iMC`, `SiriStatus`,
-    /// `TVSystemStatus`, `SystemStatus`, `SupportedActions` and
-    /// `NowPlayingInfo`, one `_interest` event for each. It registers for
+    /// 27.3.1. The connect registers for the events `MediaControlStatus`,
+    /// `SiriStatus`, `TVSystemStatus`, `SystemStatus`, `SupportedActions`
+    /// and `NowPlayingInfo`, one `_interest` event for each, and for `_iMC`
+    /// when the device does not answer `FetchMediaControlStatus` without an
+    /// error within the time limit of a connect step. It registers for
     /// the text events `_tiStarted`, `_tiStopped` and `_tiC` in the same
     /// way, right before `_tiStart`, when `TVRCSessionStart` is answered
     /// or its time limit passed. It returns when
     /// each start request is answered or the time limit of a connect step
     /// passed, counted once for all of them. Only `_systemInfo` and
     /// `_sessionStart` must work; the connect fails when one of them fails.
+    ///
+    /// The connect sets the media control form of the connection. The form
+    /// does not change while the connection is open.
+    ///
+    /// - Status form: the device answered `FetchMediaControlStatus` without an error within the
+    ///   time limit of a connect step. [`media`](Self::media), [`volume`](Self::volume) and
+    ///   [`set_volume`](Self::set_volume) send `MediaControlCommand`. The flags of
+    ///   [`media_controls`](Self::media_controls) come from that answer and from
+    ///   `MediaControlStatus` events.
+    /// - Legacy form: in every other case. The commands go as `_mcc`, and the flags come from
+    ///   `_iMC` events. The `_iMC` registration is queued when the form is set, so the first flags
+    ///   can come after this call returned, as an [`Event::MediaControl`], and
+    ///   [`media_controls`](Self::media_controls) can be `None` right after it.
     ///
     /// The TV closes an open connection that uses the same credentials.
     ///
@@ -1293,13 +1402,7 @@ impl Client {
             pub_id: rp_id,
         };
         let session = SessionStart { session_id: ours };
-        let register = |name: &'static str| {
-            let interest = Interest {
-                register: &[name],
-                deregister: &[],
-            };
-            client.queue_event(&interest, false)
-        };
+        let register = |name| client.register(name);
         // One limit for all start requests. The messages below are queued
         // here, in the order of the iPhone remote, with no wait;
         // `_touchStart`, the text registrations and `_tiStart` follow in
@@ -1314,7 +1417,10 @@ impl Client {
             out.session_start = StartWait::Waiting { xid, deadline };
         });
         let tv_remote = client.start_request(&TvRemoteSessionStart, deadline);
-        let media = register(event::MEDIA_CONTROL);
+        let media = register(event::MEDIA_CONTROL_STATUS);
+        // Its result sets the media control form. In the legacy form the
+        // `_iMC` registration follows in `start_media_fetch`.
+        let flags = client.start_media_fetch(deadline);
         let siri_status = register(event::SIRI_STATUS);
         let siri = client.start_request(&FetchSiriStatus, deadline);
         // Before its registration, as the iPhone remote sends it.
@@ -1335,8 +1441,10 @@ impl Client {
             let (touch, text, text_interest) = client.start_touch_and_text(deadline).await;
             (tv_remote, touch, text, text_interest)
         };
-        let (info, session, touch_text, siri, power, actions, playing) =
-            tokio::join!(info, session, touch_text, siri, power, actions, playing);
+        let all = tokio::join!(
+            info, session, touch_text, flags, siri, power, actions, playing
+        );
+        let (info, session, touch_text, flags, siri, power, actions, playing) = all;
         let (tv_remote, touch_start, text_input, text_interest) = touch_text;
         // First: the error of `_sessionStart` is the error of the connect,
         // also when another start request failed.
@@ -1351,6 +1459,7 @@ impl Client {
         log_failed(&[
             ("_touchStart", touch_start),
             ("TVRCSessionStart", tv_remote),
+            ("FetchMediaControlStatus", flags),
             ("FetchSupportedActionsEvent", actions),
             ("FetchCurrentNowPlayingInfoEvent", playing),
             ("FetchSiriStatus", siri),
@@ -1366,6 +1475,68 @@ impl Client {
             .map_err(|err| client.connect_error(err))?;
         tracing::debug!("connected");
         Ok(client)
+    }
+
+    /// Queues the `_interest` event that registers the event `name`.
+    fn register(&self, name: &str) -> Result<(), Error> {
+        let interest = Interest {
+            register: &[name],
+            deregister: &[],
+        };
+        self.queue_event(&interest, false)
+    }
+
+    /// Queues the `FetchMediaControlStatus` of the connect at once and
+    /// returns the wait for its answer, as
+    /// [`start_request`](Self::start_request). The result sets the media
+    /// control form of the connection.
+    ///
+    /// The background task reads the answer: one without an error sets the
+    /// status form, see [`Shared::media_fetch_answered`]. On an error
+    /// answer, at `deadline`, and when the request cannot be queued, this
+    /// wait sets the legacy form if no form is set, and then queues the
+    /// `_iMC` registration at once. That registration is optional: when it
+    /// cannot be queued, the case is logged and the connect goes on.
+    fn start_media_fetch(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> impl Future<Output = Result<Bytes, Error>> + use<'_> {
+        let xid = self.next_xid();
+        let shared = &self.inner.shared;
+        // Kept before the request is queued, so the task knows the answer.
+        shared.media_fetch.store(xid, Ordering::Relaxed);
+        let fetch = self.start_request_as(xid, &FetchMediaControlStatus, deadline, |_, _| {});
+        async move {
+            let result = fetch.await;
+            if result.is_err() {
+                let form = shared.set_media_form(FORM_LEGACY);
+                shared.forget_media_fetch(xid);
+                // The task set the status form first when the answer and
+                // the deadline came at the same time.
+                if form == FORM_LEGACY
+                    && let Err(err) = self.register(event::MEDIA_CONTROL)
+                {
+                    tracing::debug!(%err, "_iMC registration not queued");
+                }
+            }
+            result
+        }
+    }
+
+    /// Queues `FetchMediaControlStatus` for [`refresh`](Self::refresh) and
+    /// keeps its `_x` in [`Shared::media_fetch`], in the place of the id of
+    /// an older fetch. No call waits for the answer: the background task
+    /// reads it, see [`Shared::media_fetch_answered`]. When the request
+    /// cannot be queued, the kept id is cleared if it is still this one.
+    fn queue_media_fetch(&self) -> Result<(), Error> {
+        let xid = self.next_xid();
+        let id = FetchMediaControlStatus::ID;
+        tracing::trace!(parent: &self.inner.span, id, xid, "request");
+        let shared = &self.inner.shared;
+        shared.media_fetch.store(xid, Ordering::Relaxed);
+        self.queue(&FetchMediaControlStatus, xid, None, false)
+            .map(drop)
+            .inspect_err(|_| shared.forget_media_fetch(xid))
     }
 
     /// Queues `_touchStart`, the registration of the text events and
@@ -1690,7 +1861,18 @@ impl Client {
         deadline: tokio::time::Instant,
         note: N,
     ) -> impl Future<Output = Result<Bytes, Error>> + use<'a, M, N> {
-        let xid = self.next_xid();
+        self.start_request_as(self.next_xid(), msg, deadline, note)
+    }
+
+    /// As [`start_request_noted`](Self::start_request_noted), with `xid` as
+    /// the `_x` of the request.
+    fn start_request_as<'a, M: Outgoing, N: FnOnce(&mut Outbox, u32)>(
+        &'a self,
+        xid: u32,
+        msg: &M,
+        deadline: tokio::time::Instant,
+        note: N,
+    ) -> impl Future<Output = Result<Bytes, Error>> + use<'a, M, N> {
         tracing::trace!(parent: &self.inner.span, id = M::ID, xid, "request");
         let start = Instant::now();
         let (reply, rx) = oneshot::channel();
@@ -2163,8 +2345,14 @@ impl Client {
         from_flag(self.inner.shared.guide_supported.load(Ordering::Relaxed))
     }
 
-    /// Media controls that the now playing app supports. Usually read when
-    /// connecting and updated with [`Event::MediaControl`]. Not zero while a
+    /// Media controls that the now playing app supports. Updated with
+    /// [`Event::MediaControl`]. In the status form the answer to
+    /// `FetchMediaControlStatus` of the connect sets them, so they are
+    /// usually set when the connect returns. In the legacy form they come from
+    /// `_iMC` events, and the first one can come after
+    /// [`connect`](Self::connect) returned: this can be `None` right after
+    /// the connect. Call [`events`](Self::events) first, then read this
+    /// value, and wait for the event if it is `None`. Not zero while a
     /// player is in front, also when it is paused. With a paused app in the
     /// background and the Home Screen in front, it can stay not zero or be 0,
     /// so a value that is not zero does not mean that a player is in front.
@@ -2503,6 +2691,11 @@ impl Client {
     /// The answer is dropped, so `GetVolume` and `GetCaptionSettings` only
     /// check that the device answers. Read the volume with
     /// [`volume`](Self::volume).
+    ///
+    /// The command is sent in the media control form of the connection, see
+    /// [`connect`](Self::connect): as `MediaControlCommand` in the status
+    /// form and as `_mcc` in the legacy form. A command that fails is not
+    /// sent again in the other form.
     pub async fn media(&self, command: MediaControl) -> Result<(), Error> {
         let command = match command {
             MediaControl::SkipBy(seconds) => {
@@ -2517,14 +2710,29 @@ impl Client {
             }
             other => other,
         };
-        self.request(&command).await.map(drop)
+        self.media_request(command).await.map(drop)
+    }
+
+    /// Sends `command` in the media control form of the connection, as
+    /// `MediaControlCommand` in the status form and as `_mcc` in the legacy
+    /// form, and returns the raw response payload.
+    async fn media_request(&self, command: MediaControl) -> Result<Bytes, Error> {
+        if self.inner.shared.media_form.load(Ordering::Relaxed) == FORM_STATUS {
+            self.request(&MediaControlCommand(command)).await
+        } else {
+            self.request(&command).await
+        }
     }
 
     /// Returns the volume from 0.0 to 1.0. A device value outside that range
     /// is limited to it. Fails with [`Error::Companion`] if the reply has no
     /// volume, or a volume that is not finite or too large for f32.
+    ///
+    /// Sends `GetVolume` in the media control form of the connection, see
+    /// [`media`](Self::media). The answer has the volume in
+    /// `MessageKeyVolume` or in `_vol`.
     pub async fn volume(&self) -> Result<f32, Error> {
-        let reply = self.request(&MediaControl::GetVolume).await?;
+        let reply = self.media_request(MediaControl::GetVolume).await?;
         let volume = message::volume_response(&Message::decode(&reply)?)?;
         // Volume is 0.0 to 1.0, so f32 is exact enough.
         #[allow(clippy::cast_possible_truncation)]
@@ -2539,6 +2747,9 @@ impl Client {
 
     /// Sets the volume from 0.0 to 1.0. NaN gives [`Error::InvalidArgument`];
     /// other values are limited to 0.0 to 1.0.
+    ///
+    /// Sends `SetVolume` in the media control form of the connection, see
+    /// [`media`](Self::media).
     pub async fn set_volume(&self, volume: f32) -> Result<(), Error> {
         let volume = crate::volume_level(volume)?;
         self.media(MediaControl::SetVolume(f64::from(volume))).await
@@ -2586,9 +2797,15 @@ impl Client {
     /// after the host was asleep. Unless the device answered with an error,
     /// [`now_playing`](Self::now_playing) has the answer when this returns.
     /// The device may not send a paused item; then the value stays as it was.
-    /// The flags come as an [`Event::MediaControl`]. The device sends them
-    /// before the fetch answer, so they are usually set when this returns, but
-    /// this call does not wait for them.
+    /// The flags come as an [`Event::MediaControl`]. This call asks for
+    /// them first, so they are usually set when it returns, but it does not
+    /// wait for them.
+    ///
+    /// The flags request has the media control form of the connection, see
+    /// [`connect`](Self::connect): `FetchMediaControlStatus` in the status
+    /// form, and the `_iMC` registration in the legacy form. If the device
+    /// does not answer it, or answers `FetchMediaControlStatus` with an
+    /// error, the flags stay as they were and this call does not fail.
     ///
     /// The values are what the device reports. They do not show whether the
     /// Home Screen is in front, see [`media_controls`](Self::media_controls).
@@ -2614,11 +2831,15 @@ impl Client {
     /// [`ClientOptions::connect_timeout`] (or `timeout`). The choice holds
     /// until the next connect.
     pub async fn refresh(&self) -> Result<(), Error> {
-        self.send_event(&Interest {
-            register: &[event::MEDIA_CONTROL],
-            deregister: &[],
-        })
-        .await?;
+        if self.inner.shared.media_form.load(Ordering::Relaxed) == FORM_STATUS {
+            self.queue_media_fetch()?;
+        } else {
+            self.send_event(&Interest {
+                register: &[event::MEDIA_CONTROL],
+                deregister: &[],
+            })
+            .await?;
+        }
         let result = match self.inner.shared.refresh_probe.load(Ordering::Relaxed) {
             PROBE_NOW_PLAYING => self.request(&FetchNowPlaying).await.map(drop),
             PROBE_POWER => self.request(&FetchAttentionState).await.map(|reply| {
@@ -2970,7 +3191,9 @@ impl Client {
     /// Sends the close messages of the iPhone remote of iOS 27.3.1, with no
     /// wait between them: `TVRCSessionStop`; one `_interest` event that
     /// removes each of the registrations `SupportedActions`,
-    /// `NowPlayingInfo`, `SiriStatus` and `_iMC`; one that removes each of
+    /// `NowPlayingInfo`, `SiriStatus` and `MediaControlStatus`, and `_iMC`
+    /// when the device did not answer `FetchMediaControlStatus` without an
+    /// error during connect; one that removes each of
     /// the text registrations `_tiStarted`, `_tiStopped` and `_tiC`, when
     /// the connect queued them; `_tiStop` when the newest
     /// `_tiStart` that finished got an answer without an error in time; and
@@ -3335,6 +3558,11 @@ fn dispatch(
             }
         }
         Some(MessageType::Event) => {
+            // The form in use gives the same data. Before the form is set,
+            // the fetch answer or the legacy registration gives it.
+            if shared.unused_flags_event(msg.id()) {
+                return;
+            }
             if let Some(event) = Event::parse(&msg) {
                 match event {
                     Event::ScreenChanged { guide_supported } => {
@@ -3361,22 +3589,14 @@ fn dispatch(
                     _ => {}
                 }
                 let _ = events.send(event);
-            } else if msg.id() != Some(event::MEDIA_CONTROL_STATUS) {
+            } else {
                 // Debug, not trace: unknown events help to find tvOS changes.
                 tracing::debug!(id = ?msg.id(), "ignoring device event");
             }
         }
         Some(MessageType::Response) | None => {
-            let Some(xid) = msg.xid() else { return };
-            let (reply, unreadable, text_start) = shared.outbox().answered(xid, &msg);
-            // After the outbox lock is released: the text state is locked first.
-            if text_start {
-                shared.text_start_answered(xid, &msg);
-            } else if let Some(reply) = reply {
-                let error = msg.error().or(unreadable);
+            if let Some((reply, error)) = answered(&msg, shared, events) {
                 let _ = reply.send(error.map_or(Ok(payload), Err));
-            } else {
-                tracing::debug!(xid, "response without request");
             }
         }
         Some(MessageType::Request) => {
@@ -3402,6 +3622,38 @@ fn dispatch(
             }
         }
     }
+}
+
+/// Handles the response `msg`. Returns the sender of the request that waits
+/// for it, with the error to give it in the place of the payload, if any.
+/// The answer to the kept flags fetch is read first, see
+/// [`Shared::media_fetch_answered`].
+fn answered(
+    msg: &Message<'_>,
+    shared: &Shared,
+    events: &broadcast::Sender<Event>,
+) -> Option<(oneshot::Sender<Reply>, Option<ratv_companion::Error>)> {
+    let xid = msg.xid()?;
+    // The kept id is 0 when no flags fetch waits.
+    let media_fetch = xid != 0 && shared.media_fetch.load(Ordering::Relaxed) == xid;
+    if media_fetch {
+        shared.media_fetch_answered(xid, msg, events);
+    }
+    let (reply, unreadable, text_start) = shared.outbox().answered(xid, msg);
+    // After the outbox lock is released: the text state is locked first.
+    if text_start {
+        shared.text_start_answered(xid, msg);
+    } else if let Some(reply) = reply {
+        return Some((reply, msg.error().or(unreadable)));
+    } else if media_fetch {
+        // The flags fetch of `refresh`: no call waits for the answer.
+        if let Some(err) = msg.error() {
+            tracing::debug!(xid, %err, "FetchMediaControlStatus failed");
+        }
+    } else {
+        tracing::debug!(xid, "response without request");
+    }
+    None
 }
 
 #[cfg(test)]
@@ -3706,21 +3958,33 @@ mod tests {
         assert!(!rx.has_changed().unwrap());
     }
 
+    /// OPACK message with type `ty`, plus the two entries that `fields`
+    /// writes.
+    fn message(ty: MessageType, fields: impl FnOnce(&mut Encoder<'_>)) -> Bytes {
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(3, |e| {
+            e.str("_t").int(ty as i64);
+            fields(e);
+        });
+        out.into()
+    }
+
+    /// Flags event with the name `id` and `flags` under `key`.
+    fn flags_event(id: &str, key: &str, flags: i64) -> Bytes {
+        message(MessageType::Event, |e| {
+            e.str("_i").str(id);
+            e.str("_c").dict(1, |e| {
+                e.str(key).int(flags);
+            });
+        })
+    }
+
     /// Checks allocations of received messages. The counter is per thread.
+    /// The flags events and the answer to a flags fetch are in
+    /// `dispatch_flags_allocations`.
     #[test]
     fn dispatch_allocations() {
         use allocation_counter::measure;
-
-        /// OPACK message with type `ty`, plus the two entries that `fields`
-        /// writes.
-        fn message(ty: MessageType, fields: impl FnOnce(&mut Encoder<'_>)) -> Bytes {
-            let mut out = Vec::new();
-            Encoder::new(&mut out).dict(3, |e| {
-                e.str("_t").int(ty as i64);
-                fields(e);
-            });
-            out.into()
-        }
 
         let shared = Shared::default();
         let (events, _events_rx) = broadcast::channel(4);
@@ -3759,20 +4023,6 @@ mod tests {
             Some(ratv_companion::now_playing::PlaybackState::Paused)
         );
 
-        let media = message(MessageType::Event, |e| {
-            e.str("_i").str(event::MEDIA_CONTROL);
-            e.str("_c").dict(1, |e| {
-                e.str("_mcF").int(0x103);
-            });
-        });
-        let info = measured(&media);
-        // The OPACK message.
-        assert!(info.count_total <= 2, "_iMC allocated {info:?}");
-        assert_eq!(
-            shared.media_controls.load(Ordering::Relaxed),
-            MEDIA_KNOWN | 0x103
-        );
-
         let (reply, mut reply_rx) = oneshot::channel();
         shared.outbox().pending.push((7, reply));
         let response = message(MessageType::Response, |e| {
@@ -3784,6 +4034,180 @@ mod tests {
         assert!(info.count_total <= 1, "response allocated {info:?}");
         assert!(matches!(reply_rx.try_recv(), Ok(Ok(_))));
         assert!(shared.outbox().pending.is_empty());
+    }
+
+    /// Checks allocations of the received media control flags: the events
+    /// of both forms, in the form in use and in the other one, and the
+    /// answer to the kept flags fetch. The counter is per thread.
+    #[test]
+    fn dispatch_flags_allocations() {
+        use allocation_counter::measure;
+
+        let shared = Shared::default();
+        let (events, mut events_rx) = broadcast::channel(4);
+        let (tx, _rx) = watch::channel(NowPlaying::default());
+        let flags = || shared.media_controls.load(Ordering::Relaxed);
+        let measured = |payload: &Bytes| {
+            let payload = payload.clone();
+            measure(|| dispatch(FrameType::E_OPACK, payload, &shared, &events, &tx))
+        };
+        let sent = |bits| Ok(Event::MediaControl(MediaControlFlags(bits)));
+
+        let media = flags_event(event::MEDIA_CONTROL, "_mcF", 0x103);
+        let status = flags_event(event::MEDIA_CONTROL_STATUS, "MediaControlFlags", 0x003);
+        // No form is set: the event changes nothing.
+        let info = measured(&media);
+        assert!(info.count_total <= 2, "early _iMC allocated {info:?}");
+        assert_eq!(flags(), 0);
+        assert!(events_rx.try_recv().is_err());
+        let info = measured(&status);
+        assert!(info.count_total <= 2, "early status allocated {info:?}");
+        assert_eq!(flags(), 0);
+        assert!(events_rx.try_recv().is_err());
+        shared.media_form.store(FORM_LEGACY, Ordering::Relaxed);
+        let legacy = measured(&media);
+        // The OPACK message.
+        assert!(legacy.count_total <= 2, "_iMC allocated {legacy:?}");
+        assert_eq!(flags(), MEDIA_KNOWN | 0x103);
+        assert_eq!(events_rx.try_recv(), sent(0x103));
+        // The event of the form that is not in use changes nothing.
+        let info = measured(&status);
+        let most = legacy.count_total;
+        assert!(info.count_total <= most, "unused status {info:?}");
+        assert_eq!(flags(), MEDIA_KNOWN | 0x103);
+        assert!(events_rx.try_recv().is_err());
+        // The status form: the same events, the other way around.
+        shared.media_form.store(FORM_STATUS, Ordering::Relaxed);
+        let info = measured(&status);
+        assert!(info.count_total <= most, "status allocated {info:?}");
+        assert_eq!(flags(), MEDIA_KNOWN | 0x003);
+        assert_eq!(events_rx.try_recv(), sent(0x003));
+        let info = measured(&media);
+        assert!(info.count_total <= most, "unused _iMC allocated {info:?}");
+        assert_eq!(flags(), MEDIA_KNOWN | 0x003);
+        assert!(events_rx.try_recv().is_err());
+
+        // A response with flags that a call waits for, and the same
+        // response as the answer to the kept flags fetch.
+        let with_flags = |xid| {
+            message(MessageType::Response, |e| {
+                e.str("_x").int(xid);
+                e.str("_c").dict(1, |e| {
+                    e.str("MediaControlFlags").int(0x603);
+                });
+            })
+        };
+        let (reply, mut reply_rx) = oneshot::channel();
+        shared.outbox().pending.push((8, reply));
+        let plain = measured(&with_flags(8));
+        assert!(matches!(reply_rx.try_recv(), Ok(Ok(_))));
+        // Not the kept id: the flags stay.
+        assert_eq!(flags(), MEDIA_KNOWN | 0x003);
+        shared.media_fetch.store(9, Ordering::Relaxed);
+        let info = measured(&with_flags(9));
+        assert!(
+            info.count_total <= plain.count_total,
+            "flags fetch answer allocated {info:?}, a response {plain:?}"
+        );
+        assert_eq!(flags(), MEDIA_KNOWN | 0x603);
+        assert_eq!(events_rx.try_recv(), sent(0x603));
+        assert_eq!(shared.media_fetch.load(Ordering::Relaxed), 0);
+    }
+
+    /// Response with the `_x` `xid`: an error answer, or an answer with
+    /// `flags` in `MediaControlFlags`, or with an empty content.
+    fn fetch_answer(xid: u32, flags: Option<i64>, error: bool) -> Bytes {
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(3 + usize::from(error), |e| {
+            e.str("_t").int(MessageType::Response as i64);
+            e.str("_x").int(i64::from(xid));
+            if error {
+                e.str("_ec").int(-6705);
+            }
+            e.str("_c").dict(usize::from(flags.is_some()), |e| {
+                if let Some(flags) = flags {
+                    e.str("MediaControlFlags").int(flags);
+                }
+            });
+        });
+        out.into()
+    }
+
+    /// The background task reads the answer to the kept flags fetch: it
+    /// sets the status form and the flags, and clears the kept id.
+    #[test]
+    fn flags_fetch_answer_sets_form_and_flags() {
+        const KEPT: u32 = 5;
+        // What the answer gives, with the form before it: the form, the
+        // stored flags and the event.
+        let after = |form: u8, answer: Bytes| {
+            let shared = Shared::default();
+            shared.media_form.store(form, Ordering::Relaxed);
+            shared.media_fetch.store(KEPT, Ordering::Relaxed);
+            let (events, mut events_rx) = broadcast::channel(4);
+            let (tx, _rx) = watch::channel(NowPlaying::default());
+            dispatch(FrameType::E_OPACK, answer, &shared, &events, &tx);
+            let event = events_rx.try_recv().ok();
+            assert!(events_rx.try_recv().is_err(), "more than one event");
+            (
+                shared.media_form.load(Ordering::Relaxed),
+                shared.media_controls.load(Ordering::Relaxed),
+                event,
+                shared.media_fetch.load(Ordering::Relaxed),
+            )
+        };
+        let sent = Some(Event::MediaControl(MediaControlFlags(0x103)));
+        // With flags, while no form is set.
+        assert_eq!(
+            after(FORM_UNSET, fetch_answer(KEPT, Some(0x103), false)),
+            (FORM_STATUS, MEDIA_KNOWN | 0x103, sent, 0)
+        );
+        // Without flags.
+        assert_eq!(
+            after(FORM_UNSET, fetch_answer(KEPT, None, false)),
+            (FORM_STATUS, 0, None, 0)
+        );
+        // An error answer, also one with flags.
+        for flags in [None, Some(0x103)] {
+            assert_eq!(
+                after(FORM_UNSET, fetch_answer(KEPT, flags, true)),
+                (FORM_UNSET, 0, None, 0),
+                "{flags:?}"
+            );
+        }
+        // After the legacy form was set.
+        assert_eq!(
+            after(FORM_LEGACY, fetch_answer(KEPT, Some(0x103), false)),
+            (FORM_LEGACY, 0, None, 0)
+        );
+        // In the status form, as for the fetch of a refresh.
+        assert_eq!(
+            after(FORM_STATUS, fetch_answer(KEPT, Some(0x103), false)),
+            (FORM_STATUS, MEDIA_KNOWN | 0x103, sent, 0)
+        );
+        assert_eq!(
+            after(FORM_STATUS, fetch_answer(KEPT, Some(0x103), true)),
+            (FORM_STATUS, 0, None, 0)
+        );
+        // An answer with another id is not read, and the kept id stays.
+        assert_eq!(
+            after(FORM_UNSET, fetch_answer(KEPT + 1, Some(0x103), false)),
+            (FORM_UNSET, 0, None, KEPT)
+        );
+    }
+
+    /// A response with the `_x` 0 is not the answer to a flags fetch: 0 is
+    /// the kept id when no fetch waits.
+    #[test]
+    fn response_with_id_zero_is_no_flags_fetch_answer() {
+        let shared = Shared::default();
+        let (events, mut events_rx) = broadcast::channel(4);
+        let (tx, _rx) = watch::channel(NowPlaying::default());
+        let answer = fetch_answer(0, Some(0x103), false);
+        dispatch(FrameType::E_OPACK, answer, &shared, &events, &tx);
+        assert_eq!(shared.media_form.load(Ordering::Relaxed), FORM_UNSET);
+        assert_eq!(shared.media_controls.load(Ordering::Relaxed), 0);
+        assert!(events_rx.try_recv().is_err());
     }
 
     #[test]

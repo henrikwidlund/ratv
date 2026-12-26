@@ -82,8 +82,9 @@ in the README.
   - the Companion close messages of `close` and of the drop of the last
     clone: `TVRCSessionStop`, the seven `_interest` events that remove
     registrations (three of them the text registrations `_tiStarted`,
-    `_tiStopped` and `_tiC`), `_tiStop`, `_touchStop` and `_sessionStop`
-    (at most 11, queued once for a connection)
+    `_tiStopped` and `_tiC`), one more for `_iMC` in the legacy media
+    control form, `_tiStop`, `_touchStop` and `_sessionStop`
+    (at most 12, queued once for a connection)
   - the Companion answer to `_siriEndpoint`, which is the error of a
     request without a handler, as tvOS gives it. The same answer to another
     request of the device is dropped when the outbox is full.
@@ -137,19 +138,33 @@ stateDiagram-v2
 - Connect steps of Companion: TCP connect, HAP pair verify, start the task,
   then the start messages in the order of the iPhone remote, all queued at
   once: system info, session, TV remote session, then each event
-  registration next to its fetch (`_iMC`; Siri status and its fetch; the
+  registration next to its fetch (`MediaControlStatus` and
+  `FetchMediaControlStatus`; Siri status and its fetch; the
   power state fetch, then `TVSystemStatus` and `SystemStatus`; supported
   actions and their fetch; now playing and its fetch). Each registration is
   its own `_interest` event with one name. Touch start, the three text
   registrations (`_tiStarted`, `_tiStopped` and `_tiC`) and text input
   start are queued in this order when the TV remote session is answered,
-  also with an error, or at the limit of the connect step. These are 18
-  start messages: 9 requests and 9 `_interest` events. One limit holds for
+  also with an error, or at the limit of the connect step. These are 19
+  start messages: 10 requests and 9 `_interest` events. One limit holds for
   all start requests.
   System info and session are required, and an event registration that
   cannot be queued fails the connect. The other requests are optional: one
   that fails or gets no answer in time is skipped and does not fail or
   restart the connect.
+- The answer to `FetchMediaControlStatus` sets the media control form of
+  the Companion connection, one time. Answered without an error within the
+  limit of the connect step: the status form (commands as
+  `MediaControlCommand`, flags from that answer and from
+  `MediaControlStatus` events). Else: the legacy form (commands as `_mcc`,
+  flags from `_iMC` events). In the legacy form the connect queues one
+  more `_interest` event, for `_iMC`, when the form is set; this
+  registration is optional. A command has no fallback to the other form.
+  The task reads the answer to the fetch, so the form and the flags change
+  in the order in which the device sent its messages. An event of the form
+  that is not in use is ignored. `refresh` asks for the flags in the form
+  in use (`FetchMediaControlStatus`, or the `_iMC` registration) and does
+  not wait for them.
 - The Companion task answers each request of the device with the error of
   a request without a handler, as the iPhone remote does. A request without
   an `_x` that fits in 32 bits gets no answer.
@@ -191,7 +206,8 @@ stateDiagram-v2
   device can then lose data that it has not read yet.
 - `close` on Companion sends the close messages of the iPhone remote, all
   queued at once: `TVRCSessionStop`; one `_interest` event each that
-  removes `SupportedActions`, `NowPlayingInfo`, `SiriStatus` and `_iMC`
+  removes `SupportedActions`, `NowPlayingInfo`, `SiriStatus` and
+  `MediaControlStatus`, and `_iMC` in the legacy media control form
   (none for `TVSystemStatus` and `SystemStatus`); one `_interest` event
   each that removes `_tiStarted`, `_tiStopped` and `_tiC`, when the
   connect queued their registration; `_tiStop` when the text session is

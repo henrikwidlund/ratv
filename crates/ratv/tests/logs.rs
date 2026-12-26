@@ -235,6 +235,7 @@ mod mrp_device {
                 check_in_words();
                 check_pin_in_text();
                 companion_logs().await;
+                media_control_logs().await;
                 mrp_logs().await;
                 apple_tv_logs().await;
                 warn_keeps_span_at_info().await;
@@ -467,6 +468,70 @@ mod mrp_device {
                     assert_eq!(logs.span_of(message), session, "{message}");
                 }
                 logs.assert_all_in(&[&pairing, &session]);
+            }
+
+            /// A media control flags event of the form that the connection
+            /// does not use, or one that comes before the form is set, gets
+            /// no `debug` line for an ignored event. An error answer to the
+            /// flags fetch of a refresh gets one `debug` line. An answer
+            /// without an error that comes after the refresh returned gets
+            /// none for a response without a request.
+            async fn media_control_logs() {
+                use companion::Event;
+                use companion_fake::{Held, Log, MediaEvent, MediaFetch, MediaForm};
+
+                let (logs, _guard) = LogBuffer::capture();
+                let count = |message: &str| logs.text().matches(message).count();
+                let event = |form| MediaEvent {
+                    form,
+                    flags: Some(0x003),
+                };
+                let both = vec![event(MediaForm::Status), event(MediaForm::Legacy)];
+                for (fetch, form, unused) in [
+                    (MediaFetch::Flags, "status", MediaForm::Legacy),
+                    (MediaFetch::Refuse, "legacy", MediaForm::Status),
+                ] {
+                    let (creds, controller) = companion_fake::pair().await;
+                    // Both events come before the form is set.
+                    let log = companion_fake::Fake::new(Log {
+                        media_fetch: fetch,
+                        media_events_before_fetch: both.clone(),
+                        ..Log::default()
+                    });
+                    let (client_io, device_io) = tokio::io::duplex(8192);
+                    let device = companion_fake::device_session(device_io, controller, log.clone());
+                    tokio::spawn(device);
+                    let options = companion_fake::options();
+                    let client = companion::Client::connect_stream(client_io, &creds, &options)
+                        .await
+                        .unwrap();
+                    let line = format!("media control form form=\"{form}\"");
+                    assert_eq!(count(&line), 1, "{}", logs.text());
+                    // The event of the form that is not in use.
+                    log.lock().unwrap().media_events = vec![event(unused)];
+                    log.wait(|l| l.media_events.is_empty()).await;
+                    // Its answer comes after the event.
+                    client.volume().await.unwrap();
+                    if fetch == MediaFetch::Flags {
+                        let failed = count("FetchMediaControlStatus failed");
+                        log.lock().unwrap().media_fetch = MediaFetch::Error;
+                        // The error answer comes before the answer that
+                        // `refresh` waits for.
+                        client.refresh().await.unwrap();
+                        assert_eq!(count("FetchMediaControlStatus failed"), failed + 1);
+                        log.lock().unwrap().media_fetch = MediaFetch::Late;
+                        let mut events = client.events();
+                        client.refresh().await.unwrap();
+                        log.lock().unwrap().release(Held::MediaFetch);
+                        let event =
+                            tokio::time::timeout(companion_fake::WAIT_LIMIT, events.recv()).await;
+                        assert!(matches!(event, Ok(Ok(Event::MediaControl(_)))), "{event:?}");
+                    }
+                    client.close().await.unwrap();
+                    log.assert_closes(1).await;
+                }
+                assert_eq!(count("ignoring device event"), 0, "{}", logs.text());
+                assert_eq!(count("response without request"), 0, "{}", logs.text());
             }
 
             /// Pairing, connect, task, request and Siri logs are in a `session`

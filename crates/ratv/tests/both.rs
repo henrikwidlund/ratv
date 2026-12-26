@@ -743,10 +743,31 @@ mod mrp_device {
                 assert_graceful(&mrp_log, &comp_log).await;
                 assert_eq!(mrp_log.lock().unwrap().commands, refused.map(|c| c as i32));
                 let comp_log = comp_log.lock().unwrap();
-                // Play, Pause, FastForwardBegin, FastForwardEnd.
+                // Play, Pause, FastForwardBegin, FastForwardEnd, each as
+                // `MediaControlCommand`: the connection uses the status form.
                 assert_eq!(comp_log.media, [1, 2, 8, 9]);
+                assert_eq!(comp_log.media_forms, [companion::MediaForm::Status; 4]);
                 // The play/pause key: down and up.
                 assert_eq!(comp_log.hid, [(14, 1), (14, 2)]);
+            }
+
+            /// A playback call that the command list of the app lacks goes
+            /// to Companion in the media control form of the connection:
+            /// `next` sends `MediaControlCommand` 3 in the status form, and
+            /// no `_mcc`.
+            #[tokio::test]
+            async fn unlisted_command_uses_companion_status_form() {
+                // The list of the fake MRP device lacks `NextTrack`.
+                let (mrp_log, comp_log, tv) = connect(|_| {}).await;
+                tv.next().await.unwrap();
+                tv.close().await.unwrap();
+                assert_graceful(&mrp_log, &comp_log).await;
+                assert_sent(&mrp_log, &comp_log, &[], &[], &[3]);
+                let comp_log = comp_log.lock().unwrap();
+                assert_eq!(comp_log.media_forms, [companion::MediaForm::Status]);
+                let sent = |id: &str| comp_log.seen.messages.iter().any(|m| m.id == id);
+                assert!(sent("MediaControlCommand"));
+                assert!(!sent("_mcc"));
             }
 
             /// `refresh` asks both protocols. With one protocol closed, it
@@ -757,9 +778,13 @@ mod mrp_device {
                 let (mrp_log, comp_log, tv) = connect(|_| {}).await;
                 let requests = mrp_log.lock().unwrap().item_requests;
                 let fetches = comp_log.lock().unwrap().now_playing_fetches;
+                // The flags fetches of a connection in the status form.
+                let flags_fetches = || comp_log.lock().unwrap().seen.media_fetches.len();
                 assert_eq!(comp_log.lock().unwrap().interests, 9);
+                assert_eq!(flags_fetches(), 1);
                 tv.refresh().await.unwrap();
-                assert_eq!(comp_log.lock().unwrap().interests, 10);
+                assert_eq!(comp_log.lock().unwrap().interests, 9);
+                assert_eq!(flags_fetches(), 2);
                 assert_eq!(comp_log.lock().unwrap().now_playing_fetches, fetches + 1);
                 assert_eq!(mrp_log.lock().unwrap().item_requests, requests + 1);
                 tv.companion().unwrap().close().await.unwrap();
@@ -767,7 +792,8 @@ mod mrp_device {
                 assert!(matches!(err, ratv::Error::Closed), "{err}");
                 assert_eq!(mrp_log.lock().unwrap().item_requests, requests + 2);
                 // With the seven `_interest` events of the close.
-                assert_eq!(comp_log.lock().unwrap().interests, 17);
+                assert_eq!(comp_log.lock().unwrap().interests, 16);
+                assert_eq!(flags_fetches(), 2);
                 assert_eq!(comp_log.lock().unwrap().now_playing_fetches, fetches + 1);
                 tv.close().await.unwrap();
                 assert_graceful(&mrp_log, &comp_log).await;
@@ -780,7 +806,8 @@ mod mrp_device {
                 tv.mrp().unwrap().close().await.unwrap();
                 let err = tv.refresh().await.unwrap_err();
                 assert!(matches!(err, ratv::Error::Closed), "{err}");
-                assert_eq!(comp_log.lock().unwrap().interests, 10);
+                assert_eq!(comp_log.lock().unwrap().interests, 9);
+                assert_eq!(comp_log.lock().unwrap().seen.media_fetches.len(), 2);
                 assert_eq!(comp_log.lock().unwrap().now_playing_fetches, fetches + 1);
                 assert_eq!(mrp_log.lock().unwrap().item_requests, requests);
                 tv.close().await.unwrap();
