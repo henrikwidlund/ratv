@@ -1228,7 +1228,11 @@ fn empty(e: &mut Encoder<'_>) {
 /// when the test asks for them. Counts the close of the client in
 /// [`Log::closes`].
 #[allow(clippy::too_many_lines)]
-async fn device_session(mut s: impl DeviceIo, controller: PairedController, log: Arc<Watched<Log>>) {
+async fn device_session(
+    mut s: impl DeviceIo,
+    controller: PairedController,
+    log: Arc<Watched<Log>>,
+) {
     let mut conn = Connection::new();
     if !device_pair_verify(&mut s, &mut conn, controller).await {
         close_gracefully(s).await;

@@ -519,8 +519,9 @@ First release, version 0.1.0.
   `FrameTooLarge`.
 - `Debug` of `ratv_companion::Connection`, `ratv_airplay::Channel` and
   `ratv_airplay::DataStream` shows buffer lengths, not content.
-- `Debug` of `ratv_companion::Account` and
-  `ratv_companion::text_input::TextPayload` shows the lengths of their
-  fields, not the account data or text.
+- `Debug` of `ratv_companion::Account` and of `TextPayload`,
+  `TextDocument`, `TextTraits` and `TextEdit` in
+  `ratv_companion::text_input` shows the lengths of their fields, not the
+  account data or text. `Debug` of `TextField` shows lengths too.
 
 [Unreleased]: https://github.com/henrikwidlund/ratv/commits/main

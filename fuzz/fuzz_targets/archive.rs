@@ -1,5 +1,6 @@
 //! Keyed archives: now playing, Siri status and the text field in Companion
-//! events, and the info dictionary in MRP metadata.
+//! events and in the `_tiStart` answer, the text edits that the library
+//! builds, and the info dictionary in MRP metadata.
 #![no_main]
 
 mod text_payload;
