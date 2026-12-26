@@ -440,3 +440,11 @@ outside the crate needs a wildcard arm.
 #### Scenario: Match without a wildcard arm
 - **WHEN** code outside the crate matches `Protocol` with arms for `Companion` and `Mrp` only
 - **THEN** the code does not compile
+
+### Requirement: app_details uses Companion only
+`AppleTv::app_details` SHALL use Companion only. On a handle without a Companion client it
+SHALL fail with `Error::NotConnected(Protocol::Companion)` and SHALL send nothing.
+
+#### Scenario: A handle with MRP only
+- **WHEN** a handle has only MRP and `app_details(0)` is called
+- **THEN** the call fails with `Error::NotConnected(Protocol::Companion)`, and the device gets no message for it
