@@ -6637,7 +6637,9 @@ async fn fill_outbox(client: &companion::Client) {
 async fn settle_full(client: &companion::Client) {
     let retry = async {
         while client.volume().await.is_err() {
-            tokio::task::yield_now().await;
+            // A sleep lets a paused clock advance, so the limit below also ends a retry
+            // that never succeeds.
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
     tokio::time::timeout(WAIT_LIMIT, retry).await.unwrap();
