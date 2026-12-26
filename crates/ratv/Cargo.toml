@@ -130,6 +130,10 @@ name = "media_control_probe"
 required-features = ["companion", "mrp", "discovery", "sensitive-logs"]
 
 [[example]]
+name = "captions_probe"
+required-features = ["companion", "discovery", "sensitive-logs"]
+
+[[example]]
 name = "mute_probe"
 required-features = ["companion", "mrp", "discovery"]
 
