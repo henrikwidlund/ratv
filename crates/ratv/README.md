@@ -624,7 +624,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets --all-features
 cargo test --workspace --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
-cargo deny check
+cargo deny --locked check
 cargo fmt --manifest-path fuzz/Cargo.toml
 cargo clippy --manifest-path fuzz/Cargo.toml --all-targets
 ```

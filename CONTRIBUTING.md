@@ -86,8 +86,8 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
     cargo test --locked --workspace --all-features --no-fail-fast
     cargo test --locked -p ratv
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
-    cargo deny check
-    cargo deny --manifest-path fuzz/Cargo.toml check
+    cargo deny --locked check
+    cargo deny --manifest-path fuzz/Cargo.toml --locked check
     cargo audit
     cargo audit --file fuzz/Cargo.lock
     cargo run --locked -p proto-gen && git diff --exit-code crates/ratv-mrp/src/generated.rs crates/ratv-mrp/src/payloads.rs
@@ -119,6 +119,7 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
         ```
         OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive
         OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive
+        OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 schema validate spec-driven-with-adr
         python3 tools/openspec-version.py
         ```
 7. Commit your changes to the branch.
