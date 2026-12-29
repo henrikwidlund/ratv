@@ -25,10 +25,10 @@ the commit.
 
 ## 3. `archive` target (`fuzz/fuzz_targets/archive.rs`)
 
-- [ ] 3.1 Add `check_built(data)` as in design.md D6: the shape byte, the two archives with the pick of each member, and the two new checks
-- [ ] 3.2 Update the first comment of the file: the built read and its input layout; `tools/fmt-comments.sh --check` passes
-- [ ] 3.3 Break checks at the places (a) and (b) of `archive` in design.md D7; the times of the 5 runs of each place go into the commit message
-- [ ] 3.4 Coverage of a 60 s run: the lines of the `archive` row of design.md "Context" that are a goal have a count above 0; the lines reached and the runs per second before and after go into the commit message
+- [x] 3.1 Add `check_built(data)` as in design.md D6: the shape byte, the two archives with the pick of each member, and the two new checks
+- [x] 3.2 Update the first comment of the file: the built read and its input layout; `tools/fmt-comments.sh --check` passes
+- [x] 3.3 Break checks at the places (a) and (b) of `archive` in design.md D7; the times of the 5 runs of each place go into the commit message
+- [x] 3.4 Coverage of a 60 s run: the lines of the `archive` row of design.md "Context" that are a goal have a count above 0; the lines reached and the runs per second before and after go into the commit message
 
 ## 4. `datastream` target (`fuzz/fuzz_targets/datastream.rs`)
 

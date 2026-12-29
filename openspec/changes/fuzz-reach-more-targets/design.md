@@ -301,24 +301,28 @@ into the `SiriStatus` event, as the target does today with the input as it is.
 reader takes UID 0 as "not set".
 
 Input of `check_built`: one shape byte, then the picks, 2 bits for each member in the order
-below, then the values in the same order.
+below, then the values in the same order. The picks are 5 bytes, read as a little-endian number,
+the lowest bits first: the 13 members of the text field archive, then the 6 of the Siri archive.
+A byte that is missing counts as 0.
 
 | Bits of the shape | Use |
 |---|---|
 | 0 | Each member is of the right type: a pick then only says "behind a UID" (0 or 1) or "in place" (2 or 3) |
 | 1 | `sessionUUID` is 16 input bytes; a byte that is missing counts as 0. Clear: a data field |
-| 2 to 7 | Not used |
+| 2 | `version` is 1, and no input bytes are read for it. Clear: 4 input bytes |
+| 3 to 7 | Not used |
 
 With bit 0 clear, the pick of a member is one of: 0 not there, 1 the right type behind a UID
 that points into `$objects`, 2 the right type in place, 3 another type. The other type is an
 integer, and a text for a member that is an integer. `$top`, `$objects` and `supportStatus` have
 no UID form, because the readers do not resolve them: for them the UID form counts as the right
-type in place. A text is a field; bytes that are not UTF-8 are replaced.
+type in place. A text is a field; bytes that are not UTF-8 are replaced. An integer of 4 input
+bytes is little-endian and not below 0.
 
 - Text field archive, as `text_input::payload` reads it: `$top`, `$objects`, `sessionUUID`,
   `documentState` with `docSt` with `contextBeforeInput` and `contextAfterInput` (texts),
   `documentTraits` with `prompt`, `title` (texts) and `tiTraits` with `flags` and `version`
-  (integers of 4 input bytes).
+  (integers of 4 input bytes; `version` is 1 with bit 2 of the shape).
 - Siri archive, as `assistant_enabled` reads it: `$top`, `$objects`, `root`,
   `SVDAssistantEnabledCapabilityBacking`,
   `primitivesMap_AssistantEnabledCapability::supportStatus` and `supportStatus` (an integer of one
@@ -326,10 +330,10 @@ type in place. A text is a field; bytes that are not UTF-8 are replaced.
 
 New checks for the built read, with bit 0 of the shape:
 
-- The payload of the text field archive has the UUID when bit 1 is set or the data field has 16
-  bytes, else none; the two texts; `prompt` as the title; and the secure value that follows from
-  `flags` and `version` with the two masks of `text_input.rs` (`SECURE_V1` for version 1,
-  `SECURE` for each other version).
+- The payload of the text field archive, read from a `_tiStart` answer with version 1, has the
+  UUID when bit 1 is set or the data field has 16 bytes, else none; the two texts; `prompt` as
+  the title; and the secure value that follows from `flags` and `version` with the two masks of
+  `text_input.rs` (`SECURE_V1` for version 1, `SECURE` for each other version).
 - `Event::parse` of the event with the Siri archive gives `SiriStatus` with `enabled` true for 1
   and false for 2, and no event for 0 and 3.
 
