@@ -6,11 +6,31 @@
 //! - bit 1: an empty `rply` message comes first, which must be skipped;
 //! - bit 2: the `sync` message is sent twice in one read;
 //! - bit 3: the payload is the whole plain text, with no header added, so any header, size and kind
-//!   is read. Bits 0 to 2 are then not used, and the plist checks are not done.
+//!   is read. Bits 0 to 2 and 4 are then not used, and the plist checks are not done;
+//! - bit 4: the payload is a plist that the target builds (`build`): a short run does not find a
+//!   whole plist. Bit 0 is then not used.
 //!
-//! Bits 4 to 7 are not used.
+//! Bits 5 to 7 are not used.
 //!
 //! Then come the chunk sizes (see `chunks::split_sizes`) and the payload.
+//!
+//! With bit 4, the first byte after the chunk sizes is the shape, and the bytes after it are the
+//! data. A byte that is missing counts as 0. The shape:
+//!
+//! - bits 0 to 1: form. 0: the known layout, with the length as the sender writes it. 1: the known
+//!   layout, with the length as an integer object of the width of bits 2 to 3, also when the length
+//!   does not fit (then its low bytes). 2: another layout, see bits 2 to 3. 3: form 0, and then one
+//!   byte of the payload is replaced. Three input bytes before the data give the position (two
+//!   bytes, little-endian, modulo the length of the payload) and the new byte.
+//! - bits 2 to 3: with form 1, the width: 1, 2, 4 or 8 bytes. With form 2, the plist that the
+//!   encoder of the library writes for 0: `{"params": {"data": data}, "x": 0}`; 1: `{"params":
+//!   {"data": text}}`, with the data as text and bytes that are not UTF-8 replaced; 2: `{"x":
+//!   {"data": data}}`; 3: `{"params": data}`.
+//! - bits 4 to 5: with the known layout, the size of an offset: 1, 2, 4 or 8 bytes.
+//! - bits 6 to 7: not used.
+//!
+//! The known layout is `PAYLOAD_START`, the length, the data, 5 offsets and the trailer of 32
+//! bytes. The trailer holds the true start of the offset table, also when form 1 cuts the length.
 //!
 //! The MRP data must be the same as a non-empty `params.data` from a full
 //! plist decode. Empty data gives none. The data, the error and the replies
@@ -19,6 +39,8 @@
 #![no_main]
 
 mod chunks;
+
+use std::borrow::Cow;
 
 use bytes::{Bytes, BytesMut};
 use libfuzzer_sys::fuzz_target;
@@ -37,6 +59,98 @@ const REPLY_LEN: usize = 2 + HEADER_LEN + TAG_LEN;
 /// Plist start of `{"params": {"data": ...}}` up to the data object. Same as
 /// `PAYLOAD_START` in `crates/ratv-airplay/src/datastream.rs`.
 const PAYLOAD_START: &[u8] = b"bplist00\xD1\x01\x02\x56params\xD1\x03\x04\x54data";
+
+/// Offsets of objects 0 to 4 in the known layout. Same as `PAYLOAD_OFFSETS` in
+/// `crates/ratv-airplay/src/datastream.rs`.
+const PAYLOAD_OFFSETS: [u8; 5] = [8, 11, 18, 21, 26];
+
+/// Takes one byte from the start of `data`. 0 when `data` is empty.
+fn byte(data: &mut &[u8]) -> u8 {
+    let Some((&first, rest)) = data.split_first() else {
+        return 0;
+    };
+    *data = rest;
+    first
+}
+
+/// Payload in the known layout, with offsets of `offset_size` bytes. `width` is the size of the
+/// length of `data` in bytes; a length that does not fit is cut to its low bytes. With `None`,
+/// the length is written as the sender writes it.
+fn known_layout(data: &[u8], width: Option<usize>, offset_size: usize) -> Vec<u8> {
+    let offsets = PAYLOAD_OFFSETS.len();
+    let mut out =
+        Vec::with_capacity(PAYLOAD_START.len() + 10 + data.len() + offsets * offset_size + 32);
+    out.extend_from_slice(PAYLOAD_START);
+    let len = data.len() as u64;
+    let width = width.or(match len {
+        0..15 => None,
+        15..=0xFF => Some(1),
+        0x100..=0xFFFF => Some(2),
+        0x1_0000..=0xFFFF_FFFF => Some(4),
+        _ => Some(8),
+    });
+    match width {
+        // Short data has its length in the marker.
+        None => out.push(0x40 | len as u8),
+        // Marker 0x4F, then the length as an integer object.
+        Some(width) => {
+            out.extend_from_slice(&[0x4F, 0x10 | width.trailing_zeros() as u8]);
+            out.extend_from_slice(&len.to_be_bytes()[8 - width..]);
+        }
+    }
+    out.extend_from_slice(data);
+    let table = out.len() as u64;
+    for offset in PAYLOAD_OFFSETS {
+        out.extend_from_slice(&u64::from(offset).to_be_bytes()[8 - offset_size..]);
+    }
+    // Trailer: 6 unused bytes, offset size, reference size 1, object count, top object 0, offset
+    // table position.
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0, offset_size as u8, 1]);
+    out.extend_from_slice(&(offsets as u64).to_be_bytes());
+    out.extend_from_slice(&0u64.to_be_bytes());
+    out.extend_from_slice(&table.to_be_bytes());
+    out
+}
+
+/// Dictionary with one entry.
+fn dict<'a>(key: &'static str, value: Value<'a>) -> Value<'a> {
+    Value::Dict(vec![(Cow::Borrowed(key), value)])
+}
+
+/// Builds the payload plist from `data`: the shape byte and the data, see the top of the file.
+fn build(mut data: &[u8]) -> Vec<u8> {
+    let shape = byte(&mut data);
+    let pick = (shape >> 2) & 3;
+    let offset_size = 1 << ((shape >> 4) & 3);
+    match shape & 3 {
+        0 => known_layout(data, None, offset_size),
+        1 => known_layout(data, Some(1 << pick), offset_size),
+        2 => {
+            let bytes = Value::Data(Cow::Borrowed(data));
+            let plist = match pick {
+                0 => Value::Dict(vec![
+                    (Cow::Borrowed("params"), dict("data", bytes)),
+                    (Cow::Borrowed("x"), Value::Int(0)),
+                ]),
+                1 => {
+                    let text = Value::String(String::from_utf8_lossy(data));
+                    dict("params", dict("data", text))
+                }
+                2 => dict("x", dict("data", bytes)),
+                _ => dict("params", bytes),
+            };
+            plist.encode()
+        }
+        _ => {
+            let position = usize::from(u16::from_le_bytes([byte(&mut data), byte(&mut data)]));
+            let new = byte(&mut data);
+            let mut payload = known_layout(data, None, offset_size);
+            let len = payload.len();
+            payload[position % len] = new;
+            payload
+        }
+    }
+}
 
 /// Message with a header of `kind` and `payload`.
 fn message(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -95,11 +209,16 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(replies % REPLY_LEN, 0);
         return;
     }
-    let mut payload = Vec::new();
-    if flags & 1 != 0 {
-        payload.extend_from_slice(PAYLOAD_START);
-    }
-    payload.extend_from_slice(rest);
+    let payload = if flags & 16 != 0 {
+        build(rest)
+    } else {
+        let mut payload = Vec::new();
+        if flags & 1 != 0 {
+            payload.extend_from_slice(PAYLOAD_START);
+        }
+        payload.extend_from_slice(rest);
+        payload
+    };
     if HEADER_LEN + payload.len() > MAX_MESSAGE_LEN {
         return;
     }

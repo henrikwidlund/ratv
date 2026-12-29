@@ -164,7 +164,7 @@ to `params.data` of a full decode.
 
 | Bits | Use |
 |---|---|
-| 0 to 1 | Form. 0: the known layout, with the length as `write_payload` writes it. 1: the known layout, with the length as an integer object of the width of bits 2 to 3, also when the length does not fit (then its low bytes). 2: another layout, see bits 2 to 3. 3: form 0, and then one byte of the payload is replaced: the next 2 input bytes are the position, modulo the length of the payload, and the next byte is the new byte. |
+| 0 to 1 | Form. 0: the known layout, with the length as `write_payload` writes it. 1: the known layout, with the length as an integer object of the width of bits 2 to 3, also when the length does not fit (then its low bytes). 2: another layout, see bits 2 to 3. 3: form 0, and then one byte of the payload is replaced: the next 2 input bytes are the position, little-endian, modulo the length of the payload, and the next byte is the new byte. |
 | 2 to 3 | Form 1: width 1, 2, 4 or 8. Form 2: the plist that the encoder of the library writes for 0: `{"params": {"data": data}, "x": 0}`; 1: `{"params": {"data": text}}`, with the data as text and bytes that are not UTF-8 replaced; 2: `{"x": {"data": data}}`; 3: `{"params": data}`. |
 | 4 to 5 | Known layout: size of an offset, 1, 2, 4 or 8. |
 | 6 to 7 | Not used. |

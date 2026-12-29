@@ -32,10 +32,10 @@ the commit.
 
 ## 4. `datastream` target (`fuzz/fuzz_targets/datastream.rs`)
 
-- [ ] 4.1 Add the built payload of bit 4 as in design.md D3
-- [ ] 4.2 Update the first comment of the file: bit 4 and the shape byte; "Bits 4 to 7 are not used" names bits 5 to 7; `tools/fmt-comments.sh --check` passes
-- [ ] 4.3 Break checks at the places (a) to (c) of `datastream` in design.md D7; the times of the 5 runs of each place go into the commit message
-- [ ] 4.4 Coverage of a 60 s run: the lines 126, 213, 216 to 221, 236, 237 and 255 to 263 of `crates/ratv-airplay/src/datastream.rs` have a count above 0; the lines reached and the runs per second before and after go into the commit message
+- [x] 4.1 Add the built payload of bit 4 as in design.md D3
+- [x] 4.2 Update the first comment of the file: bit 4 and the shape byte; "Bits 4 to 7 are not used" names bits 5 to 7; `tools/fmt-comments.sh --check` passes
+- [x] 4.3 Break checks at the places (a) to (c) of `datastream` in design.md D7; the times of the 5 runs of each place go into the commit message
+- [x] 4.4 Coverage of a 60 s run: the lines 126, 213, 216 to 221, 236, 237 and 255 to 263 of `crates/ratv-airplay/src/datastream.rs` have a count above 0; the lines reached and the runs per second before and after go into the commit message
 
 ## 5. `dns` target (`fuzz/fuzz_targets/dns.rs`)
 
