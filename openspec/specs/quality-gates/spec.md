@@ -155,11 +155,11 @@ for 30 days.
 - **THEN** the run runs the other targets, fails, and uploads the input
 
 ### Requirement: Fuzz targets for the parsers
-The fuzz crate SHALL have the twelve targets `opack`, `tlv8`, `bplist`, `http`, `companion`,
-`mrp`, `dns`, `txt`, `credentials`, `archive`, `datastream` and `hap`. A change to a parser SHALL
-come with a fuzz target that calls the changed code. The targets `companion`, `datastream` and
-`http` SHALL also feed the input in chunks of changing size and compare the result with a decode
-in one piece.
+The fuzz crate SHALL have the thirteen targets `opack`, `tlv8`, `bplist`, `http`, `companion`,
+`mrp`, `dns`, `txt`, `credentials`, `archive`, `datastream`, `challenge` and `hap`. A change to a
+parser SHALL come with a fuzz target that calls the changed code. The targets `companion`,
+`datastream` and `http` SHALL also feed the input in chunks of changing size and compare the
+result with a decode in one piece.
 
 #### Scenario: New parser
 - **WHEN** a pull request adds a parser for a new message type
