@@ -16,7 +16,32 @@
 //! messages as in one piece, and it ends with an error if and only if the
 //! pass in one piece does.
 //!
-//! Bit 2 without bit 0 has no effect. The other bits are not used.
+//! Bit 3 builds one message (`build`): a short run does not find the end of
+//! a head. The bytes after the chunk sizes, and after the three bytes of bit
+//! 2 when they are there, are read as the parts of the message. The built
+//! bytes take their place before the steps of bit 1 and bit 0.
+//!
+//! A field is one length byte `L` and then `L % 32` bytes, or fewer at the
+//! end of the input. The first byte is the shape:
+//!
+//! - bits 0 to 1: start line. 0: three fields. 1: `RTSP/1.0` and two fields. 2: `HTTP/1.1` and two
+//!   fields. 3: `RTSP/1.0 200 OK`.
+//! - bits 2 to 3: number of header lines. Each is a field, `: ` and a field.
+//! - bit 4: adds the header `CSeq: ` with a field as its value.
+//! - bits 5 to 6: body. 0: no `Content-Length` header. 1: `Content-Length` is the length of the
+//!   body field. 2: it is that length plus 1 plus the next input byte. 3: its value is a field.
+//! - bit 7: with body 2, adds `MAX_BODY_LEN` to the value, so the parser refuses the message. Else
+//!   no effect.
+//!
+//! Then come the fields in this order: the start line, the header lines,
+//! the `CSeq` value, the value of body 3, the extra byte of body 2 (0 at the
+//! end of the input), the body. The body field is read and written in each
+//! body mode. The input bytes that are left come after the body as they
+//! are. The fields are used as they are, so a field can hold a space, a line
+//! break, a `:` or bytes that are not UTF-8.
+//!
+//! Bit 2 of the flags without bit 0 has no effect. Bits 4 to 7 of the flags
+//! are not used.
 #![no_main]
 
 mod answer;
@@ -24,7 +49,7 @@ mod chunks;
 
 use bytes::BytesMut;
 use libfuzzer_sys::fuzz_target;
-use ratv_airplay::http::{MAX_HEAD_LEN, Message};
+use ratv_airplay::http::{MAX_BODY_LEN, MAX_HEAD_LEN, Message};
 use ratv_airplay::{Channel, Error, FrameCipher, rtsp};
 
 /// Keys of the sender. The receiver uses them the other way around.
@@ -50,6 +75,84 @@ impl chunks::Stream for Channel {
     }
 }
 
+/// Takes one field from the start of `data`: a length byte `L`, then `L % 32`
+/// bytes, or fewer at the end of `data`. Empty when `data` is empty.
+fn field<'a>(data: &mut &'a [u8]) -> &'a [u8] {
+    let Some((&len, rest)) = data.split_first() else {
+        return &[];
+    };
+    let (field, rest) = rest.split_at(usize::from(len % 32).min(rest.len()));
+    *data = rest;
+    field
+}
+
+/// Builds one message from `data`, see the top of the file. `None` when
+/// `data` is empty.
+fn build(data: &[u8]) -> Option<Vec<u8>> {
+    let (&shape, mut data) = data.split_first()?;
+    let mut out = Vec::with_capacity(data.len() + 128);
+    let fields = match shape & 3 {
+        0 => 3,
+        1 => {
+            out.extend_from_slice(b"RTSP/1.0 ");
+            2
+        }
+        2 => {
+            out.extend_from_slice(b"HTTP/1.1 ");
+            2
+        }
+        _ => {
+            out.extend_from_slice(b"RTSP/1.0 200 OK");
+            0
+        }
+    };
+    for i in 0..fields {
+        if i > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(field(&mut data));
+    }
+    out.extend_from_slice(b"\r\n");
+    for _ in 0..shape >> 2 & 3 {
+        out.extend_from_slice(field(&mut data));
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(field(&mut data));
+        out.extend_from_slice(b"\r\n");
+    }
+    if shape & 0x10 != 0 {
+        out.extend_from_slice(b"CSeq: ");
+        out.extend_from_slice(field(&mut data));
+        out.extend_from_slice(b"\r\n");
+    }
+    let mode = shape >> 5 & 3;
+    let value = if mode == 3 { field(&mut data) } else { &[] };
+    let mut extra = 0;
+    if mode == 2
+        && let Some((&byte, rest)) = data.split_first()
+    {
+        extra = usize::from(byte);
+        data = rest;
+    }
+    let body = field(&mut data);
+    if mode != 0 {
+        out.extend_from_slice(b"Content-Length: ");
+        match mode {
+            1 => out.extend_from_slice(body.len().to_string().as_bytes()),
+            2 => {
+                let over = if shape & 0x80 != 0 { MAX_BODY_LEN } else { 0 };
+                let len = body.len() + 1 + extra + over;
+                out.extend_from_slice(len.to_string().as_bytes());
+            }
+            _ => out.extend_from_slice(value),
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+    out.extend_from_slice(data);
+    Some(out)
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((&flags, data)) = data.split_first() else {
         return;
@@ -64,6 +167,16 @@ fuzz_target!(|data: &[u8]| {
         (Some(*change), rest)
     } else {
         (None, rest)
+    };
+    let built;
+    let rest = if flags & 8 != 0 {
+        let Some(message) = build(rest) else {
+            return;
+        };
+        built = message;
+        &built[..]
+    } else {
+        rest
     };
     let mut long = Vec::new();
     let rest = if flags & 2 != 0 {

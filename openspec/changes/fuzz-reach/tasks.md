@@ -23,10 +23,10 @@ temporary `panic!` that a 60 s run with the command of design.md D5 must reach, 
 
 ## 3. `http` target (`fuzz/fuzz_targets/http.rs`)
 
-- [ ] 3.1 Add the built message of bit 3 as in design.md D3
-- [ ] 3.2 Update the first comment of the file: bit 3, the shape byte and the fields; "The other bits are not used" names bits 4 to 7
-- [ ] 3.3 Break check: a panic where a message of a built input has a body that is not empty fails a 60 s run with an empty corpus folder in the first 10 s; the time goes into the commit message
-- [ ] 3.4 Coverage of a 60 s run: the lines 142, 143, 188 and 192 to 194 of `crates/ratv-airplay/src/http.rs` are reached; the lines reached go into the commit message
+- [x] 3.1 Add the built message of bit 3 as in design.md D3
+- [x] 3.2 Update the first comment of the file: bit 3, the shape byte and the fields; "The other bits are not used" names bits 4 to 7
+- [x] 3.3 Break check: a panic where a message of a built input has a body that is not empty fails a 60 s run with an empty corpus folder in the first 10 s; the time goes into the commit message
+- [x] 3.4 Coverage of a 60 s run: the lines 142, 143, 188 and 192 to 194 of `crates/ratv-airplay/src/http.rs` are reached; the lines reached go into the commit message
 
 ## 4. `credentials` target (`fuzz/fuzz_targets/credentials.rs`)
 
