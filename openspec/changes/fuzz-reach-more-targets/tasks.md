@@ -18,10 +18,10 @@ the commit.
 
 ## 2. `companion` target (`fuzz/fuzz_targets/companion.rs`)
 
-- [ ] 2.1 Add the built message of bit 2 as in design.md D2: the frame, byte A, byte B, the key table, the values
-- [ ] 2.2 Update the first comment of the file: bit 2 and the layout of the built message; `tools/fmt-comments.sh --check` passes
-- [ ] 2.3 Break checks at the places (a) to (e) of `companion` in design.md D7; the times of the 5 runs of each place go into the commit message
-- [ ] 2.4 Coverage of a 60 s run: the lines of the `companion` row of design.md "Context" have a count above 0, of `text_input.rs` the lines 112 to 122; the lines reached and the runs per second before and after go into the commit message
+- [x] 2.1 Add the built message of bit 2 as in design.md D2: the frame, byte A, byte B, the key table, the values
+- [x] 2.2 Update the first comment of the file: bit 2 and the layout of the built message; `tools/fmt-comments.sh --check` passes
+- [x] 2.3 Break checks at the places (a) to (e) of `companion` in design.md D7; the times of the 5 runs of each place go into the commit message
+- [x] 2.4 Coverage of a 60 s run: the lines of the `companion` row of design.md "Context" have a count above 0, of `text_input.rs` the lines 112 to 122; the lines reached and the runs per second before and after go into the commit message
 
 ## 3. `archive` target (`fuzz/fuzz_targets/archive.rs`)
 

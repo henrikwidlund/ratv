@@ -113,25 +113,34 @@ that the readers use (`_tiD`, `_tiV`, `_sid`, `_vol`, `MessageKeyVolume`, `Media
 `GuideSupportedKey`, `_i`), modulo the table length plus 1. The last index means a text field as
 the key.
 
-A value is a type byte, modulo 9, and its bytes:
+Bits 6 and 7 of byte B count only when `_c` is a dictionary (B is not 0 or 1). Bit 7 puts two
+entries first: `AppInfos` with the bytes of a type 5 value (no type byte is read), and
+`AppCountKey` with a value. Bit 6 puts `_tiD` with data of a field after them. The `B % 8` entries
+come last. A reader takes the first entry with a key, so a later entry with the same key is not
+read. Reason: with the table alone, the break check of place (a) failed (0 of 5 runs), and a
+`_tiC` event with `_tiD` as data was reached below 10 s in only 1 of 5 runs.
+
+A value is a type byte, modulo 10, and its bytes:
 
 | Type | Value |
 |---|---|
-| 0 | Integer of 8 input bytes |
-| 1 | Float of the bits of 8 input bytes |
-| 2 | Boolean of one input byte |
+| 0 | Integer of 8 input bytes, little-endian |
+| 1 | Float of the bits of 8 input bytes, little-endian |
+| 2 | Boolean: the low bit of one input byte |
 | 3 | Text of a field (bytes that are not UTF-8 are replaced) |
 | 4 | Data of a field |
-| 5 | Dictionary with one entry: a text field as the key, and a dictionary with the members `LocalizedAppName` (a text field), `ImageKey` (a data field), `ApplicationTypeKey` and `ApplicationGenreKey` (integers of one input byte). For each member, 2 bits of one input byte pick: not there, the right type, the right type with an empty value or 0, another type (a boolean) |
+| 5 | Dictionary with one entry: a text field as the key, and a dictionary with the members `LocalizedAppName` (a text field), `ImageKey` (a data field), `ApplicationTypeKey` and `ApplicationGenreKey` (integers of one input byte). For each member, 2 bits of one input byte pick, the first member in the low bits: 0 not there, 1 the right type from the input, 2 an empty text, empty data or 0, 3 a boolean. Only pick 1 reads input bytes |
 | 6 | Array: one input byte, modulo 4, is the number of values |
 | 7 | Dictionary: one input byte, modulo 4, is the number of entries, each as an entry of the content |
-| 8 | Text of 1 to 3 decimal numbers with `.` between them. One input byte, modulo 3, plus 1 is the count. The first number is 599 plus one input byte modulo 3, the second is 19 plus one input byte modulo 3, the third is the decimal number of 5 input bytes, which can be too large for 32 bits |
+| 8 | Text of 1 to 3 decimal numbers with `.` between them. One input byte, modulo 3, plus 1 is the count. The first number is 599 plus one input byte modulo 3, the second is 19 plus one input byte modulo 3, the third is the decimal number of 5 input bytes, little-endian, which can be too large for 32 bits. Only the numbers of the count read input bytes |
+| 9 | Integer of one input byte, 0 to 255 |
 
 Types 6 and 7 nest at most 3 deep. Below that they count as type 0. A built frame above the frame
 limit of the target gives the same error as a frame of that size in the input; no check changes.
 
 The bytes are read in this order: the type byte of the frame, byte A, the bytes of `_t`, `_i`,
-`_x`, `_ec`, `_em` and `_ed` where byte A asks for them, byte B, and the entries of the content.
+`_x`, `_ec`, `_em` and `_ed` where byte A asks for them, byte B, the bytes of the two entries of
+bit 7, the field of bit 6, and the entries of the content.
 
 Type 8 gives the source versions around "600.20", so `has_toggle_captions` gets each order of
 its compare. Type 4 under `_tiD` reaches the start of `text_input::payload`: the version and the
@@ -356,9 +365,10 @@ Each target gets its own commit. The times of the 5 runs of each place go into t
 that commit.
 
 After the panics are removed, `cargo +nightly fuzz coverage` on one 60 s run gives the lines
-reached. The lines of the table in "Context" must have a count above 0. The `llvm-cov` and
-`llvm-profdata` tools must have the LLVM version of the nightly compiler; on 2026-12-29 the tools
-of the stable toolchain had it.
+reached. The lines of the table in "Context" must have a count above 0. A line with no count
+region, or one that no kept input reaches, is proved with a break check instead. The `llvm-cov`
+and `llvm-profdata` tools must have the LLVM version of the nightly compiler; on 2026-12-29 the
+tools of the stable toolchain had it.
 
 When a proof does not hold, or a line of the table has the count 0, the task stays open: the
 built read is changed until the proof holds, or the work stops and the maintainer is asked. A
