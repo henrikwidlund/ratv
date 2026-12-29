@@ -125,6 +125,130 @@ struct Log {
     not_supported: Vec<i32>,
     /// How the client closed the control, event and data connections.
     closes: ClientCloses,
+    /// `WWW-Authenticate` value of the 401 answer to a SETUP without
+    /// `Authorization`. `None`: the device asks for no password.
+    challenge: Option<&'static str>,
+    /// The password of the device. A request with an `Authorization` value
+    /// other than the answer to [`CHALLENGE`] with this password gets 401.
+    password: Option<&'static str>,
+    /// Each request on the control connection after pair-verify.
+    requests: Vec<Request>,
+}
+
+/// Realm of [`CHALLENGE`].
+const REALM: &str = "airplay";
+/// Nonce of [`CHALLENGE`].
+const NONCE: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+/// The password challenge, in the form of a real device.
+const CHALLENGE: &str = r#"Digest realm="airplay", nonce="QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=""#;
+
+/// A request on the control connection after pair-verify.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Request {
+    method: String,
+    uri: String,
+    cseq: Option<u32>,
+    authorization: Option<String>,
+    body: bytes::Bytes,
+    /// The device answered with status 401.
+    refused: bool,
+}
+
+/// The `Authorization` value that answers [`CHALLENGE`] with `password`, for
+/// a request with `method` and `uri`.
+fn authorization(password: &str, method: &str, uri: &str) -> String {
+    let user = password_hash(password);
+    let request = md5_hex(&format!("{method}:{uri}"));
+    let response = md5_hex(&format!("{user}:{NONCE}:{request}"));
+    format!(
+        r#"Digest username="AirPlay", realm="{REALM}", nonce="{NONCE}", uri="{uri}", response="{response}""#
+    )
+}
+
+/// The hash of `password` that the client keeps for [`CHALLENGE`].
+fn password_hash(password: &str) -> String {
+    md5_hex(&format!("AirPlay:{REALM}:{password}"))
+}
+
+/// MD5 of `text` as lower-case hex text.
+fn md5_hex(text: &str) -> String {
+    use md5::{Digest, Md5};
+    use std::fmt::Write;
+
+    Md5::digest(text).iter().fold(String::new(), |mut hex, b| {
+        write!(hex, "{b:02x}").unwrap();
+        hex
+    })
+}
+
+/// Logs `req` in `requests`. Returns true if it gets 401: a SETUP without
+/// `Authorization` while the device has a challenge, an `Authorization`
+/// value that is not the answer for the password of the device, or the
+/// request that `fault` names.
+fn refuses(req: &Message, log: &Arc<Watched<Log>>, fault: Fault) -> bool {
+    let (method, uri) = (req.method().unwrap(), req.uri().unwrap());
+    let value = req.header("Authorization");
+    let mut l = log.lock().unwrap();
+    let expected = l.password.map(|p| authorization(p, method, uri));
+    let wrong = if value.is_some() {
+        expected.as_deref() != value
+    } else {
+        method == "SETUP" && l.challenge.is_some()
+    };
+    // Only the events SETUP has this key.
+    let data_setup = method == "SETUP"
+        && bplist::decode(&req.body()).is_ok_and(|b| b.get("isRemoteControlOnly").is_none());
+    let refused = wrong
+        || match fault {
+            Fault::Record401 => method == "RECORD",
+            Fault::DataSetup401 => data_setup,
+            _ => false,
+        };
+    l.requests.push(Request {
+        method: method.to_owned(),
+        uri: uri.to_owned(),
+        cseq: req.cseq(),
+        authorization: value.map(str::to_owned),
+        body: req.body(),
+        refused,
+    });
+    refused
+}
+
+/// Reads the next request on the control connection, like [`try_read_msg`].
+/// After pair-verify (`verified`), a request that [`refuses`] names is
+/// answered with 401 here, and the request after it is read.
+async fn next_request(
+    s: &mut TcpStream,
+    ch: &mut Channel,
+    log: &Arc<Watched<Log>>,
+    fault: Fault,
+    verified: bool,
+) -> std::io::Result<Option<Message>> {
+    loop {
+        match try_read_msg(s, ch).await? {
+            Some(req) if verified && refuses(&req, log, fault) => {
+                reply_unauthorized(s, ch, &req, log).await;
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
+/// Answers `req` with status 401 and the challenge of the device, if it has
+/// one. A write error is ignored, as in [`reply`].
+async fn reply_unauthorized(
+    s: &mut TcpStream,
+    ch: &mut Channel,
+    req: &Message,
+    log: &Arc<Watched<Log>>,
+) {
+    let cseq = req.cseq().map_or_default(|c| c.to_string());
+    let challenge = log.lock().unwrap().challenge;
+    let mut headers = vec![("CSeq", &cseq[..]), ("Content-Length", "0")];
+    headers.extend(challenge.map(|c| ("WWW-Authenticate", c)));
+    ch.send_response(req.protocol(), 401, "Unauthorized", &headers, b"");
+    let _ = s.write_all(&ch.take_transmit()).await;
 }
 
 fn credentials() -> Credentials {
@@ -249,6 +373,10 @@ enum Fault {
     DropData,
     /// Feedback requests get no answer.
     NoFeedback,
+    /// RECORD gets status 401.
+    Record401,
+    /// The data stream SETUP gets status 401.
+    DataSetup401,
 }
 
 struct Device {
@@ -341,7 +469,7 @@ async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
     let mut refused_data = None;
 
     let eof = loop {
-        let req = match try_read_msg(&mut s, &mut ch).await {
+        let req = match next_request(&mut s, &mut ch, &log, fault, secret.is_some()).await {
             Ok(Some(req)) => req,
             end => break end.is_ok(),
         };
@@ -390,8 +518,11 @@ async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
                     )])
                     .encode();
                     match fault {
-                        Fault::DataPort => {}
-                        Fault::Record => continue,
+                        // The client does not connect to the data port.
+                        Fault::DataPort | Fault::Record401 => {}
+                        // With `DataSetup401`, this SETUP was refused before
+                        // and does not come here.
+                        Fault::Record | Fault::DataSetup401 => continue,
                         Fault::DeviceInfo => {
                             let listener = socket.listen(8).unwrap();
                             spawn_fake(&log, silent_data_stream(listener, log.clone()));

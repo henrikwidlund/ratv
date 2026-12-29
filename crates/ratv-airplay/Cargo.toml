@@ -15,6 +15,7 @@ ratv-codec.workspace = true
 ratv-hap.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
+md-5.workspace = true
 
 [dev-dependencies]
 allocation-counter.workspace = true

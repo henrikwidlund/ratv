@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::{Argument, Credentials, Error, MacAddress, rng};
+use crate::{Argument, Credentials, Error, MacAddress, SecretString, rng};
 
 /// Options for connecting to a device.
 ///
@@ -116,6 +116,15 @@ pub struct ClientOptions {
     /// nothing plays, it presses the `PlayPause` key, which goes to the app
     /// on the screen. The rules are in its docs. The default is false.
     pub play_pause_key_when_nothing_plays: bool,
+    /// AirPlay password of the device ("Require Password" in its AirPlay
+    /// settings). Used by the MRP connect. `None` by default.
+    ///
+    /// When the device asks for the password and this is `None`, the MRP
+    /// connect fails with an error for which `Error::is_password_required`
+    /// is true. When the device does not accept the password,
+    /// `Error::is_password_rejected` is true. Every text is used as it is,
+    /// also an empty one.
+    pub airplay_password: Option<SecretString>,
 }
 
 impl ClientOptions {
@@ -186,6 +195,7 @@ impl Default for ClientOptions {
             skip_only_apps: vec!["com.disney.disneyplus".into()],
             seek_skips_while_paused: true,
             play_pause_key_when_nothing_plays: false,
+            airplay_password: None,
         }
     }
 }
@@ -259,6 +269,19 @@ mod tests {
         assert_eq!(c.skip_only_apps, ["com.disney.disneyplus"]);
         assert!(c.seek_skips_while_paused);
         assert!(!c.play_pause_key_when_nothing_plays);
+        assert!(c.airplay_password.is_none());
+    }
+
+    #[test]
+    fn debug_hides_the_airplay_password() {
+        let c = ClientOptions {
+            airplay_password: Some(SecretString::from("hunter2-airplay")),
+            ..ClientOptions::default()
+        };
+        // The copy holds the password too.
+        let text = format!("{c:?} {:?}", c.clone());
+        assert!(text.contains("airplay_password: Some("), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
     }
 
     #[test]

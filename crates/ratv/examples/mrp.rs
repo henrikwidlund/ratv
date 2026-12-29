@@ -8,10 +8,12 @@
 //! The port is the one of the `_airplay._tcp` service (usually 7000).
 //! Companion credentials from `cargo run --example companion -- <ip:port> pair <file>` also work.
 //!
-//! Commands: `watch` (print now playing changes for 30 s), `play`, `pause`,
-//! `toggle`, `next`, `previous`, `stop`, `seek=<seconds>`, `skip=<seconds>`,
-//! `volume=<0..1>`, and buttons `up`, `down`, `left`, `right`, `select`,
-//! `menu`, `home`.
+//! Commands: `watch` (print now playing changes for 30 s), `watch=<seconds>`,
+//! `play`, `pause`, `toggle`, `next`, `previous`, `stop`, `seek=<seconds>`,
+//! `skip=<seconds>`, `volume=<0..1>`, and buttons `up`, `down`, `left`,
+//! `right`, `select`, `menu`, `home`.
+//! Set `AIRPLAY_PASSWORD` to connect with the AirPlay password of the TV
+//! ("Require Password" in its AirPlay settings).
 //! Set `RUST_LOG=ratv=trace` to log messages.
 
 #[path = "common/credentials.rs"]
@@ -22,6 +24,7 @@ use std::io::BufRead;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
 
+use ratv::SecretString;
 use ratv::mrp::{self, Button, Client, ClientOptions, Command, PairOptions};
 
 #[tokio::main(flavor = "current_thread")]
@@ -48,7 +51,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let credentials = credentials::load(args.get(1).ok_or("missing credentials file")?)?;
     let command = args.get(2).map_or("watch", String::as_str);
 
-    let client = Client::connect(addr, &credentials, &ClientOptions::default()).await?;
+    let mut options = ClientOptions::default();
+    options.airplay_password = std::env::var("AIRPLAY_PASSWORD")
+        .ok()
+        .map(SecretString::from);
+    let client = match Client::connect(addr, &credentials, &options).await {
+        Ok(client) => client,
+        Err(err) => {
+            println!(
+                "connect failed: {err} (password required: {}, password rejected: {})",
+                err.is_password_required(),
+                err.is_password_rejected()
+            );
+            return Err(err.into());
+        }
+    };
     println!("connected to {}", client.device_info().name);
     // Close also after a failed command.
     let result = run(&client, command).await;
@@ -89,9 +106,11 @@ async fn run(client: &Client, command: &str) -> Result<(), Box<dyn std::error::E
         (None, "next") => client.command(Command::NextTrack).await?,
         (None, "previous") => client.command(Command::PreviousTrack).await?,
         (None, "stop") => client.command(Command::Stop).await?,
-        (None, "watch") => watch(client).await,
+        (None, "watch") => watch(client, 30).await,
         (None, cmd) => {
-            if let Some(v) = value("seek=") {
+            if let Some(v) = command.strip_prefix("watch=") {
+                watch(client, v.parse()?).await;
+            } else if let Some(v) = value("seek=") {
                 client.seek(v?).await?;
             } else if let Some(v) = value("skip=") {
                 client.skip(v?).await?;
@@ -105,9 +124,9 @@ async fn run(client: &Client, command: &str) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-async fn watch(client: &Client) {
+async fn watch(client: &Client, seconds: u64) {
     let mut rx = client.now_playing();
-    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    let end = tokio::time::Instant::now() + Duration::from_secs(seconds);
     loop {
         {
             let np = rx.borrow_and_update();

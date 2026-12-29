@@ -2,10 +2,13 @@
 //! allocations. The counter is per thread.
 
 use std::hint::black_box;
+use std::net::Ipv4Addr;
 
 use allocation_counter::measure;
 use bytes::BytesMut;
 use ratv_airplay::datastream::DataStream;
+use ratv_airplay::http::{Message, write_response};
+use ratv_airplay::rtsp::{Challenge, Session};
 use ratv_airplay::{Channel, FrameCipher};
 
 /// One MRP message with a varint length prefix.
@@ -113,6 +116,79 @@ fn data_stream_split_read() {
     round();
     let info = measure(|| (0..ROUNDS).for_each(|_| round()));
     assert_eq!(info.count_total, 0, "split read allocated {info:?}");
+}
+
+#[test]
+fn requests_with_a_password() {
+    let mut reply = BytesMut::new();
+    write_response(
+        "RTSP/1.0",
+        401,
+        "Unauthorized",
+        &[("WWW-Authenticate", r#"Digest realm="airplay", nonce="abc""#)],
+        b"",
+        &mut reply,
+    );
+    let reply = Message::parse(&mut reply).unwrap().unwrap();
+    let mut session = Session::new(Ipv4Addr::LOCALHOST.into(), 1, 2, 3);
+    session.set_password(&Challenge::parse(&reply).unwrap(), "secret");
+    let mut channel = Channel::new();
+    // CSeq and `Authorization` value of the one queued request.
+    let sent = |channel: &mut Channel| {
+        let request = Message::parse(&mut channel.take_transmit())
+            .unwrap()
+            .unwrap();
+        let value = request.header("Authorization").unwrap().to_owned();
+        (request.cseq().unwrap(), value)
+    };
+    // The first requests size the buffers and move `tx` to shared storage.
+    // RECORD has the session URL, the longest URI.
+    for _ in 0..ROUNDS {
+        session.record(&mut channel);
+        assert!(!channel.take_transmit().is_empty());
+    }
+    session.record(&mut channel);
+    let (_, record) = sent(&mut channel);
+    session.feedback(&mut channel);
+    let (first, feedback) = sent(&mut channel);
+    assert!(feedback.contains(r#"uri="/feedback""#), "{feedback}");
+
+    // Reading the requests back allocates, so it is done after the measure.
+    let mut wire = BytesMut::with_capacity(ROUNDS * 1024);
+    let info = measure(|| {
+        // Each request writes another header value than the one before it.
+        for _ in 0..ROUNDS {
+            session.record(black_box(&mut channel));
+            wire.extend_from_slice(&channel.take_transmit());
+            session.feedback(black_box(&mut channel));
+            wire.extend_from_slice(&channel.take_transmit());
+        }
+        session.teardown(&mut channel);
+        wire.extend_from_slice(&channel.take_transmit());
+    });
+    assert_eq!(info.count_total, 0, "requests allocated {info:?}");
+
+    // Each measured request has its own CSeq and the answer for its method
+    // and URI.
+    assert_ne!(record, feedback);
+    for round in 0..ROUNDS as u32 {
+        let request = Message::parse(&mut wire).unwrap().unwrap();
+        assert_eq!(request.cseq(), Some(first + 1 + 2 * round));
+        assert_eq!(request.method(), Some("RECORD"));
+        assert_eq!(request.header("Authorization"), Some(&record[..]));
+        let request = Message::parse(&mut wire).unwrap().unwrap();
+        assert_eq!(request.cseq(), Some(first + 2 + 2 * round));
+        assert_eq!(request.uri(), Some("/feedback"));
+        assert_eq!(request.header("Authorization"), Some(&feedback[..]));
+    }
+    let teardown = Message::parse(&mut wire).unwrap().unwrap();
+    assert_eq!(teardown.method(), Some("TEARDOWN"));
+    let value = teardown.header("Authorization").unwrap();
+    assert_ne!(value, feedback);
+    // Same URI as RECORD, another method.
+    assert_eq!(value.len(), record.len());
+    assert_ne!(value, record);
+    assert!(wire.is_empty());
 }
 
 #[test]

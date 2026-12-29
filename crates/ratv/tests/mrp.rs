@@ -4127,3 +4127,290 @@ async fn command_allocations() {
     );
     assert_eq!(with_app, without_app);
 }
+
+/// Options with the AirPlay password `password`.
+fn options_with_password(password: &str) -> ClientOptions {
+    let mut options = options();
+    options.airplay_password = Some(ratv::SecretString::from(password));
+    options
+}
+
+/// Makes `log` a device that asks for the password `secret`.
+fn require_password(log: &Fake) {
+    let mut log = log.lock().unwrap();
+    log.challenge = Some(CHALLENGE);
+    log.password = Some("secret");
+}
+
+/// A fake device that asks for the password `secret`.
+async fn start_password_device(fault: Fault) -> Device {
+    let device = start_faulty_device(fault).await;
+    require_password(&device.log);
+    device
+}
+
+/// Fails unless `request` carries the answer to [`CHALLENGE`] with
+/// `password` for its own method and URI.
+#[track_caller]
+fn assert_answer(request: &Request, password: &str) {
+    let expected = authorization(password, &request.method, &request.uri);
+    assert_eq!(request.authorization.as_deref(), Some(&expected[..]));
+}
+
+/// The methods of `requests`, in order.
+fn methods(requests: &[Request]) -> Vec<&str> {
+    requests.iter().map(|r| &r.method[..]).collect()
+}
+
+/// With the right password, the first SETUP is sent once more with the
+/// answer, and every later request carries the answer for its own method
+/// and URI.
+#[tokio::test]
+async fn airplay_password_accepted() {
+    let device = start_password_device(Fault::None).await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options_with_password("secret"))
+        .await
+        .unwrap();
+    assert!(client.is_connected());
+    // The first feedback request comes after 2 s.
+    device.log.wait(|l| l.feedback >= 1).await;
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    assert!(log.teardown);
+    let requests = &log.requests;
+    let [first, second, ..] = &requests[..] else {
+        panic!("{requests:?}");
+    };
+    // The challenge for the first SETUP, which follows the two pair-verify
+    // requests.
+    assert_eq!((&first.method[..], first.cseq), ("SETUP", Some(2)));
+    assert_eq!(first.authorization, None);
+    assert!(first.refused);
+    // The same SETUP as a new request.
+    assert_eq!((&second.method[..], second.cseq), ("SETUP", Some(3)));
+    assert_eq!(second.uri, first.uri);
+    assert_eq!(second.body, first.body);
+    assert!(!second.body.is_empty());
+    for (request, cseq) in requests[1..].iter().zip(3..) {
+        assert_answer(request, "secret");
+        assert_eq!(request.cseq, Some(cseq));
+        assert!(!request.refused, "{request:?}");
+    }
+    let methods = methods(requests);
+    assert_eq!(methods[..4], ["SETUP", "SETUP", "RECORD", "SETUP"]);
+    assert_eq!(methods.last(), Some(&"TEARDOWN"));
+    assert!(methods[4..methods.len() - 1].iter().all(|m| *m == "POST"));
+    assert_eq!(methods.len() - 5, log.feedback);
+    // The feedback request has its own URI in the answer.
+    assert_eq!(requests[4].uri, "/feedback");
+    assert_ne!(requests[4].uri, first.uri);
+}
+
+/// A device that asks for no password gets no `Authorization` header, also
+/// when a password is set.
+#[tokio::test]
+async fn airplay_password_not_sent_without_challenge() {
+    let device = start_device().await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let client = Client::connect(addr, &credentials(), &options_with_password("secret"))
+        .await
+        .unwrap();
+    // The first feedback request comes after 2 s.
+    device.log.wait(|l| l.feedback >= 1).await;
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    assert!(log.requests.iter().any(|r| r.uri == "/feedback"));
+    assert_eq!(
+        methods(&log.requests)[..3],
+        ["SETUP", "RECORD", "SETUP"],
+        "{:?}",
+        log.requests
+    );
+    assert_eq!(log.requests.last().unwrap().method, "TEARDOWN");
+    for request in &log.requests {
+        assert_eq!(request.authorization, None, "{request:?}");
+        assert!(!request.refused, "{request:?}");
+    }
+}
+
+/// Without a password, a challenge fails the connect. The SETUP is not sent
+/// again, and TEARDOWN carries no answer.
+#[tokio::test]
+async fn airplay_password_required() {
+    let device = start_password_device(Fault::None).await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let err = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Airplay(ratv_airplay::Error::PasswordRequired)),
+        "{err:?}"
+    );
+    assert!(err.is_password_required());
+    assert!(!err.is_password_rejected());
+    assert!(err.is_rejected());
+    assert!(!err.is_auth());
+    assert!(!err.is_transient());
+    // Control. The events connection was not made.
+    device.log.assert_closes(1).await;
+    let log = device.log.lock().unwrap();
+    assert!(log.teardown);
+    assert_eq!(methods(&log.requests), ["SETUP", "TEARDOWN"]);
+    assert!(log.requests[0].refused);
+    assert!(log.requests.iter().all(|r| r.authorization.is_none()));
+}
+
+/// A wrong password fails the connect after one answer: no third SETUP.
+#[tokio::test]
+async fn airplay_password_wrong() {
+    let device = start_password_device(Fault::None).await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let err = Client::connect(addr, &credentials(), &options_with_password("wrong"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Airplay(ratv_airplay::Error::PasswordRejected)),
+        "{err:?}"
+    );
+    assert!(err.is_password_rejected());
+    assert!(!err.is_password_required());
+    assert!(err.is_rejected());
+    assert!(!err.is_auth());
+    assert!(!err.is_transient());
+    // Control. The events connection was not made.
+    device.log.assert_closes(1).await;
+    let log = device.log.lock().unwrap();
+    assert_eq!(methods(&log.requests), ["SETUP", "SETUP", "TEARDOWN"]);
+    assert_eq!(log.requests[0].authorization, None);
+    // The answers are made with the wrong password, so the device refuses
+    // TEARDOWN too.
+    for request in &log.requests[1..] {
+        assert_answer(request, "wrong");
+        assert!(request.refused, "{request:?}");
+    }
+}
+
+/// Status 401 for RECORD or for the data stream SETUP, after the answer was
+/// accepted for the first SETUP, is a rejected password. Without an answer
+/// it stays status 401.
+#[tokio::test]
+async fn airplay_password_refused_after_the_answer() {
+    for (fault, refused) in [(Fault::Record401, "RECORD"), (Fault::DataSetup401, "SETUP")] {
+        let device = start_password_device(fault).await;
+        let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+        let err = Client::connect(addr, &credentials(), &options_with_password("secret"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Airplay(ratv_airplay::Error::PasswordRejected)),
+            "{refused}: {err:?}"
+        );
+        // Control and events. The data connection was not made.
+        device.log.assert_closes(2).await;
+        {
+            let log = device.log.lock().unwrap();
+            assert!(log.teardown);
+            let requests = &log.requests;
+            assert_eq!(
+                methods(requests),
+                ["SETUP", "SETUP", "RECORD", "SETUP", "TEARDOWN"]
+            );
+            let at = if refused == "RECORD" { 2 } else { 3 };
+            for (i, request) in requests.iter().enumerate().skip(1) {
+                assert_answer(request, "secret");
+                assert_eq!(request.refused, i == at, "{request:?}");
+            }
+        }
+
+        // The same answers from a device that sent no challenge.
+        let device = start_faulty_device(fault).await;
+        let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+        let err = Client::connect(addr, &credentials(), &options_with_password("secret"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Airplay(ratv_airplay::Error::Status(401))),
+            "{refused}: {err:?}"
+        );
+        assert!(!err.is_password_rejected());
+        assert!(!err.is_password_required());
+        device.log.assert_closes(2).await;
+        let log = device.log.lock().unwrap();
+        assert!(log.teardown);
+        assert!(log.requests.iter().all(|r| r.authorization.is_none()));
+    }
+}
+
+/// A challenge that is not a Digest challenge without `qop` is not answered,
+/// with or without a password set.
+#[tokio::test]
+async fn airplay_password_not_sent_for_other_challenges() {
+    for challenge in [
+        r#"Basic realm="airplay""#,
+        r#"Digest realm="airplay", nonce="QUJDREVG", qop="auth""#,
+    ] {
+        for options in [options_with_password("secret"), options()] {
+            let device = start_device().await;
+            device.log.lock().unwrap().challenge = Some(challenge);
+            let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+            let err = Client::connect(addr, &credentials(), &options)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Airplay(ratv_airplay::Error::Status(401))),
+                "{challenge}: {err:?}"
+            );
+            assert!(!err.is_password_required());
+            assert!(!err.is_password_rejected());
+            // Control. The events connection was not made.
+            device.log.assert_closes(1).await;
+            let log = device.log.lock().unwrap();
+            assert!(log.teardown);
+            assert_eq!(methods(&log.requests), ["SETUP", "TEARDOWN"]);
+            assert!(log.requests.iter().all(|r| r.authorization.is_none()));
+        }
+    }
+}
+
+/// A connect that starts again after a stall answers the challenge of the
+/// new connection.
+#[tokio::test]
+async fn airplay_password_after_stalled_record() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (first, second) = (Fake::default(), Fake::default());
+    require_password(&first);
+    require_password(&second);
+    let devices = vec![
+        (first.clone(), Fault::Record),
+        (second.clone(), Fault::None),
+    ];
+    spawn_fake(&first, serve(listener, devices));
+    let mut options = options_with_password("secret");
+    options.stall_timeout = Some(Duration::from_millis(200));
+    let client = Client::connect(addr, &credentials(), &options)
+        .await
+        .unwrap();
+    // Control and events. The data connection was not made.
+    assert_dropped(&first, 2).await;
+    for log in [&first, &second] {
+        let log = log.lock().unwrap();
+        let requests = &log.requests;
+        assert_eq!(
+            methods(requests)[..4],
+            ["SETUP", "SETUP", "RECORD", "SETUP"]
+        );
+        assert_eq!(requests[0].authorization, None);
+        assert!(requests[0].refused);
+        for request in &requests[1..] {
+            assert_answer(request, "secret");
+            assert!(!request.refused, "{request:?}");
+        }
+    }
+    drop(client);
+    second.assert_closes(3).await;
+}

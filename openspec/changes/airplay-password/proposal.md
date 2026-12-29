@@ -30,8 +30,8 @@ helpers are new methods. A caller that matched `Error::Airplay(Status(401))` for
 
 Protocol messages: RTSP `SETUP`, `RECORD`, `TEARDOWN` and `POST /feedback` on the AirPlay control
 connection, with the headers `WWW-Authenticate` (from the device) and `Authorization` (from the
-library), in the form of RFC 2069 Digest with MD5. Checked on tvOS 27.3.1: the challenge. Not
-checked yet: the answer with a password.
+library), in the form of RFC 2069 Digest with MD5. Checked on tvOS 27.3.1: the challenge, and on
+2026-12-29 the answer with a password (`design.md`, Open Questions).
 
 New dependency: `md-5` (RustCrypto), license MIT OR Apache-2.0, for `ratv-airplay`. Approved by
 the maintainer on 2026-12-29. It is built only with the feature `mrp` of `ratv`, which turns on
@@ -47,6 +47,7 @@ the maintainer on 2026-12-29. It is built only with the feature `mrp` of `ratv`,
 - `error-model`: `ratv_airplay::Error` gets `PasswordRequired` and `PasswordRejected`, and the
   error helpers cover them.
 - `logging-and-privacy`: the AirPlay password is never logged and not shown by `Debug`.
+- `quality-gates`: the fuzz crate gets the target `challenge`.
 
 ## Impact
 
@@ -58,7 +59,8 @@ the maintainer on 2026-12-29. It is built only with the feature `mrp` of `ratv`,
   `crates/ratv/tests/support/mrp_device.rs`, tests in `mrp.rs`, `both.rs` and `logs.rs` of
   `crates/ratv/tests`.
 - Allocation test: `crates/ratv-airplay/tests/allocations.rs`.
-- Fuzz: `fuzz/fuzz_targets/http.rs` also runs the challenge parser.
+- Fuzz: `fuzz/fuzz_targets/http.rs` also runs the challenge parser; the new target `challenge` runs
+  it on a header value.
 - Examples: `refresh_probe` or `mrp` takes the password from the environment.
 - Docs: rustdoc, `crates/ratv/README.md`, `crates/ratv-airplay/README.md`, `CHANGELOG.md`.
 - Dependencies: `md-5` in the workspace manifest and in `crates/ratv-airplay/Cargo.toml`; both

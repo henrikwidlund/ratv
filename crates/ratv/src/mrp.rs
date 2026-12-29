@@ -849,8 +849,10 @@ impl Client {
             os_build: &options.os_build,
             device_id: options.device_id_for(credentials).encode(&mut device_id),
         };
+        let password = options.airplay_password.as_ref();
+        let write_timeout = options.write_timeout;
         let mut conns =
-            airplay::connect(addr, credentials, &identity, step, options.write_timeout).await?;
+            airplay::connect(addr, credentials, &identity, password, step, write_timeout).await?;
 
         // DEVICE_INFO must be answered before anything else is sent.
         let unique = options

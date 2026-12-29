@@ -232,7 +232,8 @@ Verification:
 - Tests against the fake AirPlay device in `crates/ratv/tests/mrp.rs` and
   `crates/ratv/tests/both.rs`: the scenarios of the spec deltas. The fake device gets a mode that
   asks for a password and checks each `Authorization`.
-- Fuzz: `fuzz/fuzz_targets/http.rs` calls `Challenge::parse` on each message.
+- Fuzz: `fuzz/fuzz_targets/http.rs` calls `Challenge::parse` on each message, and the target
+  `challenge` runs it on a header value.
 - Allocation test for a feedback request with a password.
 - Feature sets: the default set and the CI feature loop.
 - Test with a real Apple TV (tvOS 27.3.1), with the approval of the maintainer for each run.
@@ -252,3 +253,14 @@ today, with a clearer error.
   The device test with the right password answers it.
 
 Both are answered by task 3.1, before the code is final. They do not block the start.
+
+Answers from the device test, Apple TV 4K (AppleTV18,1), tvOS 27.3.1 (build 24K330), 2026-12-29,
+"Require Password" on:
+
+- The device accepts the user name `AirPlay`: the second SETUP with the answer got status 200.
+- The device sent no new challenge: RECORD and the data stream SETUP got status 200, and no
+  feedback request got an error status in 60 s of open connection. TEARDOWN closed the session.
+- Without a password, the connect failed with `PasswordRequired`. With a wrong password, the
+  second SETUP got status 401 and the connect failed with `PasswordRejected`.
+- With "Require Password" off and the option set, the device sent no challenge and the connect
+  worked.

@@ -7,8 +7,8 @@ use ratv_airplay::Channel;
 use ratv_airplay::datastream::DataStream;
 use ratv_airplay::http::Message;
 use ratv_airplay::keys::{self, Side};
-use ratv_airplay::rtsp::{self, ClientInfo, DataStreamSetup, Session};
-use ratv_hap::{Credentials, SharedSecret, pair_verify};
+use ratv_airplay::rtsp::{self, Challenge, ClientInfo, DataStreamSetup, Session};
+use ratv_hap::{Credentials, ExposeSecret, SecretString, SharedSecret, pair_verify};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
@@ -48,14 +48,30 @@ pub(crate) struct Connections {
     pub(crate) write_timeout: Duration,
 }
 
+/// `PasswordRejected` for status 401, if `answered`: the request carried
+/// the answer to a password challenge. Every other error stays as it is.
+const fn password_rejected(err: ratv_airplay::Error, answered: bool) -> ratv_airplay::Error {
+    match err {
+        ratv_airplay::Error::Status(401) if answered => ratv_airplay::Error::PasswordRejected,
+        err => err,
+    }
+}
+
 /// Connects, runs pair-verify and sets up the event and data connections.
 /// If a step after pair-verify fails, sends TEARDOWN and closes the
 /// connections with [`teardown`]; for pair-verify, see [`verify`]. After a
 /// stall ([`Error::is_stall`]), the connections are dropped at once.
+///
+/// When the device answers the first SETUP with a password challenge
+/// ([`Challenge::parse`]), the SETUP is sent once more with the answer for
+/// `password`, and every later request carries an answer too. Without a
+/// password, the connect fails with `PasswordRequired`. Status 401 for a
+/// request with an answer fails it with `PasswordRejected`.
 pub(crate) async fn connect(
     addr: SocketAddr,
     credentials: &Credentials,
     identity: &Identity<'_>,
+    password: Option<&SecretString>,
     timeout: Duration,
     write_timeout: Duration,
 ) -> Result<Connections, Error> {
@@ -71,24 +87,23 @@ pub(crate) async fn connect(
     let mut events_slot = None;
     let streams = async {
         let session_uuid = rng::uuid();
-        session.setup_events(
-            &mut channel,
-            &ClientInfo {
-                name: identity.name,
-                model: identity.model,
-                os_name: "iPhone OS",
-                os_version: identity.os_version,
-                os_build_version: identity.os_build,
-                source_version: "550.10",
-                device_id: identity.device_id,
-                mac_address: identity.device_id,
-                session_uuid: &session_uuid,
-            },
-        );
-        let resp =
-            tokio::time::timeout(timeout, exchange(&mut control, &mut channel, write_timeout))
-                .await??;
-        let event_port = rtsp::event_port(&resp)?;
+        let info = ClientInfo {
+            name: identity.name,
+            model: identity.model,
+            os_name: "iPhone OS",
+            os_version: identity.os_version,
+            os_build_version: identity.os_build,
+            source_version: "550.10",
+            device_id: identity.device_id,
+            mac_address: identity.device_id,
+            session_uuid: &session_uuid,
+        };
+        let (resp, answered) = {
+            let (control, channel) = (&mut control, &mut channel);
+            setup_events(control, channel, &mut session, &info, password, limits).await?
+        };
+        let rejected = |err| password_rejected(err, answered);
+        let event_port = rtsp::event_port(&resp).map_err(rejected)?;
         tracing::debug!(event_port, "event SETUP done");
 
         let events = events_slot.insert(tcp::connect(with_port(addr, event_port), timeout).await?);
@@ -117,8 +132,8 @@ pub(crate) async fn connect(
             Ok::<_, Error>((next().await?, next().await?))
         })
         .await??;
-        rtsp::check(&record)?;
-        let (data_port, _) = rtsp::data_stream_port(&resp)?;
+        rtsp::check(&record).map_err(rejected)?;
+        let (data_port, _) = rtsp::data_stream_port(&resp).map_err(rejected)?;
         tracing::debug!(data_port, "RECORD and data stream SETUP done");
 
         let data = tcp::connect(with_port(addr, data_port), timeout).await?;
@@ -158,6 +173,32 @@ pub(crate) async fn connect(
         stream,
         write_timeout,
     })
+}
+
+/// Sends the events SETUP and returns its answer. On a password challenge
+/// ([`Challenge::parse`]), sends the SETUP once more as a new request with
+/// the answer for `password`, or fails with `PasswordRequired` without one.
+/// The flag is true if the requests of `session` carry the answer.
+/// `limits` has the time for each step and the time for each write.
+async fn setup_events(
+    control: &mut TcpStream,
+    channel: &mut Channel,
+    session: &mut Session,
+    info: &ClientInfo<'_>,
+    password: Option<&SecretString>,
+    (timeout, write_timeout): (Duration, Duration),
+) -> Result<(Message, bool), Error> {
+    session.setup_events(channel, info);
+    let resp = tokio::time::timeout(timeout, exchange(control, channel, write_timeout)).await??;
+    let Some(challenge) = Challenge::parse(&resp) else {
+        return Ok((resp, false));
+    };
+    tracing::debug!("password challenge");
+    let password = password.ok_or(ratv_airplay::Error::PasswordRequired)?;
+    session.set_password(&challenge, password.expose_secret());
+    session.setup_events(channel, info);
+    let resp = tokio::time::timeout(timeout, exchange(control, channel, write_timeout)).await??;
+    Ok((resp, true))
 }
 
 /// Runs pair-verify on `control`. Returns the session and the shared secret.

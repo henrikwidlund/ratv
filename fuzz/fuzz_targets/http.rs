@@ -4,7 +4,8 @@
 //! `MAX_HEAD_LEN`. Bit 0 turns on encryption: the rest, with the long line of
 //! bit 1, is encrypted before it is fed. The messages and the error must be
 //! the same when the input comes in chunks as when it comes in one piece.
-//! Each message is also read as an RTSP response.
+//! Each message is also read as an RTSP response and as a password
+//! challenge, see `answer::check`.
 //!
 //! Bit 2 with bit 0 adds a second pass with one changed byte in the
 //! encrypted bytes. The three bytes after the chunk sizes give the position
@@ -18,6 +19,7 @@
 //! Bit 2 without bit 0 has no effect. The other bits are not used.
 #![no_main]
 
+mod answer;
 mod chunks;
 
 use bytes::BytesMut;
@@ -99,6 +101,7 @@ fuzz_target!(|data: &[u8]| {
             rtsp::event_port(m),
             rtsp::data_stream_port(m),
         );
+        answer::check(m);
     }
     if let Some([low, high, bits]) = change
         && !wire.is_empty()

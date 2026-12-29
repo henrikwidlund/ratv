@@ -368,6 +368,13 @@ First release, version 0.1.0.
   is zero.
 - `ClientOptions::write_timeout` limits each write on an open connection
   (default 10 s).
+- `ClientOptions::airplay_password` (`Option<SecretString>`, default
+  `None`): the AirPlay password of a device with "Require Password" on.
+  The MRP connect answers the password challenge of the device with it
+  (Digest with MD5). With `AppleTv`, a device that asks for the password
+  leaves the handle with Companion only; `connect_missing` with the
+  password in the options connects MRP. The password is never logged, and
+  `Debug` of `ClientOptions` does not show it.
 - `ClientOptions::connect_timeout` limits each connect step. `None` (the
   default) uses `timeout`. If `stall_timeout` is set and is shorter, a
   connect starts again, one time, when a step gets no answer in that
@@ -448,6 +455,13 @@ First release, version 0.1.0.
 - `Error::CaptionsUnknown`: `toggle_captions` sent nothing, because the
   device did not say whether captions are on. `is_not_sent` is true for
   it.
+- `Error::is_password_required` and `Error::is_password_rejected` (feature
+  `mrp`): the MRP connect failed because the device asks for the AirPlay
+  password and none is set, or because it did not accept the password.
+  `is_rejected` is true for both; `is_auth` and `is_transient` are false.
+  A connect to a device with "Require Password" on, without a password,
+  gives `Error::Airplay(PasswordRequired)`, not
+  `Error::Airplay(Status(401))`.
 
 **MRP as iOS**
 
@@ -595,6 +609,12 @@ First release, version 0.1.0.
 - `ratv_companion::Connection::send` panics if the payload is longer than
   `MAX_MESSAGE_LEN`. The `ratv` clients check the size first and give
   `FrameTooLarge`.
+- `ratv-airplay`: `rtsp::Challenge::parse` reads the Digest challenge of a
+  401 response, and `rtsp::Session::set_password` makes every later SETUP,
+  RECORD, TEARDOWN and feedback request carry the `Authorization` header.
+  New errors `Error::PasswordRequired` and `Error::PasswordRejected`.
+  `Debug` of `rtsp::Session` shows whether a password is set, not the hash
+  or the header value. New dependency `md-5`.
 - `Debug` of `ratv_companion::Connection`, `ratv_airplay::Channel` and
   `ratv_airplay::DataStream` shows buffer lengths, not content.
 - `Debug` of `ratv_companion::Account` and of `TextPayload`,

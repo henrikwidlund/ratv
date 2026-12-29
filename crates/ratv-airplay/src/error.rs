@@ -23,4 +23,10 @@ pub enum Error {
     /// A required field is missing in a response.
     #[error("missing field {0}")]
     MissingField(&'static str),
+    /// The device asks for the AirPlay password and none is set.
+    #[error("the device asks for the AirPlay password")]
+    PasswordRequired,
+    /// The device did not accept the AirPlay password.
+    #[error("the device did not accept the AirPlay password")]
+    PasswordRejected,
 }

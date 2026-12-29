@@ -247,6 +247,84 @@ mod mrp_device {
                 apple_tv_logs().await;
                 warn_keeps_span_at_info().await;
                 personal_data_logs().await;
+                airplay_password_logs().await;
+            }
+
+            /// Each password challenge gives one `password challenge` line,
+            /// with and without a password set. The password, its hash and
+            /// the `Authorization` values are not in the logs, and `Debug`
+            /// of the options does not show the password.
+            async fn airplay_password_logs() {
+                use ratv::SecretString;
+
+                const PASSWORD: &str = "0pen-Sesame-42";
+                let challenge_lines = |logs: &LogBuffer| {
+                    let text = logs.text();
+                    text.lines()
+                        .filter(|line| line.ends_with("password challenge"))
+                        .count()
+                };
+                let start = async || {
+                    let device = mrp_fake::start_device().await;
+                    {
+                        let mut log = device.log.lock().unwrap();
+                        log.challenge = Some(mrp_fake::CHALLENGE);
+                        log.password = Some(PASSWORD);
+                    }
+                    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+                    (device, addr)
+                };
+                let creds = mrp_fake::credentials();
+
+                let (logs, guard) = LogBuffer::capture();
+                let (device, addr) = start().await;
+                let mut options = mrp_fake::options();
+                options.airplay_password = Some(SecretString::from(PASSWORD));
+                let client = mrp::Client::connect(addr, &creds, &options).await.unwrap();
+                // A feedback request with the answer is sent and logged.
+                device.log.wait(|l| l.feedback >= 1).await;
+                client.close().await.unwrap();
+                device.log.assert_closes(3).await;
+                assert_eq!(challenge_lines(&logs), 1, "{}", logs.text());
+                let span = logs.span_of("password challenge");
+                assert!(span.contains("protocol=\"mrp\""), "{span}");
+                assert_no_secrets(&logs, &[&creds]);
+
+                let mut hidden = vec![PASSWORD.to_owned(), mrp_fake::password_hash(PASSWORD)];
+                let values: Vec<String> = {
+                    let log = device.log.lock().unwrap();
+                    log.requests
+                        .iter()
+                        .filter_map(|r| r.authorization.clone())
+                        .collect()
+                };
+                // The first SETUP again, RECORD, the data stream SETUP,
+                // feedback and TEARDOWN.
+                assert!(values.len() >= 5, "{values:?}");
+                for value in values {
+                    let response = value.rsplit('"').nth(1).unwrap();
+                    assert_eq!(response.len(), 32, "{value}");
+                    hidden.push(response.to_owned());
+                    hidden.push(value);
+                }
+                let text = format!("{}\n{options:?}\n{:?}", logs.text(), options.clone());
+                for value in &hidden {
+                    assert!(!text.contains(&value[..]), "{value} in:\n{text}");
+                }
+                assert!(format!("{options:?}").contains("airplay_password: Some("));
+                drop(guard);
+
+                // Without a password, the challenge is logged too.
+                let (logs, _guard) = LogBuffer::capture_with("ratv=debug");
+                let (device, addr) = start().await;
+                let err = mrp::Client::connect(addr, &creds, &mrp_fake::options())
+                    .await
+                    .unwrap_err();
+                assert!(err.is_password_required(), "{err:?}");
+                // Control. The events connection was not made.
+                device.log.assert_closes(1).await;
+                assert_eq!(challenge_lines(&logs), 1, "{}", logs.text());
+                assert!(!logs.text().contains(PASSWORD));
             }
 
             /// Makes the fake device send three text events: a `_tiC` that

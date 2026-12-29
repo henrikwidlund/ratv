@@ -3,7 +3,9 @@
 AirPlay 2 control transport for remote control of an Apple TV.
 
 - Control channel: HTTP/RTSP. Pairing and pair-verify, then encrypted RTSP
-  requests.
+  requests. `rtsp::Challenge` reads the password challenge of a device with
+  "Require Password" on, and `rtsp::Session::set_password` answers it
+  (Digest with MD5).
 - Event channel: requests from the device.
 - Data stream: frames that carry MRP messages.
 

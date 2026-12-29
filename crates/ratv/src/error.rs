@@ -409,7 +409,7 @@ impl Error {
     /// False for all other errors. Trying the same call again does not help
     /// until something changes, for example after [`Error::InvalidArgument`],
     /// an error answer to a request (see [`is_rejected`](Self::is_rejected)),
-    /// or rejected credentials.
+    /// an AirPlay password that is missing or wrong, or rejected credentials.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         use ratv_hap::DeviceError;
@@ -478,7 +478,9 @@ impl Error {
     /// example because the app has no handler for a command. Companion connect
     /// also returns it if the device rejects the system info or session start
     /// request, and MRP connect and pairing if the device answers an RTSP
-    /// request with an error status. Other pairing errors are not included.
+    /// request with an error status. Also true when the MRP connect fails
+    /// because the device asks for the AirPlay password or did not accept
+    /// it. Other pairing errors are not included.
     #[must_use]
     pub const fn is_rejected(&self) -> bool {
         match self {
@@ -487,9 +489,33 @@ impl Error {
             #[cfg(feature = "mrp")]
             Self::Mrp(ratv_mrp::Error::Device { .. })
             | Self::CommandFailed { .. }
-            | Self::Airplay(ratv_airplay::Error::Status(_)) => true,
+            | Self::Airplay(
+                ratv_airplay::Error::Status(_)
+                | ratv_airplay::Error::PasswordRequired
+                | ratv_airplay::Error::PasswordRejected,
+            ) => true,
             _ => false,
         }
+    }
+
+    /// True if the MRP connect failed because the device asks for the
+    /// AirPlay password and none is set. Set
+    /// [`ClientOptions::airplay_password`](crate::ClientOptions::airplay_password)
+    /// and connect again.
+    #[cfg(feature = "mrp")]
+    #[must_use]
+    pub const fn is_password_required(&self) -> bool {
+        matches!(self, Self::Airplay(ratv_airplay::Error::PasswordRequired))
+    }
+
+    /// True if the MRP connect failed because the device did not accept the
+    /// AirPlay password. Correct
+    /// [`ClientOptions::airplay_password`](crate::ClientOptions::airplay_password)
+    /// and connect again.
+    #[cfg(feature = "mrp")]
+    #[must_use]
+    pub const fn is_password_rejected(&self) -> bool {
+        matches!(self, Self::Airplay(ratv_airplay::Error::PasswordRejected))
     }
 
     /// The code of an MRP device error, see
@@ -530,6 +556,8 @@ impl Error {
     /// connect, pair again to fix it.
     ///
     /// A device with another identifier is [`is_other_device`](Self::is_other_device) instead.
+    /// False for an AirPlay password that is missing or wrong: pairing again
+    /// does not help there.
     #[must_use]
     pub const fn is_auth(&self) -> bool {
         matches!(
@@ -793,7 +821,42 @@ mod tests {
             };
             assert!(failed.is_rejected());
             assert!(Error::Airplay(ratv_airplay::Error::Status(403)).is_rejected());
+            assert!(Error::Airplay(ratv_airplay::Error::PasswordRequired).is_rejected());
+            assert!(Error::Airplay(ratv_airplay::Error::PasswordRejected).is_rejected());
+            assert!(!Error::Airplay(ratv_airplay::Error::HeadTooLarge).is_rejected());
         }
+    }
+
+    #[cfg(feature = "mrp")]
+    #[test]
+    fn airplay_password_errors() {
+        let required = Error::Airplay(ratv_airplay::Error::PasswordRequired);
+        let rejected = Error::Airplay(ratv_airplay::Error::PasswordRejected);
+        assert!(required.is_password_required());
+        assert!(!required.is_password_rejected());
+        assert!(rejected.is_password_rejected());
+        assert!(!rejected.is_password_required());
+        for err in [&required, &rejected] {
+            assert!(!err.is_auth(), "{err}");
+            assert!(!err.is_transient(), "{err}");
+            assert!(!err.is_not_sent(), "{err}");
+        }
+        for err in [
+            Error::Airplay(ratv_airplay::Error::Status(401)),
+            Error::Airplay(ratv_airplay::Error::MissingField("eventPort")),
+            Error::Timeout,
+        ] {
+            assert!(!err.is_password_required(), "{err}");
+            assert!(!err.is_password_rejected(), "{err}");
+        }
+        assert_eq!(
+            required.to_string(),
+            "the device asks for the AirPlay password"
+        );
+        assert_eq!(
+            rejected.to_string(),
+            "the device did not accept the AirPlay password"
+        );
     }
 
     #[cfg(feature = "mrp")]

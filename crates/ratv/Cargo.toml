@@ -61,6 +61,7 @@ ratv-codec.workspace = true
 ratv-hap = { workspace = true, features = ["accessory"] }
 tokio = { version = "1.50", features = ["full", "test-util"] }
 ed25519-dalek.workspace = true
+md-5.workspace = true
 allocation-counter.workspace = true
 prost.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt"] }

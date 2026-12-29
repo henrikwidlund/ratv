@@ -12,7 +12,7 @@
 - docs/adr/0003-one-crate-per-protocol-layer.md - `md-5` is a dependency of `ratv-airplay` only.
 - docs/adr/0004-bunatv-first-pyatv-second-the-device-decides.md - bunatv has no password code; pyatv has Digest code and a report; the device test decides.
 - docs/adr/0005-data-from-the-device-is-untrusted-and-bounded.md - the challenge header is bounded and only printable ASCII is taken.
-- docs/adr/0006-parsers-are-fuzzed.md - the fuzz target `http` runs the challenge parser.
+- docs/adr/0006-parsers-are-fuzzed.md - the fuzz targets `http` and `challenge` run the challenge parser.
 - docs/adr/0008-every-socket-operation-has-a-time-limit.md - the retry uses the step timeout.
 - docs/adr/0009-connections-close-cleanly-within-one-second.md - a failed challenge sends TEARDOWN and closes as every failed step.
 - docs/adr/0010-the-caller-owns-reconnects.md - the host connects MRP again with `connect_missing` after it has the password.

@@ -1071,6 +1071,66 @@ mod mrp_device {
                 assert_graceful(&mrp_log, &comp_log).await;
             }
 
+            /// A device that asks for the AirPlay password leaves the handle
+            /// with Companion only. `connect_missing` with the password in
+            /// the options connects MRP.
+            #[tokio::test]
+            async fn airplay_password_connects_mrp_later() {
+                use ratv::{Error, Protocol, SecretString};
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mrp_addr = listener.local_addr().unwrap();
+                let (first, second) = (mrp::Fake::default(), mrp::Fake::default());
+                for log in [&first, &second] {
+                    let mut log = log.lock().unwrap();
+                    log.challenge = Some(mrp::CHALLENGE);
+                    log.password = Some("secret");
+                }
+                let devices = vec![
+                    (first.clone(), mrp::Fault::None),
+                    (second.clone(), mrp::Fault::None),
+                ];
+                mrp::spawn_fake(&first, mrp::serve(listener, devices));
+                let comp_log = companion::Fake::default();
+                let comp_addr = listen(mrp::controller(), comp_log.clone()).await;
+                let endpoints = Endpoints::new(Some(comp_addr), Some(mrp_addr));
+                let (credentials, mut options) = (mrp::credentials(), mrp::options());
+
+                let tv = AppleTv::connect(&endpoints, &credentials, &options)
+                    .await
+                    .unwrap();
+                assert!(tv.is_open(Protocol::Companion));
+                assert!(!tv.is_open(Protocol::Mrp));
+                assert!(tv.connect_error(Protocol::Companion).is_none());
+                let err = tv.connect_error(Protocol::Mrp).unwrap();
+                assert!(
+                    matches!(*err, Error::Airplay(ratv_airplay::Error::PasswordRequired)),
+                    "{err:?}"
+                );
+                assert!(err.is_password_required());
+                // Control. The events connection was not made.
+                first.assert_closes(1).await;
+                assert!(first.lock().unwrap().teardown);
+
+                options.airplay_password = Some(SecretString::from("secret"));
+                let tv = tv
+                    .connect_missing(&endpoints, &credentials, &options)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(tv.is_open(Protocol::Companion));
+                assert!(tv.is_open(Protocol::Mrp));
+                assert!(tv.connect_error(Protocol::Mrp).is_none());
+                {
+                    let log = second.lock().unwrap();
+                    assert_eq!(log.requests[0].authorization, None);
+                    assert!(log.requests[1].authorization.is_some());
+                    assert!(log.requests[1..].iter().all(|r| !r.refused));
+                }
+                tv.close().await.unwrap();
+                assert_graceful(&second, &comp_log).await;
+            }
+
             /// Waits until the client has ended both sessions and closed all
             /// connections gracefully. Use it in each test that closes or
             /// drops an `AppleTv`.

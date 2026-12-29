@@ -121,6 +121,9 @@ Minimum supported Rust version: 1.100.
   `PairOptions::name` (default: `ratv`). Give each app its own name. When an
   entry is removed there, its credentials stop working. When several entries
   have the same name, removing one can remove the others too.
+- When "Require Password" is on in the AirPlay settings of the TV, MRP
+  needs that password in `ClientOptions::airplay_password`. Companion works
+  without it. See [Connect](#connect).
 - The library uses these ports of the TV: Companion on the port of
   `_companion-link._tcp`, AirPlay on the port of `_airplay._tcp` (usually
   7000), and the event and data ports that the TV gives in the AirPlay
@@ -220,6 +223,35 @@ async fn control() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+When the TV asks for the AirPlay password, `AppleTv::connect` gives a handle
+with Companion only. Ask the user for the password, then connect MRP:
+
+```rust
+use ratv::{AppleTv, ClientOptions, Credentials, Endpoints, Error, Protocol, SecretString};
+
+/// Returns the new handle with MRP, or `None` if MRP needs no password.
+async fn connect_mrp(
+    tv: &AppleTv,
+    endpoints: &Endpoints,
+    credentials: &Credentials,
+    mut options: ClientOptions,
+    password: String,
+) -> Result<Option<AppleTv>, Error> {
+    let error = tv.connect_error(Protocol::Mrp);
+    if !error.is_some_and(Error::is_password_required) {
+        return Ok(None);
+    }
+    options.airplay_password = Some(SecretString::from(password));
+    tv.connect_missing(endpoints, credentials, &options).await
+}
+```
+
+A wrong password gives an error for which `Error::is_password_rejected` is
+true. Keep the old handle then: Companion still works on it. When
+`connect_missing` also connected Companion again, it gives a new handle;
+read its `connect_error(Protocol::Mrp)` for the password error. The library
+does not store the password and never logs it.
 
 ### Connections
 
@@ -468,6 +500,10 @@ level `ERROR`. See
   with `send` and with `push_pcm`, close and connect again.
   `toggle_captions` with the request `ToggleCaptions` in the TV app and
   HBO Max.
+- Apple TV 4K (AppleTV18,1) with tvOS 27.3.1: MRP with "Require Password"
+  on in the AirPlay settings. No password and a wrong password give their
+  errors. With the right password in `ClientOptions::airplay_password`, MRP
+  connects, stays open for 60 s and closes.
 
 ## Not tested
 
