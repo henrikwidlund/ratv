@@ -26,5 +26,5 @@
 - [x] 3.2 `refresh_probe` or `mrp` example: a way to give the password from the environment
 - [x] 3.3 `crates/ratv/README.md` (connect section and tested devices) and `crates/ratv-airplay/README.md`
 - [x] 3.4 `CHANGELOG.md` entry, with the note about `Status(401)`
-- [ ] 3.5 Run the verification lines of the project context
-- [ ] 3.6 `npx -y @fission-ai/openspec@2.4.1 validate airplay-password --strict --no-interactive` passes
+- [x] 3.5 Run the verification lines of the project context
+- [x] 3.6 `npx -y @fission-ai/openspec@2.4.1 validate airplay-password --strict --no-interactive` passes
