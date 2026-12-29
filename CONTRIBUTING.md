@@ -87,9 +87,10 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
     - A new fuzz target, or a new check in a target, needs a proof that the
       weekly run reaches it. That run has 60 s and no stored inputs. Put a
       temporary `panic!` at the new check and build the target. Then run it
-      with a new, empty folder for the inputs. The run must fail with that
-      panic in its first 10 s. Remove the panic before the commit. The
-      commands:
+      5 times, each time with a new, empty folder for the inputs and with no
+      `-seed=` option. Each run must fail with that panic, and at least 4 of
+      the 5 runs must fail in their first 10 s. Else change the target and
+      make 5 new runs. Remove the panic before the commit. The commands:
         ```
         cargo +nightly fuzz build <target>
         cargo +nightly fuzz run <target> <new empty folder> -- -max_total_time=60 -max_len=16384

@@ -11,15 +11,15 @@ unit tests, no fuzz target and no allocation test.
 
 ## 2. `CONTRIBUTING.md`
 
-- [ ] 2.1 Step 5 names the rule as in design.md D4: 5 runs, each with a new, empty folder; each run must fail with the panic; at least 4 in their first 10 s; no `-seed=` option; else change the target and make 5 new runs. The two commands stay as they are
+- [x] 2.1 Step 5 names the rule as in design.md D4: 5 runs, each with a new, empty folder; each run must fail with the panic; at least 4 in their first 10 s; no `-seed=` option; else change the target and make 5 new runs. The two commands stay as they are
 
 ## 3. Checks
 
-- [ ] 3.1 ADR 0050, the spec delta and `CONTRIBUTING.md` step 5 say the same rule: 5 runs of 60 s, each with a new, empty folder; each run fails with the panic; at least 4 in their first 10 s; no `-seed=` option; else 5 new runs
-- [ ] 3.2 No rustdoc: no public item changes
-- [ ] 3.3 No `CHANGELOG.md` entry: users notice nothing
-- [ ] 3.4 No test with a real Apple TV: nothing on the wire changes
-- [ ] 3.5 `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive` passes
+- [x] 3.1 ADR 0050, the spec delta and `CONTRIBUTING.md` step 5 say the same rule: 5 runs of 60 s, each with a new, empty folder; each run fails with the panic; at least 4 in their first 10 s; no `-seed=` option; else 5 new runs
+- [x] 3.2 No rustdoc: no public item changes
+- [x] 3.3 No `CHANGELOG.md` entry: users notice nothing
+- [x] 3.4 No test with a real Apple TV: nothing on the wire changes
+- [x] 3.5 `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive` passes
 
 ## Workflow follow-up
 

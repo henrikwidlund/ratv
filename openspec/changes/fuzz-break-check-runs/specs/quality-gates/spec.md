@@ -10,7 +10,7 @@ first 10 s. The rest of the 60 s is the margin for a slower computer. The panic 
 committed.
 
 #### Scenario: Check that is reached
-- **WHEN** a developer puts a panic at a new check of a fuzz target and runs the target 5 times for 60 s, each time with a new, empty folder for the inputs
+- **WHEN** a developer puts a panic at a new check of a fuzz target and runs the target 5 times for 60 s, each time with a new, empty folder for the inputs and with no `-seed=` option
 - **THEN** each run fails with that panic, and at least 4 of the 5 runs fail in their first 10 s
 
 #### Scenario: One slow run
