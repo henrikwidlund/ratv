@@ -30,11 +30,11 @@ temporary `panic!` that a 60 s run with the command of design.md D5 must reach, 
 
 ## 4. `credentials` target (`fuzz/fuzz_targets/credentials.rs`)
 
-- [ ] 4.1 Move the checks to `check(text)`
-- [ ] 4.2 Add `check_built(data)` as in design.md D4 and call both reads
-- [ ] 4.3 Update the first comment of the file: the two reads and the input layout
-- [ ] 4.4 Break checks: a panic after check 1, and a panic in `check_built` where the changed text of check 2 parses, each fail a 60 s run with an empty corpus folder in the first 10 s; the times go into the commit message
-- [ ] 4.5 Coverage of a 60 s run: `from_str` of `crates/ratv-hap/src/credentials.rs` is reached to its end, also the error for a fifth part; the lines reached go into the commit message
+- [x] 4.1 Move the checks to `check(text)`
+- [x] 4.2 Add `check_built(data)` as in design.md D4 and call both reads
+- [x] 4.3 Update the first comment of the file: the two reads and the input layout
+- [x] 4.4 Break checks: a panic after check 1, and a panic in `check_built` where the changed text of check 2 parses, each fail a 60 s run with an empty corpus folder in the first 10 s; the times go into the commit message
+- [x] 4.5 Coverage of a 60 s run: `from_str` of `crates/ratv-hap/src/credentials.rs` is reached to its end, also the error for a fifth part; the lines reached go into the commit message
 
 ## 5. Docs and checks
 

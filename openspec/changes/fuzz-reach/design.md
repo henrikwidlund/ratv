@@ -187,10 +187,9 @@ Two checks:
    the place of the character at the position modulo the length of the text. With bit 7 set,
    it is put in before the position modulo the length plus 1, so it can also come after the
    end. The changed text goes to `check`. It can have a bad hex character, a part with a wrong
-   length or white space at an end, or it can still be valid. Only the second way gives a
-   valid text with a fifth part: a `:` that takes the place of a hex character leaves a part
-   with an odd length, and a `:` that is put in at the end or between two bytes of an id does
-   not.
+   length or white space at an end, or it can still be valid. Both ways can give four
+   valid parts and a fifth part: a `:` in place of a hex character of the id of the client, or
+   a `:` that is put in at the end or between two bytes of an id.
 
 ### D5: Break checks prove the reach
 
