@@ -7,9 +7,10 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::cipher::{open_message, seal_message};
 use crate::kdf::{hkdf_sha512, label};
 use crate::srp::SrpServer;
-use crate::{Error, SharedSecret, required, required_32};
+use crate::{Error, SharedSecret, pair_setup, required, required_32};
 use core::convert::Infallible;
 use rand_core::{TryCryptoRng, TryRng};
+use zeroize::Zeroizing;
 
 /// Controller that completed pair-setup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +186,21 @@ fn sealed_m6(enc_key: &[u8; 32], mut sub: Vec<u8>) -> Vec<u8> {
         .finish()
 }
 
+/// Client state after M4 for the session key `key`, for tests: a test that
+/// has the key of [`PairSetupServer::srp_key`] can skip the SRP step.
+///
+/// # Panics
+///
+/// Panics if `key` does not have the 64 bytes of an SRP session key.
+#[must_use]
+pub fn verified(key: &SharedSecret, transient: bool) -> pair_setup::Verified {
+    let bytes = key.as_bytes();
+    assert_eq!(bytes.len(), 64, "an SRP session key has 64 bytes");
+    let mut key = Zeroizing::new([0u8; 64]);
+    key.copy_from_slice(bytes);
+    pair_setup::Verified::new(key, transient)
+}
+
 /// Accessory side of pair-verify.
 pub struct PairVerifyServer {
     id: Vec<u8>,
@@ -350,7 +366,7 @@ impl TryCryptoRng for TestRng {}
 mod tests {
     use super::*;
     use crate::pair_setup::ClientIdentity;
-    use crate::{Credentials, DeviceError, pair_setup, pair_verify};
+    use crate::{Credentials, DeviceError, pair_verify};
 
     const DEVICE_ID: &[u8] = b"AA:BB:CC:DD:EE:FF";
 
@@ -472,6 +488,53 @@ mod tests {
             .finish();
         let m6 = server.pair_setup_m6(&sub).unwrap();
         assert_eq!(st.handle_m6(&m6).unwrap_err(), Error::BadSignature);
+    }
+
+    /// Runs pair-setup up to M3, so the device has the session key.
+    fn session_key(server: &mut PairSetupServer, rng: &mut TestRng) -> SharedSecret {
+        let (m1, st) = pair_setup::start(false);
+        let st = st.handle_m2(&server.handle(&m1).unwrap()).unwrap();
+        let (m3, _) = st.submit_pin("1234", rng).unwrap();
+        server.handle(&m3).unwrap();
+        server.srp_key().unwrap()
+    }
+
+    #[test]
+    fn verified_skips_the_srp_step() {
+        let mut rng = TestRng(11);
+        let mut server = server();
+        let key = session_key(&mut server, &mut rng);
+        let identity = ClientIdentity {
+            id: b"client-2",
+            metadata: None,
+        };
+
+        let state = verified(&key, false);
+        assert!(!state.is_transient());
+        let (m5, st) = state.exchange(identity, &mut rng);
+        let m6 = server.handle(&m5).unwrap();
+        let creds = st.handle_m6(&m6).unwrap();
+        assert_eq!(creds.accessory_id, DEVICE_ID);
+        assert_eq!(creds.accessory_ltpk, server.ltpk());
+        assert_eq!(creds.client_id, b"client-2");
+        assert_eq!(server.controller().unwrap().id, b"client-2");
+
+        let state = verified(&key, true);
+        assert!(state.is_transient());
+        assert_eq!(state.into_transient().as_bytes(), key.as_bytes());
+
+        // A state with another key: the device cannot read its M5, and it
+        // cannot read the M6 of the device.
+        let other = SharedSecret::from_bytes(&[7; 64]);
+        let (other_m5, st) = verified(&other, false).exchange(identity, &mut rng);
+        assert_eq!(server.handle(&other_m5).unwrap_err(), Error::Decrypt);
+        assert_eq!(st.handle_m6(&m6).unwrap_err(), Error::Decrypt);
+    }
+
+    #[test]
+    #[should_panic(expected = "an SRP session key has 64 bytes")]
+    fn verified_needs_a_key_of_64_bytes() {
+        let _ = verified(&SharedSecret::from_bytes(&[7; 32]), false);
     }
 
     #[test]

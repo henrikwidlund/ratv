@@ -609,6 +609,9 @@ First release, version 0.1.0.
 - `ratv_hap::SharedSecret::derive` returns the key as `Zeroizing<[u8; 32]>`.
 - `ratv_hap::kdf::hkdf_sha512` with a length `N` above 255 * 64 bytes does
   not compile.
+- `ratv_hap::accessory::verified` (feature `accessory`, for tests) gives
+  the client state after pair-setup M4 for a known SRP session key, so a
+  test can skip the SRP step.
 - `ratv_companion::Connection::send` panics if the payload is longer than
   `MAX_MESSAGE_LEN`. The `ratv` clients check the size first and give
   `FrameTooLarge`.

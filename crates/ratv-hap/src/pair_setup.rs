@@ -139,6 +139,12 @@ pub struct ClientIdentity<'a> {
 }
 
 impl Verified {
+    /// Creates the state from the session key `key`.
+    #[cfg(any(test, feature = "accessory"))]
+    pub(crate) const fn new(key: Zeroizing<[u8; 64]>, transient: bool) -> Self {
+        Self { key, transient }
+    }
+
     /// Returns true if pairing was started as transient.
     #[must_use]
     pub const fn is_transient(&self) -> bool {
