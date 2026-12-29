@@ -9,13 +9,20 @@
 //! The inputs of a short run are too small for a player path at the size
 //! limit, so the target makes such paths itself (`check_long_paths`).
 //!
+//! `check_active` runs its checks only when the whole input is a player path,
+//! and few inputs of a short run are one. So `check_built` checks the same
+//! paths for the active player of its first messages, when bit 7 of the
+//! length byte of the bundle id is set: the path with the bundle id as the
+//! name of the origin, and the long paths.
+//!
 //! `check_built` reads the first byte as the shape, then four fields: the
 //! bundle id, more client bytes, the player identifier and more player
 //! bytes. A field is one length byte `L` and then `L % 32` bytes, or fewer
 //! at the end of the input. With bit 6 come the bytes of the other client
 //! fields. With bit 5 come two more fields: the identifier of a frame and
-//! more state bytes. The rest of the input is the list of frames. A shape
-//! byte that is missing counts as 0.
+//! more state bytes. With bit 7 come the bytes of the device info and the
+//! volume frames. The rest of the input is the list of frames. A shape byte
+//! that is missing counts as 0.
 //!
 //! - bit 0: the path has a player.
 //! - bit 1: the player has the identifier field.
@@ -26,7 +33,7 @@
 //! - bit 5: a `SetStateMessage` that the target builds comes before the frames.
 //! - bit 6: the client message has each field that is kept, and the `SetNowPlayingPlayerMessage` is
 //!   applied two times.
-//! - bit 7: not used.
+//! - bit 7: a device info frame and volume frames that the target builds come before the frames.
 //!
 //! The client message is the bundle id as field 2 and then the more client
 //! bytes as they are. The player message is the identifier as field 1, with
@@ -64,6 +71,47 @@
 //! they are. The frame has the identifier field as its identifier, if the
 //! field is not empty; bytes that are not UTF-8 are replaced.
 //!
+//! The volume checks of the frame loop need a device info with output
+//! devices and then volume messages that name the same devices. A short run
+//! finds few of them. So with bit 7 the target builds such frames. They come
+//! after the `SetStateMessage` of bit 5 and before the frames of the input.
+//! The target reads a byte `V`, a byte with the UID picks and one field:
+//!
+//! - bit 0 of `V`: the device leads the group.
+//! - bit 1: the device is a proxy group player.
+//! - bit 2: the device info has a device UID.
+//! - bit 3: the device info has a cluster id.
+//! - bits 4 to 5: the number of grouped devices, 0 to 3.
+//! - bits 6 to 7: the number of volume frames, 0 to 3.
+//!
+//! A UID is one of four fixed texts, so the frames name the same devices.
+//! The bits 0 to 1 of the pick byte are the index of the device UID, the
+//! bits 2 to 3 of the cluster id and the bits 4 to 5 of the first grouped
+//! device. Each next grouped device has the next index. The name of the
+//! device is a fixed text, and the name of a grouped device is its UID. The
+//! field is appended to the device info message as it is, so the input can
+//! add each other field.
+//!
+//! Then comes each volume frame as a kind byte and 5 more bytes: a level as
+//! the bits of a float (4 bytes) and a flag byte with the muted flag (bit
+//! 0), the available flag (bit 1) and the capability flags (bits 2 to 7). A
+//! message gets each of these values that it has a field for. Bit 6 of the
+//! kind byte can leave the capabilities out.
+//!
+//! - bits 0 to 2 of the kind byte: the message. 0: `VolumeDidChangeMessage`. 1:
+//!   `VolumeMutedDidChangeMessage`. 2: `VolumeControlAvailabilityMessage`. 3:
+//!   `VolumeControlCapabilitiesDidChangeMessage`. 4: `UpdateOutputDeviceMessage` with one output
+//!   device. 5: `GetVolumeControlCapabilitiesResultMessage`. 6: `GetVolumeResultMessage`. 7:
+//!   `GetVolumeMutedResultMessage`.
+//! - bits 3 to 4: the index of the UID of the message, or of its output device.
+//! - bit 5: the message or its output device has the UID. The messages 2, 5, 6 and 7 have no UID
+//!   field.
+//! - bit 6, for `UpdateOutputDeviceMessage`: the output devices are in the cluster aware list, and
+//!   a second output device with the same values and the next UID index comes after the first. For
+//!   the messages 3 and 5: the message has no capabilities.
+//! - bit 7: a second device info frame comes after this frame. It is built from the same `V` and
+//!   pick byte, with the grouped devices in the other order and without the field.
+//!
 //! In the frame loop, the version of the active player must change when the
 //! encoded path of the active player changes, and stay the same when the
 //! path is there and the same.
@@ -72,9 +120,12 @@
 use bytes::{Bytes, BytesMut};
 use libfuzzer_sys::fuzz_target;
 use ratv_mrp::proto::{
-    Command, DeviceInfoMessage, NowPlayingClient, NowPlayingPlayer, Origin, PlayerPath,
-    RemoveClientMessage, RemovePlayerMessage, SendCommandMessage, SetNowPlayingClientMessage,
-    SetNowPlayingPlayerMessage, SetStateMessage,
+    Command, DeviceInfoMessage, GetVolumeControlCapabilitiesResultMessage,
+    GetVolumeMutedResultMessage, GetVolumeResultMessage, NowPlayingClient, NowPlayingPlayer,
+    Origin, PlayerPath, RemoveClientMessage, RemovePlayerMessage, SendCommandMessage,
+    SetNowPlayingClientMessage, SetNowPlayingPlayerMessage, SetStateMessage,
+    UpdateOutputDeviceMessage, VolumeControlAvailabilityMessage,
+    VolumeControlCapabilitiesDidChangeMessage, VolumeDidChangeMessage, VolumeMutedDidChangeMessage,
 };
 use ratv_mrp::{
     ActivePlayer, ChapterJump, Envelope, Error, Fields, Header, MAX_PLAYER_PATH_LEN,
@@ -221,6 +272,14 @@ fn check_path(active: ActivePlayer<'_>, name: &str, identifier: i32) {
     check_appended(&request, &bytes, &with_path);
 }
 
+/// Checks the path of the active player with a name from the input and an
+/// identifier that takes 10 bytes, and then with the long names.
+fn check_more_paths(active: ActivePlayer<'_>) {
+    let name = active.client.bundle_identifier.as_deref();
+    check_path(active, name.unwrap_or_default(), -1);
+    check_long_paths(active);
+}
+
 /// True if `text` has the form of a UUID: 36 characters, hex digits in
 /// upper or lower case, and a hyphen at 8, 13, 18 and 23.
 fn is_uuid(text: &str) -> bool {
@@ -269,19 +328,38 @@ fn apply_inner<P: Payload>(state: &mut NowPlayingState, inner: &[u8]) -> bool {
 /// The frame of a message of type `P` with the encoded message `payload`.
 /// The frame has `identifier` as its identifier if it is not empty.
 fn frame_of<P: Payload>(identifier: &str, payload: &[u8]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(identifier.len() + payload.len() + 12);
+    let mut frame = Vec::new();
+    put_frame::<P>(identifier, payload, &mut frame);
+    frame
+}
+
+/// Appends the frame of a message of type `P` with the encoded message
+/// `payload`. The frame has `identifier` as its identifier if it is not
+/// empty.
+fn put_frame<P: Payload>(identifier: &str, payload: &[u8], out: &mut Vec<u8>) {
+    // The length of a field with a length: the key, the length and the bytes.
+    let with_len = |key: usize, len: usize| key + varint_len(len) + len;
+    let identifier_len = if identifier.is_empty() {
+        0
+    } else {
+        with_len(1, identifier.len())
+    };
+    let key_len = varint_len((P::FIELD as usize) << 3 | 2);
+    let message_len = with_len(key_len, payload.len());
+    // The key of the type field is one byte.
+    let body = 1 + varint_len(P::TYPE as usize) + identifier_len + message_len;
+    out.reserve(varint_len(body) + body);
+    let start = out.len();
+    put_varint(body, out);
     // Field 1 of the frame is the message type, a varint.
-    body.push(0x08);
-    put_varint(P::TYPE as usize, &mut body);
+    out.push(0x08);
+    put_varint(P::TYPE as usize, out);
     // Field 2 of the frame is the identifier.
     if !identifier.is_empty() {
-        put_field(2, identifier.as_bytes(), &mut body);
+        put_field(2, identifier.as_bytes(), out);
     }
-    put_field(P::FIELD, payload, &mut body);
-    let mut frame = Vec::with_capacity(body.len() + 3);
-    put_varint(body.len(), &mut frame);
-    frame.extend_from_slice(&body);
-    frame
+    put_field(P::FIELD, payload, out);
+    debug_assert_eq!(out.len() - start, varint_len(body) + body);
 }
 
 /// Takes one field from the start of `data`: a length byte `L`, then `L % 32`
@@ -329,6 +407,155 @@ fn put_client_fields(data: &mut &[u8], client: &mut Vec<u8>) {
     put_field(6, &color, client);
 }
 
+/// The UID texts of the built device info and volume frames.
+const UIDS: [&str; 4] = ["a", "b", "c", "d"];
+
+/// The UID text with the index `pick % 4`.
+fn uid(pick: u8) -> &'static [u8] {
+    UIDS[usize::from(pick % 4)].as_bytes()
+}
+
+/// Appends a protobuf field with a float of 32 bits, given as its bytes.
+fn put_float(field: u32, bytes: [u8; 4], out: &mut Vec<u8>) {
+    put_varint((field as usize) << 3 | 5, out);
+    out.extend_from_slice(&bytes);
+}
+
+/// A `DeviceInfoMessage` for the byte `v` and the pick byte `picks`, see the
+/// top of the file. With `reverse`, the grouped devices are in the other
+/// order.
+fn device_info(v: u8, picks: u8, reverse: bool) -> Vec<u8> {
+    let mut info = Vec::with_capacity(80);
+    // Field 2 is the name, a required field of the message.
+    put_field(2, b"tv", &mut info);
+    // Field 29: the device leads the group. Field 24: it is a proxy group
+    // player.
+    if v & 1 != 0 {
+        put_int(29, 1, &mut info);
+    }
+    if v & 2 != 0 {
+        put_int(24, 1, &mut info);
+    }
+    // Field 19 is the device UID, field 35 is the cluster id.
+    if v & 4 != 0 {
+        put_field(19, uid(picks), &mut info);
+    }
+    if v & 8 != 0 {
+        put_field(35, uid(picks >> 2), &mut info);
+    }
+    // Field 28 is a grouped device: a device info with a name and a device
+    // UID.
+    let count = v >> 4 & 3;
+    let mut device = Vec::with_capacity(8);
+    for i in 0..count {
+        let id = uid((picks >> 4) + if reverse { count - 1 - i } else { i });
+        device.clear();
+        put_field(2, id, &mut device);
+        put_field(19, id, &mut device);
+        put_field(28, &device, &mut info);
+    }
+    info
+}
+
+/// Appends the frame of one volume message, see the top of the file: `kind`
+/// is the kind byte, `level` is the level and `flags` is the flag byte.
+fn put_volume_frame(kind: u8, level: [u8; 4], flags: u8, out: &mut Vec<u8>) {
+    let muted = u64::from(flags & 1);
+    let available = u64::from(flags >> 1 & 1);
+    let capabilities = u64::from(flags >> 2);
+    let has_uid = kind & 32 != 0;
+    let bit6 = kind & 64 != 0;
+    let pick = kind >> 3;
+    // A `VolumeControlAvailabilityMessage`: field 1 is the available flag,
+    // field 2 holds the capability flags. Both values are below 128, so each
+    // is a varint of one byte.
+    let caps = [1 << 3, flags >> 1 & 1, 2 << 3, flags >> 2];
+    let mut msg = Vec::with_capacity(40);
+    // Appends the UID as the field `field`, with bit 5.
+    let put_uid = |field, msg: &mut Vec<u8>| {
+        if has_uid {
+            put_field(field, uid(pick), msg);
+        }
+    };
+    match kind & 7 {
+        0 => {
+            // Field 1 is the level, field 3 is the UID.
+            put_float(1, level, &mut msg);
+            put_uid(3, &mut msg);
+            put_frame::<VolumeDidChangeMessage>("", &msg, out);
+        }
+        1 => {
+            // Field 1 is the muted flag, field 2 is the UID.
+            put_int(1, muted, &mut msg);
+            put_uid(2, &mut msg);
+            put_frame::<VolumeMutedDidChangeMessage>("", &msg, out);
+        }
+        2 => put_frame::<VolumeControlAvailabilityMessage>("", &caps, out),
+        3 => {
+            // Field 1 holds the capabilities, field 4 is the UID.
+            if !bit6 {
+                put_field(1, &caps, &mut msg);
+            }
+            put_uid(4, &mut msg);
+            put_frame::<VolumeControlCapabilitiesDidChangeMessage>("", &msg, out);
+        }
+        4 => {
+            // Field 1 is the list of output devices, field 3 is the cluster
+            // aware list.
+            let list = if bit6 { 3 } else { 1 };
+            let mut device = Vec::with_capacity(24);
+            for i in 0..=u8::from(bit6) {
+                // An output device: field 2 is the UID, field 24 the level,
+                // field 25 the available flag, field 37 the capability flags
+                // and field 68 the muted flag.
+                device.clear();
+                if has_uid {
+                    put_field(2, uid(pick + i), &mut device);
+                }
+                put_float(24, level, &mut device);
+                put_int(25, available, &mut device);
+                put_int(37, capabilities, &mut device);
+                put_int(68, muted, &mut device);
+                put_field(list, &device, &mut msg);
+            }
+            put_frame::<UpdateOutputDeviceMessage>("", &msg, out);
+        }
+        5 => {
+            // Field 1 holds the capabilities.
+            if !bit6 {
+                put_field(1, &caps, &mut msg);
+            }
+            put_frame::<GetVolumeControlCapabilitiesResultMessage>("", &msg, out);
+        }
+        6 => {
+            // Field 1 is the level.
+            put_float(1, level, &mut msg);
+            put_frame::<GetVolumeResultMessage>("", &msg, out);
+        }
+        _ => {
+            // Field 1 is the muted flag.
+            put_int(1, muted, &mut msg);
+            put_frame::<GetVolumeMutedResultMessage>("", &msg, out);
+        }
+    }
+}
+
+/// Appends a device info frame and volume frames that are built from the
+/// start of `data`, see the top of the file.
+fn put_volume_frames(data: &mut &[u8], out: &mut Vec<u8>) {
+    let [v, picks] = take(data);
+    let mut info = device_info(v, picks, false);
+    info.extend_from_slice(field(data));
+    put_frame::<DeviceInfoMessage>("", &info, out);
+    for _ in 0..v >> 6 {
+        let [kind, level @ .., flags] = take::<6>(data);
+        put_volume_frame(kind, level, flags, out);
+        if kind & 128 != 0 {
+            put_frame::<DeviceInfoMessage>("", &device_info(v, picks, true), out);
+        }
+    }
+}
+
 /// A player path with the client message `client` and the player message
 /// `player`.
 fn path_of(client: &[u8], player: Option<&[u8]>) -> Vec<u8> {
@@ -360,11 +587,13 @@ fn cut_player(player: &NowPlayingPlayer) -> NowPlayingPlayer {
 
 /// Makes the app and the player of the built messages active in `state`,
 /// see the top of the file. `client` and `player` are the two messages, and
-/// `path` is the player path with them. Stops when a built message is not
-/// valid or no app is active.
+/// `path` is the player path with them. With `more_paths`, the path of the
+/// active player is also checked with more names. Stops when a built message
+/// is not valid or no app is active.
 fn build_state(
     state: &mut NowPlayingState,
     shape: u8,
+    more_paths: bool,
     client: &[u8],
     player: Option<&[u8]>,
     path: &[u8],
@@ -381,6 +610,9 @@ fn build_state(
     };
     check_kept(active);
     check_path(active, "", 0);
+    if more_paths {
+        check_more_paths(active);
+    }
     if !applied {
         return;
     }
@@ -438,6 +670,8 @@ fn build_state(
 /// file.
 fn check_built(data: &[u8]) {
     let (shape, mut data) = data.split_first().map_or((0, data), |(s, d)| (*s, d));
+    // Bit 7 of the length byte of the bundle id is not part of the length.
+    let more_paths = data.first().is_some_and(|len| len & 128 != 0);
     let bundle_id = field(&mut data);
     let more_client = field(&mut data);
     let identifier = field(&mut data);
@@ -458,21 +692,27 @@ fn check_built(data: &[u8]) {
     let player = (shape & 1 != 0).then_some(&player[..]);
     let path = path_of(&client, player);
     let mut state = NowPlayingState::new();
-    build_state(&mut state, shape, &client, player, &path);
-    if shape & 32 == 0 {
+    build_state(&mut state, shape, more_paths, &client, player, &path);
+    if shape & (32 | 128) == 0 {
         check_frames(state, data);
         return;
     }
-    // One `SetStateMessage` for the built path comes before the frames of
-    // the input: a short run finds few frames that are a now playing
-    // message.
-    let identifier = String::from_utf8_lossy(field(&mut data));
-    let more_state = field(&mut data);
-    // Field 9 of a `SetStateMessage` is the player path.
-    let mut message = Vec::with_capacity(path.len() + more_state.len() + 4);
-    put_field(9, &path, &mut message);
-    message.extend_from_slice(more_state);
-    let mut all = frame_of::<SetStateMessage>(&identifier, &message);
+    let mut all = Vec::new();
+    if shape & 32 != 0 {
+        // One `SetStateMessage` for the built path comes before the frames
+        // of the input: a short run finds few frames that are a now playing
+        // message.
+        let identifier = String::from_utf8_lossy(field(&mut data));
+        let more_state = field(&mut data);
+        // Field 9 of a `SetStateMessage` is the player path.
+        let mut message = Vec::with_capacity(path.len() + more_state.len() + 4);
+        put_field(9, &path, &mut message);
+        message.extend_from_slice(more_state);
+        all = frame_of::<SetStateMessage>(&identifier, &message);
+    }
+    if shape & 128 != 0 {
+        put_volume_frames(&mut data, &mut all);
+    }
     all.extend_from_slice(data);
     check_frames(state, &all);
 }
@@ -491,10 +731,7 @@ fn check_active(data: &[u8]) {
     };
     check_kept(active);
     check_path(active, "", 0);
-    // A name from the input, and an identifier that takes 10 bytes.
-    let name = active.client.bundle_identifier.as_deref();
-    check_path(active, name.unwrap_or_default(), -1);
-    check_long_paths(active);
+    check_more_paths(active);
 }
 
 /// Reads `data` as a list of frames and applies them to `state`.
@@ -560,6 +797,10 @@ fn check_frames(mut state: NowPlayingState, data: &[u8]) {
                 if own_first {
                     assert!(v.outputs[0].volume.is_none());
                 }
+            }
+            // No volume control means no level and no mute value.
+            if v.available == Some(false) {
+                assert!(v.level.is_none() && v.muted.is_none());
             }
             // Levels that are not finite are not taken, so the same message
             // again is no change. Other levels are limited to 0.0 to 1.0, and
