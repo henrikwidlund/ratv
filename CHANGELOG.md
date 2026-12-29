@@ -595,6 +595,9 @@ First release, version 0.1.0.
   or a queue request). `messages::resolve_command` adds the command
   options and `messages::disconnected` builds the `Disconnected` state.
   The queue request builders set field 13.
+- `ratv_mrp`: `active_player_version` stays when the device sends the same
+  tint color again, also one with a NaN. A change between `0.0` and `-0.0`
+  counts as a change.
 - `ratv_mrp::try_encode` is `encode` with a size limit: over the limit it
   writes nothing and returns the length.
 - Limits for data from the device:

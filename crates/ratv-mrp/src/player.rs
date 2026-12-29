@@ -835,6 +835,30 @@ fn merge<T: Clone + PartialEq>(kept: &mut Option<T>, new: Option<&T>) -> bool {
     }
 }
 
+/// As [`merge`], but compares the floats of the colors by their bits. NaN
+/// is never equal to itself, so it would count as a change on each update.
+fn merge_color(kept: &mut Option<proto::Color>, new: Option<&proto::Color>) -> bool {
+    fn bits(c: &proto::Color) -> [Option<u32>; 4] {
+        // All fields are named, so this function does not compile when the
+        // message gets a field that is not named here.
+        let proto::Color {
+            red,
+            green,
+            blue,
+            alpha,
+        } = *c;
+        [red, green, blue, alpha].map(|v| v.map(f32::to_bits))
+    }
+    let Some(new) = new else {
+        return false;
+    };
+    if kept.as_ref().is_some_and(|kept| bits(kept) == bits(new)) {
+        return false;
+    }
+    *kept = Some(*new);
+    true
+}
+
 /// Replaces the list `kept` by `new` if `new` has an entry and differs.
 /// True if replaced.
 fn merge_list<T: Clone + PartialEq>(kept: &mut Vec<T>, new: &[T]) -> bool {
@@ -871,7 +895,7 @@ fn merge_client(kept: &mut NowPlayingClient, new: &NowPlayingClient) -> bool {
         new.parent_application_bundle_identifier.as_ref(),
     );
     changed |= merge(&mut kept.process_user_identifier, uid);
-    changed |= merge(&mut kept.tint_color, new.tint_color.as_ref());
+    changed |= merge_color(&mut kept.tint_color, new.tint_color.as_ref());
     changed |= merge_list(
         &mut kept.extended_bundle_identifier_hierarchys,
         &new.extended_bundle_identifier_hierarchys,
@@ -4107,5 +4131,65 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(s.active_player_version(), version);
+    }
+
+    #[test]
+    fn tint_color_is_compared_by_bits() {
+        // Red, green, blue and alpha.
+        type Rgba = [Option<f32>; 4];
+        let bits = |c: Rgba| c.map(|v| v.map(f32::to_bits));
+        let tinted = |[red, green, blue, alpha]: Rgba| NowPlayingClient {
+            tint_color: Some(proto::Color {
+                red,
+                green,
+                blue,
+                alpha,
+            }),
+            ..thin_client("app")
+        };
+        // Sends the color and checks that the kept color has the bits that
+        // were sent. True if the version changed.
+        let send = |s: &mut NowPlayingState, color: Rgba| {
+            let version = s.active_player_version();
+            keep_client(s, tinted(color));
+            let kept = s.active_player().unwrap().client.tint_color.unwrap();
+            assert_eq!(
+                bits([kept.red, kept.green, kept.blue, kept.alpha]),
+                bits(color)
+            );
+            s.active_player_version() != version
+        };
+        let nan = f32::NAN;
+        let other_nan = f32::from_bits(0x7fc0_0001);
+        assert!(other_nan.is_nan());
+        assert_ne!(nan.to_bits(), other_nan.to_bits());
+
+        let mut s = NowPlayingState::new();
+        keep_client(&mut s, thin_client("app"));
+        // A color where the kept client has none counts.
+        assert!(send(&mut s, [Some(nan), Some(0.25), None, Some(1.0)]));
+        // The same NaN again, in a client and a state message: no change.
+        assert!(!send(&mut s, [Some(nan), Some(0.25), None, Some(1.0)]));
+        let version = s.active_player_version();
+        keep_state(
+            &mut s,
+            tinted([Some(nan), Some(0.25), None, Some(1.0)]),
+            None,
+        );
+        assert_eq!(s.active_player_version(), version);
+        // A NaN with other bits counts.
+        assert!(send(&mut s, [Some(other_nan), Some(0.25), None, Some(1.0)]));
+        // Another value counts, the same value again does not.
+        assert!(send(&mut s, [Some(0.0), Some(0.25), None, Some(1.0)]));
+        assert!(!send(&mut s, [Some(0.0), Some(0.25), None, Some(1.0)]));
+        // A change of the sign of zero counts.
+        assert!(send(&mut s, [Some(-0.0), Some(0.25), None, Some(1.0)]));
+        // A change of only green counts, and one of only alpha.
+        assert!(send(&mut s, [Some(-0.0), Some(0.5), None, Some(1.0)]));
+        assert!(send(&mut s, [Some(-0.0), Some(0.5), None, Some(0.5)]));
+        // A field that is set where the kept color has none counts, and a
+        // field that is not set where the kept color has one.
+        assert!(send(&mut s, [Some(-0.0), Some(0.5), Some(0.0), Some(0.5)]));
+        assert!(send(&mut s, [Some(-0.0), Some(0.5), None, Some(0.5)]));
     }
 }
