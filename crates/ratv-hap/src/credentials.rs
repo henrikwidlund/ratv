@@ -215,6 +215,8 @@ mod tests {
             &format!("{}:{}:00:00", "ab".repeat(31), "01".repeat(32)),
             &format!("{}:{}:00:00", "ab".repeat(32), "01".repeat(31)),
             &format!("{}:{}:00:00:00", "ab".repeat(32), "01".repeat(32)),
+            &format!("{}:{}:abc:00", "ab".repeat(32), "01".repeat(32)),
+            &format!("{}:{}:00:abc", "ab".repeat(32), "01".repeat(32)),
         ] {
             assert_eq!(
                 bad.parse::<Credentials>(),
