@@ -249,6 +249,7 @@ Input of `check_built`:
 |---|---|
 | 0 | Shape |
 | fields | Bundle id, more client bytes, player identifier, more player bytes |
+| fields, only with bit 5 | Frame identifier, more state bytes |
 | rest | Frames |
 
 | Bits of the shape | Use |
@@ -258,7 +259,8 @@ Input of `check_built`:
 | 2 | A second message makes a kept message longer than the limit |
 | 3 | With bit 2: 0 for the client, 1 for the player |
 | 4 | A `SetNowPlayingClientMessage` for the client comes first |
-| 5 to 7 | Not used |
+| 5 | A `SetStateMessage` that the target builds comes before the frames |
+| 6 to 7 | Not used |
 
 Steps:
 
@@ -268,15 +270,19 @@ Steps:
    message. The bundle id and the identifier go in as the bytes of the field; bytes that are
    not UTF-8 make the apply fail.
 2. With bit 4, the target applies a `SetNowPlayingClientMessage` with the client message. Then it
-   applies a `SetNowPlayingPlayerMessage` with the path, built as `check_active` builds it.
-3. With an active app: `check_kept` and `check_path`, as in `check_active`.
+   applies a `SetNowPlayingPlayerMessage` with the path, built as `check_active` builds it. When
+   the apply of the client message fails, the path message is not applied.
+3. With an active app: `check_kept`, and `check_path` with an empty origin name and the
+   identifier 0. The path with a name from the input and the long paths of `check_active` are
+   not checked here. Reason: speed. Measured on 2026-12-29, the two checks make the target take
+   about half as long again for each input, and `check_active` runs them.
 4. With bit 2 and an active app, the target applies a second `SetNowPlayingPlayerMessage`. Its
    path is the path of step 2 with one field appended: with bit 3 clear an icon URL (field 10)
    of `MAX_KEPT_LEN` bytes at the end of the client message, with bit 3 set a display name
    (field 2) of `MAX_KEPT_LEN` bytes at the end of the player message. With bit 3 set, the
    client message of this path holds only the bundle id of the active app, so the kept client
-   message cannot change: a client message with a tint color that is not a number is never
-   equal to itself, and each repeat of it would change the version. Each of the two long fields
+   message cannot change, and only the merge of the player can change the version. Each of the
+   two long fields
    is made of ASCII bytes. So the message names the app and the player that step 2 made
    active, also when the more bytes hold a second bundle id or identifier. With bit 3 set, this
    step runs only when the active player has a kept message. The kept message must then be the
@@ -286,10 +292,24 @@ Steps:
    `check_path` run again. A client is not cut with a long display name, because the cut form
    keeps the display name.
 5. `check_frames` runs with this state and the rest of the input. So the checks of the loop run
-   with an active app from the first frame on.
+   with an active app from the first frame on. In the loop, `check_kept` and `check_path` run
+   only for a frame that is a now playing message (`apply` gives `Ok(true)`). Each other frame
+   does not change the state, so the kept messages and the path are the same as after the
+   frame before it, and the steps 3 and 4 checked them before the first frame. Measured on
+   2026-12-29: with `check_path` for each frame, the target took about 3 times as long for
+   each input.
+6. With bit 5, one frame that the target builds comes before the frames of step 5: a short run
+   finds few frames that are a now playing message, so the two checks of the loop would run in
+   few inputs. The frame is a `SetStateMessage` (type 4, field 9 of the frame). The message is
+   the path of step 2 as its player path (field 9) and then the more state bytes as they are,
+   so the input can add a playback state, an item or bytes that are not a message. The
+   identifier of the frame (field 2) is the frame identifier field, with bytes that are not
+   UTF-8 replaced; an empty field gives no identifier. `check_path` of the loop takes this
+   identifier as the origin name. The origin identifier is the frame type, so it is 4.
 
-When an apply of step 2 fails, or no app is active after it, the steps 3 and 4 are skipped and
-step 5 runs with the state as it is.
+When the apply of the client message fails, or no app is active after step 2, the steps 3 and 4
+are skipped. When the client message made an app active and the apply of the path message
+fails, step 3 runs and step 4 is skipped. The steps 5 and 6 always run, with the state as it is.
 
 Alternative: bytes of the input pick the frames of the loop from a list. Rejected: a state that
 is built once needs no change to the frame checks.
@@ -370,8 +390,8 @@ For each place below: a temporary `panic!`, the target built first, and then the
 - `dns`: (a) in the device loop, for a complete device with a TXT value that a getter returns;
   (b) where `follow_up_queries` gives a query; (c) where `airplay_features` gives a value.
 - `mrp`: (a) after the cut of a client that had more fields than the cut form; (b) the same for
-  a player; (c) in `check_frames`
-  with the built state, where an app is active after a frame that `apply` did not reject.
+  a player; (c) in `check_frames` with the built state, where an app is active after a frame
+  that is a now playing message (`apply` gives `Ok(true)`).
 
 Each target gets its own commit. The times of the 5 runs of each place go into the message of
 that commit.

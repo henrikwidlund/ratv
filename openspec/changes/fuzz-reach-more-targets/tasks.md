@@ -47,21 +47,21 @@ the commit.
 
 ## 6. `mrp` target (`fuzz/fuzz_targets/mrp.rs`)
 
-- [ ] 6.1 Move the frame loop to `check_frames(state, data)`; the target calls it with a new state and the whole input
-- [ ] 6.2 Add `check_built(data)` as in design.md D5, with the field numbers checked against `crates/ratv-mrp/src/generated.rs`
-- [ ] 6.3 Update the first comment of the file: the three reads and the input layout of `check_built`; `tools/fmt-comments.sh --check` passes
-- [ ] 6.4 Break checks at the places (a) to (c) of `mrp` in design.md D7; the times of the 5 runs of each place go into the commit message
-- [ ] 6.5 Coverage of a 60 s run: the lines 881 and 899 to 920 of `crates/ratv-mrp/src/player.rs` and the lines 1175, 1178 and 1185 to 1187 have a count above 0; the lines reached and the runs per second before and after go into the commit message
+- [x] 6.1 Move the frame loop to `check_frames(state, data)`; the target calls it with a new state and the whole input
+- [x] 6.2 Add `check_built(data)` as in design.md D5, with the field numbers checked against `crates/ratv-mrp/src/generated.rs`
+- [x] 6.3 Update the first comment of the file: the three reads and the input layout of `check_built`; `tools/fmt-comments.sh --check` passes
+- [x] 6.4 Break checks at the places (a) to (c) of `mrp` in design.md D7; the times of the 5 runs of each place go into the commit message
+- [x] 6.5 Coverage of a 60 s run: the lines 905 and 923 to 944 of `crates/ratv-mrp/src/player.rs` and the lines 1199, 1202 and 1209 to 1211 have a count above 0 (at commit `2634dc5` of design.md "Context" these are 881, 899 to 920, 1175, 1178 and 1185 to 1187); the lines reached and the runs per second before and after go into the commit message
 
 ## 7. Checks
 
-- [ ] 7.1 No rustdoc: no public item changes
-- [ ] 7.2 No `CHANGELOG.md` entry: users notice nothing
-- [ ] 7.3 No test with a real Apple TV: nothing on the wire changes
-- [ ] 7.4 `cargo fmt --manifest-path fuzz/Cargo.toml --check` and `cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets` pass
-- [ ] 7.5 Each of the five targets passes a 60 s run with a new, empty folder; a fault that a run finds is reported to the maintainer and not hidden
-- [ ] 7.6 design.md has the layouts as they were built, also where a break check changed one
-- [ ] 7.7 `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive` passes
+- [x] 7.1 No rustdoc: no public item changes
+- [x] 7.2 No `CHANGELOG.md` entry: users notice nothing
+- [x] 7.3 No test with a real Apple TV: nothing on the wire changes
+- [x] 7.4 `cargo fmt --manifest-path fuzz/Cargo.toml --check` and `cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets` pass
+- [x] 7.5 Each of the five targets passes a 60 s run with a new, empty folder; a fault that a run finds is reported to the maintainer and not hidden
+- [x] 7.6 design.md has the layouts as they were built, also where a break check changed one
+- [x] 7.7 `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive` passes
 
 ## Workflow follow-up
 
