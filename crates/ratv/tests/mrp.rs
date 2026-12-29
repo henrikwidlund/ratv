@@ -4345,6 +4345,28 @@ async fn airplay_password_refused_after_the_answer() {
     }
 }
 
+/// Status 500 for RECORD fails the connect with that status.
+#[tokio::test]
+async fn record_refused_with_status_500() {
+    let device = start_faulty_device(Fault::Record500).await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let err = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Airplay(ratv_airplay::Error::Status(500))),
+        "{err:?}"
+    );
+    // Control and events. The data connection was not made.
+    device.log.assert_closes(2).await;
+    let log = device.log.lock().unwrap();
+    assert!(log.teardown);
+    assert_eq!(
+        methods(&log.requests),
+        ["SETUP", "RECORD", "SETUP", "TEARDOWN"]
+    );
+}
+
 /// A challenge that is not a Digest challenge without `qop` is not answered,
 /// with or without a password set.
 #[tokio::test]

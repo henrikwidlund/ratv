@@ -282,8 +282,20 @@ async fn try_read_msg(s: &mut TcpStream, ch: &mut Channel) -> std::io::Result<Op
 /// Sends a reply. A write error is ignored: the client closed, and the next
 /// read sees it.
 async fn reply(s: &mut TcpStream, ch: &mut Channel, req: &Message, body: &[u8]) {
+    reply_status(s, ch, req, 200, body).await;
+}
+
+/// Sends a reply with `status`. A write error is ignored, as in [`reply`].
+async fn reply_status(
+    s: &mut TcpStream,
+    ch: &mut Channel,
+    req: &Message,
+    status: u16,
+    body: &[u8],
+) {
     let cseq = req.cseq().map_or_default(|c| c.to_string());
-    ch.send_response(req.protocol(), 200, "OK", &[("CSeq", &cseq)], body);
+    let reason = if status == 200 { "OK" } else { "Error" };
+    ch.send_response(req.protocol(), status, reason, &[("CSeq", &cseq)], body);
     let _ = s.write_all(&ch.take_transmit()).await;
 }
 
@@ -375,6 +387,8 @@ enum Fault {
     NoFeedback,
     /// RECORD gets status 401.
     Record401,
+    /// RECORD gets status 500.
+    Record500,
     /// The data stream SETUP gets status 401.
     DataSetup401,
 }
@@ -519,7 +533,7 @@ async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
                     .encode();
                     match fault {
                         // The client does not connect to the data port.
-                        Fault::DataPort | Fault::Record401 => {}
+                        Fault::DataPort | Fault::Record401 | Fault::Record500 => {}
                         // With `DataSetup401`, this SETUP was refused before
                         // and does not come here.
                         Fault::Record | Fault::DataSetup401 => continue,
@@ -538,11 +552,11 @@ async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
                     reply(&mut s, &mut ch, &req, &resp).await;
                 }
             }
-            ("RECORD", _) => {
-                if !matches!(fault, Fault::Record) {
-                    reply(&mut s, &mut ch, &req, b"").await;
-                }
-            }
+            ("RECORD", _) => match fault {
+                Fault::Record => {}
+                Fault::Record500 => reply_status(&mut s, &mut ch, &req, 500, b"").await,
+                _ => reply(&mut s, &mut ch, &req, b"").await,
+            },
             ("POST", "/feedback") => {
                 log.lock().unwrap().feedback += 1;
                 if !matches!(fault, Fault::NoFeedback) {
