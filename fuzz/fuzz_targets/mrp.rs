@@ -12,9 +12,10 @@
 //! `check_built` reads the first byte as the shape, then four fields: the
 //! bundle id, more client bytes, the player identifier and more player
 //! bytes. A field is one length byte `L` and then `L % 32` bytes, or fewer
-//! at the end of the input. With bit 5 come two more fields: the identifier
-//! of a frame and more state bytes. The rest of the input is the list of
-//! frames. A shape byte that is missing counts as 0.
+//! at the end of the input. With bit 6 come the bytes of the other client
+//! fields. With bit 5 come two more fields: the identifier of a frame and
+//! more state bytes. The rest of the input is the list of frames. A shape
+//! byte that is missing counts as 0.
 //!
 //! - bit 0: the path has a player.
 //! - bit 1: the player has the identifier field.
@@ -23,7 +24,9 @@
 //! - bit 3: with bit 2, the kept message to cut. 0: the client. 1: the player.
 //! - bit 4: a `SetNowPlayingClientMessage` for the client comes first.
 //! - bit 5: a `SetStateMessage` that the target builds comes before the frames.
-//! - bits 6 to 7: not used.
+//! - bit 6: the client message has each field that is kept, and the `SetNowPlayingPlayerMessage` is
+//!   applied two times.
+//! - bit 7: not used.
 //!
 //! The client message is the bundle id as field 2 and then the more client
 //! bytes as they are. The player message is the identifier as field 1, with
@@ -31,6 +34,16 @@
 //! each other field, a second bundle id or identifier, or bytes that are
 //! not a message. A `SetNowPlayingPlayerMessage` with the two messages as
 //! its path makes the app and the player active.
+//!
+//! With bit 6, the client message has more fields after the bundle id: a
+//! process id and a user id (4 input bytes each, little-endian), then a
+//! parent bundle id, a display name, an icon URL and one entry of the
+//! bundle id list (a field each; bytes that are not UTF-8 are replaced),
+//! then a tint color of four floats from the bits of 16 input bytes, so the
+//! input can make a float that is not a number. An input byte that is
+//! missing counts as 0. The `SetNowPlayingPlayerMessage` is then applied a
+//! second time, if the first time passed. The same message again changes
+//! nothing, so the version of the active player must stay the same.
 //!
 //! The second message of bit 2 is a `SetNowPlayingPlayerMessage` with the
 //! same path and one more field of 4096 bytes. With bit 3 clear, the field
@@ -50,6 +63,10 @@
 //! `SetNowPlayingPlayerMessage` as field 9 and then the more state bytes as
 //! they are. The frame has the identifier field as its identifier, if the
 //! field is not empty; bytes that are not UTF-8 are replaced.
+//!
+//! In the frame loop, the version of the active player must change when the
+//! encoded path of the active player changes, and stay the same when the
+//! path is there and the same.
 #![no_main]
 
 use bytes::{Bytes, BytesMut};
@@ -230,6 +247,12 @@ fn put_field(field: u32, bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(bytes);
 }
 
+/// Appends a protobuf field with a varint value.
+fn put_int(field: u32, value: u64, out: &mut Vec<u8>) {
+    put_varint((field as usize) << 3, out);
+    put_varint(value as usize, out);
+}
+
 /// Applies a message of type `P` that has `inner` as its field 1: the player
 /// path of a `SetNowPlayingPlayerMessage`, the client of a
 /// `SetNowPlayingClientMessage`. False if the frame or the message is not
@@ -270,6 +293,40 @@ fn field<'a>(data: &mut &'a [u8]) -> &'a [u8] {
     let (field, rest) = rest.split_at(usize::from(len % 32).min(rest.len()));
     *data = rest;
     field
+}
+
+/// Takes `N` bytes from the start of `data`. A byte that is missing counts
+/// as 0.
+fn take<const N: usize>(data: &mut &[u8]) -> [u8; N] {
+    let mut out = [0; N];
+    let (head, rest) = data.split_at(N.min(data.len()));
+    out[..head.len()].copy_from_slice(head);
+    *data = rest;
+    out
+}
+
+/// Appends each other field of a client message that is kept, with values
+/// from the start of `data`, see the top of the file.
+fn put_client_fields(data: &mut &[u8], client: &mut Vec<u8>) {
+    // Field 1 of a client is the process id, field 4 is the user id. A
+    // negative number is a varint of 64 bits.
+    for number in [1, 4] {
+        let value = i32::from_le_bytes(take(data));
+        put_int(number, i64::from(value) as u64, client);
+    }
+    // The parent bundle id, the display name, the icon URL and one entry of
+    // the bundle id list.
+    for number in [3, 7, 10, 8] {
+        let text = String::from_utf8_lossy(field(data));
+        put_field(number, text.as_bytes(), client);
+    }
+    // Field 6 is the tint color: the fields 1 to 4, each a float of 4 bytes.
+    let mut color = [0; 20];
+    for (i, out) in (1u8..).zip(color.as_chunks_mut::<5>().0) {
+        out[0] = i << 3 | 5;
+        out[1..].copy_from_slice(&take::<4>(data));
+    }
+    put_field(6, &color, client);
 }
 
 /// A player path with the client message `client` and the player message
@@ -324,9 +381,19 @@ fn build_state(
     };
     check_kept(active);
     check_path(active, "", 0);
-    if !applied || shape & 4 == 0 {
+    if !applied {
         return;
     }
+    if shape & 64 != 0 {
+        // The same message again changes no kept message.
+        let version = state.active_player_version();
+        assert!(apply_inner::<PlayerMessage>(state, path));
+        assert_eq!(state.active_player_version(), version);
+    }
+    if shape & 4 == 0 {
+        return;
+    }
+    let active = state.active_player().unwrap();
     // A second message with one long field. The kept message is then above
     // `MAX_KEPT_LEN`, so it is cut.
     let long = [b'a'; MAX_KEPT_LEN];
@@ -378,6 +445,9 @@ fn check_built(data: &[u8]) {
     // Field 2 of a client is the bundle id.
     let mut client = Vec::with_capacity(bundle_id.len() + more_client.len() + 2);
     put_field(2, bundle_id, &mut client);
+    if shape & 64 != 0 {
+        put_client_fields(&mut data, &mut client);
+    }
     client.extend_from_slice(more_client);
     // Field 1 of a player is the identifier.
     let mut player = Vec::with_capacity(identifier.len() + more_player.len() + 2);
@@ -519,10 +589,14 @@ fn check_frames(mut state: NowPlayingState, data: &[u8]) {
             assert!(!volume.apply(&env).unwrap());
         }
         if let Ok(now_playing) = state.apply(&env) {
-            // A change of the active player changes the version.
+            // A change of the active player changes the version. The same
+            // path that is there means the same version. A path above the
+            // size limit is missing, so two missing paths are not compared.
             let path = path_bytes(&state);
             if path != last.0 {
                 assert_ne!(state.active_player_version(), last.1);
+            } else if path.is_some() {
+                assert_eq!(state.active_player_version(), last.1);
             }
             last = (path, state.active_player_version());
             // The active player exists exactly when an app is active. A
