@@ -116,8 +116,7 @@ All crates of the workspace, the seven library crates and `proto-gen`, SHALL for
 code and non-ASCII identifiers. They SHALL warn on missing docs, unreachable `pub` items, the
 lint group `rust_2018_idioms`, unneeded path qualifiers (`unused_qualifications`), the clippy
 groups `pedantic`, `nursery` and `cargo`, and on `unwrap`, `dbg!`, `todo!`, `unimplemented!`,
-`unreachable!` and `exit`, and on an `allow` or `expect` attribute without a `reason`. The fuzz
-crate is its own workspace and does not use these lints.
+`unreachable!` and `exit`. The fuzz crate is its own workspace and does not use these lints.
 
 #### Scenario: Unwrap in library code
 - **WHEN** library code calls `unwrap` outside a test
@@ -126,11 +125,16 @@ crate is its own workspace and does not use these lints.
 ### Requirement: Allowed lints
 The lints that the workspace allows SHALL be listed in the root manifest. `unwrap` SHALL be
 allowed in tests. Integration test files and benches MAY allow `clippy::unwrap_used` and
-`clippy::disallowed_methods` at their crate root.
+`clippy::disallowed_methods` at their crate root. Each `allow` and `expect` attribute in the
+workspace SHALL give a `reason`.
 
 #### Scenario: Unwrap in a test
 - **WHEN** a test calls `unwrap`
 - **THEN** clippy does not warn
+
+#### Scenario: Attribute without a reason
+- **WHEN** an `allow` or `expect` attribute has no `reason`
+- **THEN** clippy warns and CI fails
 
 ### Requirement: Socket calls go through the wrappers with a time limit
 Clippy SHALL reject direct calls to the tokio and standard library TCP connect calls and to the
