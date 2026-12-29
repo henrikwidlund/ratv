@@ -15,7 +15,7 @@ where the weekly job runs.
 | `companion` | 532 | `crates/ratv-companion/src/message.rs`: the arms of `kind` (`:111` to `:114`), `xid` (`:124`), the body of `error` (`:152` to `:162`), the session id (`:247`), the flags (`:566`), the volume (`:577`, `:581`), the map of `apps_response` (`:768`), `app_details_response` after its first step (`:808` to `:845`), the map of `accounts_response` (`:898`), the filter of `string_pairs` (`:912`), the loop of `has_toggle_captions` (`:991` to `:1009`), `siri_status_enabled` (`:1033`), `siri_info_enabled` (`:1037`), and `Event::parse` (`:1444`, and `:1448` to `:1475`). `AttentionState::from_code` (`:942`) never. `crates/ratv-companion/src/text_input.rs`: `payload` from `:112` on, because the message never has `_tiD` as data; the goal here is `:112` to `:122`, the rest is in the `archive` row. |
 | `archive` | 285 | `crates/ratv-companion/src/text_input.rs`: `payload` after the decode (`:123` to `:153`), because the input is never a whole plist; `secure` (`:164`), `member` (`:180`), `dict_member` (`:189`). `crates/ratv-companion/src/message.rs`: `assistant_enabled` after its decode (`:1048` to `:1056`), so `Event::parse` never gives `SiriStatus`. `fuzz/fuzz_targets/archive.rs`: the compare of two payloads (`:150` to `:152`). Also never, and not a goal: the reader of the now playing archive (`crates/ratv-companion/src/now_playing.rs:112` to `:183`). |
 | `datastream` | 147 | `crates/ratv-airplay/src/datastream.rs`: `poll` never returns data (`:126`). `mrp_data`: no data from the known layout (`:213`) and no full decode that passes (`:216` to `:221`). `known_layout_data`: the lengths of 2 and 4 bytes (`:236`, `:237`) and the trailer checks after the first three (`:255` to `:263`). |
-| `dns` | 563 | `crates/ratv-discovery/src/dns.rs`: `parse` is reached in full; `Query`, `write_name` and `write_label` (`:53` to `:131`) never, because no follow-up query is built; of these `Query::split_last` (`:87` to `:94`) is not a goal. `crates/ratv-discovery/src/txt.rs`: `Txt::parse` and `get` never. `crates/ratv-discovery/src/collector.rs`: the calls of `instance` in `add` (`:346`, `:353` to `:360`), `instance` (`:376`), the loop of `follow_up_queries` (`:431` to `:443`), the closure of `missing` (`:459`), the closure of `complete_devices` (`:489`), the loop body of `build` (`:501` to `:539`), all getters of `Device` (`:143` to `:245`), `Address::socket_addr` (`:99`) and its `Display` (`:115`), `address_rank` (`:257`), `add_question` (`:281`). Not a goal: the split of a query above 1200 bytes (`:428`, `:439`, `:440`), which a short run is not expected to reach, and the limit of 1024 instances (`:380`). So the device loop of the target (`fuzz/fuzz_targets/dns.rs:102`) never runs. |
+| `dns` | 563 | `crates/ratv-discovery/src/dns.rs`: `parse` is reached in full; `Query`, `write_name` and `write_label` (`:53` to `:131`) never, because no follow-up query is built; of these `Query::split_last` (`:87` to `:94`) is not a goal. `crates/ratv-discovery/src/txt.rs`: `Txt::parse` and `get` never. `crates/ratv-discovery/src/collector.rs`: the calls of `instance` in `add` (`:346`, `:353` to `:360`), `instance` (`:376`), the loop of `follow_up_queries` (`:431` to `:443`), the closure of `missing` (`:459`), the closure of `complete_devices` (`:489`), the loop body of `build` (`:501` to `:539`), all getters of `Device` (`:143` to `:245`), `Address::socket_addr` (`:99`) and its `Display` (`:115`), `address_rank` (`:257`), `add_question` (`:281`). Not a goal: the split of a query above 1200 bytes (`:428`, `:439`, `:440`), which a short run is not expected to reach, and the limit of 1024 instances (`:380`), with the two lines that only it reaches (`:355`, `:360`). So the device loop of the target (`fuzz/fuzz_targets/dns.rs:102`) never runs. |
 | `mrp` | 1504 | `crates/ratv-mrp/src/player.rs`: the cut in `merge_client` (`:881`), all of `merge_player` (`:899`), and in `Client::player_mut` the lines of a player with an identifier (`:1175`, `:1178`, `:1185` to `:1187`). In `check_active` (`fuzz/fuzz_targets/mrp.rs:200`) 11 of the 1504 inputs made an app active, none with a player message. In the frame loop the closure at `:338` never ran; it shows that no app was active there, and is not a goal of its own. Break checks on 2026-12-29, 3 runs of 60 s each, none reached: the two cuts, and an active app inside the frame loop (`:330`). |
 
 Why the fuzzer does not get in:
@@ -215,16 +215,24 @@ of a label are not made valid UTF-8.
   no key: the entry is the field alone. Else the entry is the key, `=` and the field. For the keys
   `model` and `rpMd`, bit 7 of the same key byte makes the value `AppleTV`, the decimal number of
   one input byte, `,` and the field. Each entry is written with its length byte first.
+  Bit 7 of the byte with the number of entries puts one more entry before them: `features=0x`
+  and the low 6 bits of that byte as 2 hex digits, so the entry takes no other input byte. With
+  bit 6 too, the entry is `features=0x`, the 8 hex digits of 4 input bytes, `,0x` and the 8 hex
+  digits of 4 more input bytes. The break check (c) showed that a short run finds a field of hex
+  digits under the key `features` too late: 1 of 5 runs was below 10 s.
 - A and AAAA: the owner is the host. The data is 4 or 16 input bytes.
-- Kind 7: the owner is the instance.
+- Kinds 5 and 7: the owner is the instance.
 
 The header has the id 0, the flags of a response and, in the answer count, the number of records
 that were written. A record is left out only when its shape byte is missing; each other byte that
 is missing counts as 0. The two pairs of `check` that split the message at its first byte add
-nothing for a built message; the other pairs cover the scope ids.
+nothing for a built message; the other pairs cover the scope ids. With a built message, no pair
+gives one host both a link-local address with a scope id and one without.
 
-Not built: name compression, questions, records in the other sections, a wrong data length. The
-read of the input as it is covers them, and `dns::parse` is reached in full today.
+Not built: questions and records in the other sections. No record is built with a compression
+pointer or a data length that does not fit the type on purpose; kind 7 can give both, because its
+type and its data come from the input (for example the type PTR and a field that starts with
+`C0`). The read of the input as it is covers the rest, and `dns::parse` is reached in full today.
 
 Alternative: `dns::Response` of the library. Rejected: its public methods fix the TTL and write
 names from `&str`, so no TTL 0 and no label that is not UTF-8.

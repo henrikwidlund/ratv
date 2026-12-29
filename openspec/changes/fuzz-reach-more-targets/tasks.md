@@ -39,11 +39,11 @@ the commit.
 
 ## 5. `dns` target (`fuzz/fuzz_targets/dns.rs`)
 
-- [ ] 5.1 Move the checks to `check(msg)`
-- [ ] 5.2 Add `built(data)` as in design.md D4 and call `check` for both reads
-- [ ] 5.3 Update the first comment of the file: the two reads and the input layout; `tools/fmt-comments.sh --check` passes
-- [ ] 5.4 Break checks at the places (a) to (c) of `dns` in design.md D7; the times of the 5 runs of each place go into the commit message
-- [ ] 5.5 Coverage of a 60 s run: the lines of the `dns` row of design.md "Context" have a count above 0, but not the lines 428, 439 and 440 of `collector.rs` and 87 to 94 of `dns.rs`, which are not a goal; the lines reached and the runs per second before and after go into the commit message
+- [x] 5.1 Move the checks to `check(msg)`
+- [x] 5.2 Add `built(data)` as in design.md D4 and call `check` for both reads
+- [x] 5.3 Update the first comment of the file: the two reads and the input layout; `tools/fmt-comments.sh --check` passes
+- [x] 5.4 Break checks at the places (a) to (c) of `dns` in design.md D7; the times of the 5 runs of each place go into the commit message
+- [x] 5.5 Coverage of a 60 s run: the lines of the `dns` row of design.md "Context" have a count above 0, but not the lines 355, 360, 428, 439 and 440 of `collector.rs` and 87 to 94 of `dns.rs`, which are not a goal; the lines reached and the runs per second before and after go into the commit message
 
 ## 6. `mrp` target (`fuzz/fuzz_targets/mrp.rs`)
 
