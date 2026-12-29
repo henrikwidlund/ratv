@@ -79,3 +79,4 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0046](0046-mrp-follows-the-ios-mediaremoted.md) | MRP follows `mediaremoted` of iOS | Accepted |
 | [0047](0047-the-kept-key-with-no-effect-was-code-18-the-mute-key.md) | The kept key with no effect was code 18, the Mute key | Accepted |
 | [0048](0048-play-pause-can-press-the-key-when-nothing-plays.md) | Play/pause can press the key when nothing plays | Accepted, supersedes part of [0020](0020-playback-follows-the-apps-command-list.md) |
+| [0049](0049-a-fuzz-target-builds-what-a-short-run-does-not-find.md) | A fuzz target builds what a short run does not find | Accepted |
