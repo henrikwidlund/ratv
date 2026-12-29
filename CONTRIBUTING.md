@@ -84,6 +84,16 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
         ```
         cargo +nightly fuzz run opack -- -max_total_time=60
         ```
+    - A new fuzz target, or a new check in a target, needs a proof that the
+      weekly run reaches it. That run has 60 s and no stored inputs. Put a
+      temporary `panic!` at the new check and build the target. Then run it
+      with a new, empty folder for the inputs. The run must fail with that
+      panic in its first 10 s. Remove the panic before the commit. The
+      commands:
+        ```
+        cargo +nightly fuzz build <target>
+        cargo +nightly fuzz run <target> <new empty folder> -- -max_total_time=60 -max_len=16384
+        ```
 6. Run the checks that CI runs. `cargo deny` and `cargo audit` need
    `cargo-deny` and `cargo-audit`:
     ```

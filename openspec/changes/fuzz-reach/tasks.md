@@ -38,10 +38,10 @@ temporary `panic!` that a 60 s run with the command of design.md D5 must reach, 
 
 ## 5. Docs and checks
 
-- [ ] 5.1 `CONTRIBUTING.md` step 5: a new fuzz target or check is proved with a temporary panic and a 60 s run with a new, empty corpus folder and `-max_len=16384`, and the run must fail in its first 10 s; the step shows the command
-- [ ] 5.2 No rustdoc: no public item changes
-- [ ] 5.3 No `CHANGELOG.md` entry: users notice nothing
-- [ ] 5.4 No test with a real Apple TV: nothing on the wire changes
-- [ ] 5.5 `cargo fmt --manifest-path fuzz/Cargo.toml --check` and `cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets` pass
-- [ ] 5.6 Each of the three targets passes a 60 s run with an empty corpus folder; a fault that a run finds is reported to the maintainer and not hidden
-- [ ] 5.7 `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive` passes
+- [x] 5.1 `CONTRIBUTING.md` step 5: a new fuzz target or check is proved with a temporary panic and a 60 s run with a new, empty corpus folder and `-max_len=16384`, and the run must fail in its first 10 s; the step shows the command
+- [x] 5.2 No rustdoc: no public item changes
+- [x] 5.3 No `CHANGELOG.md` entry: users notice nothing
+- [x] 5.4 No test with a real Apple TV: nothing on the wire changes
+- [x] 5.5 `cargo fmt --manifest-path fuzz/Cargo.toml --check` and `cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets` pass
+- [x] 5.6 Each of the three targets passes a 60 s run with an empty corpus folder; a fault that a run finds is reported to the maintainer and not hidden
+- [x] 5.7 `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive` passes
