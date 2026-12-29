@@ -78,33 +78,42 @@ Input of the second read:
 
 | Bytes | Use |
 |---|---|
-| 0 | Size of an offset, as it is |
-| 1 | Size of a reference, as it is |
+| 0 | Size of an offset; 0 counts as 1 |
+| 1 | Size of a reference; 0 counts as 1 |
 | 2 | Number of objects `n`, 0 to 255 |
 | 3 | Index of the top object, as it is |
-| next `2 * n` | One offset for each object, 16 bits, little-endian |
+| 4 to 11 | 8 offset bytes. Object `i` uses byte `i % 8` |
 | rest | The object area |
 
-An input with fewer than 4 bytes, or one that is too short for its offsets, is skipped. The
+An input with fewer than 12 bytes is skipped. The
 target writes `bplist00`, the object area, the offset table and the trailer, and passes the
 result to `check`. The trailer has 32 bytes, as `decode` reads them
 (`crates/ratv-codec/src/bplist.rs:404` to `:409`): 6 zero bytes, the size of an offset, the size
 of a reference, then three numbers of 8 bytes, big-endian: `n`, the index of the top object and
-the true start of the offset table. An offset is
-written with the given size, big-endian; with a size of 1 only its low byte is written. With a
+the true start of the offset table. The table has `n` offsets. An offset is
+written with the given size, big-endian. With a
 size that is not 1, 2, 4 or 8 no table is written: the decoder refuses such a trailer before it
 reads the table.
 
-An offset is written as it is. It counts from the start of the built bytes, and the target does
-not add 8 for the magic. So an offset below 8 is an error of the decoder.
+An offset byte counts from the start of the object area: the target adds 8 for the magic,
+modulo 256. So the bytes 248 to 255 give an offset below 8, which is an error of the decoder.
 
-The sizes, the top index and the offsets are not made valid by the target. So the fuzzer also
+The sizes, `n`, the top index and the offsets are not made valid by the target. So the fuzzer also
 reaches the errors of the trailer and of an offset, and it can point two objects at the same
 bytes or make a reference loop.
 
-Not built: more than 255 objects, an offset above 65535, a wrong start of the offset table, a
+Not built: more than 255 objects, more than 8 object places, an object that starts after byte
+247 of the object area, a wrong start of the offset table, a
 version digit other than `0` after `bplist0`, an input shorter than 40 bytes. The read of the
 input as it is still covers them in a long run.
+
+This layout is the result of the break check (2026-12-29). The first layout had `2 * n` offset
+bytes of 16 bits after byte 3, written as they are. With it the panic came after 58 s, not at
+all, and after 3.8 s (three runs). Measured cause: a change of `n` moved the offsets and the
+object area, so the first reference that resolves needed several fitting changes in one step.
+One slow run kept a reference size of 8. With the layout above, 15 runs: the median is 2.3 s,
+14 runs are below 10 s, one took 15.4 s. No single cause was found for the slow run. The
+maintainer accepted this result on 2026-12-29.
 
 Alternative: build a `Value` from the input and encode it. Rejected: the decoder then only
 sees what the encoder writes, so no bad marker, no bad offset and

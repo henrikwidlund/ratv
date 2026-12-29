@@ -15,11 +15,11 @@ temporary `panic!` that a 60 s run with the command of design.md D5 must reach, 
 
 ## 2. `bplist` target (`fuzz/fuzz_targets/bplist.rs`)
 
-- [ ] 2.1 Move the checks to `check(data)`; it skips the encode when the data bytes of the value are more than 1 MiB
-- [ ] 2.2 Add `check_built(data)` as in design.md D2 and call both reads
-- [ ] 2.3 Update the first comment of the file: the two reads and the input layout
-- [ ] 2.4 Break check: a panic where the built bytes decode to a dictionary with an entry fails a 60 s run with an empty corpus folder in the first 10 s; the time goes into the commit message
-- [ ] 2.5 Coverage of a 60 s run: `Reader::value` and each marker arm of `crates/ratv-codec/src/bplist.rs` are reached; the lines reached go into the commit message
+- [x] 2.1 Move the checks to `check(data)`; it skips the encode when the data bytes of the value are more than 1 MiB
+- [x] 2.2 Add `check_built(data)` as in design.md D2 and call both reads
+- [x] 2.3 Update the first comment of the file: the two reads and the input layout
+- [x] 2.4 Break check: a panic where the built bytes decode to a dictionary with an entry fails a 60 s run with an empty corpus folder in the first 10 s; the time goes into the commit message; result of 15 runs and the decision of the maintainer: design.md D2
+- [x] 2.5 Coverage of a 60 s run: `Reader::value` and each marker arm of `crates/ratv-codec/src/bplist.rs` are reached; the lines reached go into the commit message
 
 ## 3. `http` target (`fuzz/fuzz_targets/http.rs`)
 
