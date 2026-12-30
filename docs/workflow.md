@@ -110,6 +110,17 @@ reason for it_. ADRs are **immutable** once accepted — a new decision is a _ne
 ADRs that are in force. When the field names only some parts of the old ADR, the rest of it stays
 in force ([docs/adr/README.md](adr/README.md)).
 
+## Reviews of ADRs, docs and specs
+
+A review of prose can go on for many rounds and find only wording points. This rule stops that.
+When two review rounds in a row find only wording points, a later round blocks only on:
+
+- real errors,
+- text that is easy to misread,
+- gaps that could cause problems later.
+
+List pure wording points. Do not start a new round for them.
+
 ## Tooling
 
 **Reading needs nothing** — it is all Markdown. **Authoring** needs Node 22.20+ and the OpenSpec CLI

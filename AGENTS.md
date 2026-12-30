@@ -21,6 +21,7 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 
 - Keep changes small, focused, and traceable to a single feature, bug, or explicit request.
 - Match the existing code style and follow Rust best practices.
+- Use modern language features that `rust-version` in `Cargo.toml` allows.
 - Keep performance high and allocations low. A change on a hot path keeps its allocation test
   passing (`allocations.rs`, or a unit test such as `update_allocations`).
 - Bound every queue, buffer and wait. Use `tcp::connect`, `tcp::write_all` and
@@ -40,8 +41,17 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
   [ADR 0039](docs/adr/0039-tvos-quirks-are-handled-only-with-device-evidence-reports-included.md) instead.
 - A device test script sends each action itself when a command can do it, and logs each command
   with its time. A person acts only where no command can do it, and only on a cue from the script.
-- Write code, comments and docs in short, simple American English. Comments describe the code as
-  it is; they never refer to chats or to earlier versions of the code.
+- Write code, comments, docs, issues, pull request texts and reviews in short, simple American
+  English. Comments describe the code as it is; they never refer to chats or to earlier versions
+  of the code.
+- In issues, pull request texts and reviews, start each point with what goes wrong and why, then
+  the ask. On GitHub, write each paragraph as one line; do not wrap at a fixed width.
+- Make one commit per logical change. [Commit Messages](CONTRIBUTING.md#commit-messages) has the
+  form of the message.
+- A pull request says so when AI was used to write the change. Whether a commit message says so
+  is the choice of the developer.
+- When the work is done, delete what you made for it: scratch clones, temporary probe files,
+  helper scripts, temporary target folders, finished worktrees. Delete only what you made.
 
 ### Ask First
 
@@ -61,6 +71,35 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Edit an accepted ADR; supersede it with a new one instead.
 - Put a link to a session of a coding agent, or the id of one, into a commit message, a pull
   request or a comment.
+
+### Reviews
+
+- Review Rust code for: bugs, inconsistencies (docs and comments against code, parallel code
+  paths), edge cases, whether fuzzing is needed or a fuzz target needs an update, APIs that are
+  hard to use, performance and allocations. Read the full diff, tests included. Report each point,
+  also a point with no findings. This covers library code, tests, fake devices and fuzz targets;
+  examples, probes and scripts get no review rounds (see Always).
+- Get a review before you offer a commit. After each fix round, get a full review again, until a
+  full review finds nothing new. Each review is done by a reviewer who did not write the change.
+- A reviewer changes no file and runs no build or test. It checks each finding against the spec
+  and the code before reporting it. When the same kind of finding comes again, find and fix its
+  cause.
+- Reviews of ADRs, docs and specs have a
+  [stop rule](docs/workflow.md#reviews-of-adrs-docs-and-specs).
+
+### Checks
+
+- Do not run cargo build, test or clippy while code is still being edited. During review rounds,
+  run only the checks for what changed. Run the full check set (CONTRIBUTING.md) once, after a
+  full review finds nothing new.
+- Build with the dev profile. Use a release build only when the result depends on it. Run the
+  touched tests in one call per crate.
+- A change that only touches comments or docs needs no build or test run. Exceptions: code blocks
+  in doc comments and in `crates/ratv/README.md` are doctests, `cargo doc` checks the links in
+  doc comments, and `tools/fmt-comments.sh --check` checks the wrap of comments. A change to a
+  `.md` file still needs `python3 tools/openspec-version.py`, and a change under `openspec/`
+  still needs the OpenSpec validate commands (CONTRIBUTING.md).
+- A git worktree uses the target folder of the main checkout (`CARGO_TARGET_DIR`).
 
 ---
 
@@ -96,6 +135,8 @@ artifact.
 ### Think Before Coding
 
 - State your assumptions. If uncertain, ask.
+- Check a claim before you state it or act on it, also a claim from another agent, a README or a
+  doc. Until then, mark it as "not checked" and name its source.
 - If there are several readings of a request, present them; do not pick one silently.
 - If a simpler approach exists, say so and propose it.
 

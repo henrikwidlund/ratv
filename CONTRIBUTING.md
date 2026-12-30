@@ -146,6 +146,8 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
     - Follow [Commit Messages](#commit-messages).
 8. Create a PR against the **main** branch.
     - Describe the issue or improvement, the type of change and linked issues.
+    - If AI was used to write the change, say so in the PR. Whether a commit
+      message says so is your choice.
     - Check that all CI checks pass.
 9. Wait for feedback from the maintainers.
 10. When the maintainers approve and all checks pass, the PR is merged.
@@ -165,6 +167,10 @@ A device test script sends each action itself when a command can do it, and
 logs each command with its time. A person acts only where no command can do
 it, and only on a cue from the script, because a person cannot time an
 action to the second.
+
+Before a manual test run or a device test run, tell the person who runs it
+what to watch for and when. A longer manual run uses a guided script: the
+script shows one step at a time and waits for the person before it goes on.
 
 ## Updating dependencies
 
