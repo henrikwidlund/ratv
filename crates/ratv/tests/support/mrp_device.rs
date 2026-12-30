@@ -494,8 +494,78 @@ fn bound_socket() -> tokio::net::TcpSocket {
     socket
 }
 
+/// Answers a SETUP request: of the event channel when the body has
+/// `isRemoteControlOnly`, else of the data stream. Starts the task of that
+/// connection as `fault` says, or gives no answer. Sets `refused_data` to
+/// the data port of `Fault::DataPort`.
+async fn setup(
+    s: &mut TcpStream,
+    ch: &mut Channel,
+    req: &Message,
+    log: &Arc<Watched<Log>>,
+    fault: Fault,
+    sec: SharedSecret,
+    refused_data: &mut Option<RefusedPort>,
+) {
+    let body = bplist::decode(&req.body()).unwrap().into_owned();
+    let socket = bound_socket();
+    let port = i64::from(socket.local_addr().unwrap().port());
+    if body.get("isRemoteControlOnly").is_some() {
+        let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap().to_owned();
+        log.lock()
+            .unwrap()
+            .device_ids
+            .push((text("deviceID"), text("macAddress")));
+        let resp = Value::Dict(vec![("eventPort".into(), Value::Int(port))]).encode();
+        let listener = socket.listen(8).unwrap();
+        spawn_fake(log, event_channel(listener, sec, log.clone()));
+        reply(s, ch, req, &resp).await;
+        return;
+    }
+    let stream = &body.get("streams").and_then(Value::as_array).unwrap()[0];
+    let seed = stream
+        .get("seed")
+        .and_then(Value::as_i64)
+        .unwrap()
+        .cast_unsigned();
+    if matches!(fault, Fault::DataPort) {
+        *refused_data = Some(RefusedPort::new().await);
+    }
+    let port = refused_data.as_ref().map_or(port, |r| i64::from(r.addr.port()));
+    let resp = Value::Dict(vec![(
+        "streams".into(),
+        Value::Array(vec![Value::Dict(vec![
+            ("dataPort".into(), Value::Int(port)),
+            ("streamID".into(), Value::Int(1)),
+        ])]),
+    )])
+    .encode();
+    match fault {
+        // The client does not connect to the data port.
+        Fault::DataPort
+        | Fault::Record401
+        | Fault::Record453
+        | Fault::Record500
+        | Fault::PasswordLocked => {}
+        // No answer. With `DataSetup401`, this SETUP was refused before
+        // and does not come here.
+        Fault::Record | Fault::DataSetup401 => return,
+        Fault::VerifyEmpty | Fault::VerifyNoState | Fault::Verify403 => {
+            panic!("SETUP after a failed pair-verify")
+        }
+        Fault::DeviceInfo => {
+            let listener = socket.listen(8).unwrap();
+            spawn_fake(log, silent_data_stream(listener, log.clone()));
+        }
+        Fault::None | Fault::DropData | Fault::NoFeedback | Fault::CloseAtDeviceInfo => {
+            let listener = socket.listen(8).unwrap();
+            spawn_fake(log, data_stream(listener, sec, seed, log.clone(), fault));
+        }
+    }
+    reply(s, ch, req, &resp).await;
+}
+
 /// Runs the fake device on the control connection `s`.
-#[allow(clippy::too_many_lines, reason = "one function that answers each kind of request")]
 async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
     let mut ch = Channel::new();
     let mut verify = PairVerifyServer::new(
@@ -538,66 +608,8 @@ async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
                 }
             }
             ("SETUP", _) => {
-                let body = bplist::decode(&req.body()).unwrap().into_owned();
                 let sec = secret.clone().unwrap();
-                let socket = bound_socket();
-                let port = i64::from(socket.local_addr().unwrap().port());
-                if body.get("isRemoteControlOnly").is_some() {
-                    let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap().to_owned();
-                    log.lock()
-                        .unwrap()
-                        .device_ids
-                        .push((text("deviceID"), text("macAddress")));
-                    let resp = Value::Dict(vec![("eventPort".into(), Value::Int(port))]).encode();
-                    let listener = socket.listen(8).unwrap();
-                    spawn_fake(&log, event_channel(listener, sec, log.clone()));
-                    reply(&mut s, &mut ch, &req, &resp).await;
-                } else {
-                    let stream = &body.get("streams").and_then(Value::as_array).unwrap()[0];
-                    let seed = stream
-                        .get("seed")
-                        .and_then(Value::as_i64)
-                        .unwrap()
-                        .cast_unsigned();
-                    if matches!(fault, Fault::DataPort) {
-                        refused_data = Some(RefusedPort::new().await);
-                    }
-                    let port = refused_data.as_ref().map_or(port, |r| i64::from(r.addr.port()));
-                    let resp = Value::Dict(vec![(
-                        "streams".into(),
-                        Value::Array(vec![Value::Dict(vec![
-                            ("dataPort".into(), Value::Int(port)),
-                            ("streamID".into(), Value::Int(1)),
-                        ])]),
-                    )])
-                    .encode();
-                    match fault {
-                        // The client does not connect to the data port.
-                        Fault::DataPort
-                        | Fault::Record401
-                        | Fault::Record453
-                        | Fault::Record500
-                        | Fault::PasswordLocked => {}
-                        // With `DataSetup401`, this SETUP was refused before
-                        // and does not come here.
-                        Fault::Record | Fault::DataSetup401 => continue,
-                        Fault::VerifyEmpty | Fault::VerifyNoState | Fault::Verify403 => {
-                            panic!("SETUP after a failed pair-verify")
-                        }
-                        Fault::DeviceInfo => {
-                            let listener = socket.listen(8).unwrap();
-                            spawn_fake(&log, silent_data_stream(listener, log.clone()));
-                        }
-                        Fault::None
-                        | Fault::DropData
-                        | Fault::NoFeedback
-                        | Fault::CloseAtDeviceInfo => {
-                            let listener = socket.listen(8).unwrap();
-                            spawn_fake(&log, data_stream(listener, sec, seed, log.clone(), fault));
-                        }
-                    }
-                    reply(&mut s, &mut ch, &req, &resp).await;
-                }
+                setup(&mut s, &mut ch, &req, &log, fault, sec, &mut refused_data).await;
             }
             ("RECORD", _) => match fault {
                 Fault::Record => {}
