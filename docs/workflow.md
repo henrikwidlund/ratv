@@ -59,8 +59,8 @@ behavior change reviewable next to the code.
 ## Applying a change
 
 - Complete the artifacts, then **apply** — work through the `tasks.md` checklist. Every pull
-  request passes the checks CI runs. [CONTRIBUTING.md](../CONTRIBUTING.md#suggested-workflow)
-  has the commands (step 6).
+  request passes the checks CI runs.
+  [CONTRIBUTING.md](../CONTRIBUTING.md#checks-before-a-pull-request) has the commands.
 - A change that affects how the library talks to the device is also tested with a real Apple TV.
   The developer chooses how to run the test; what matters is that it runs and that the developer
   checks the results. The pull request names the Apple TV model and tvOS version. A fix for a
