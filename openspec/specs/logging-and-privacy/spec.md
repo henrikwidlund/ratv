@@ -248,3 +248,11 @@ when no password is set.
 #### Scenario: Challenge without a password
 - **WHEN** the device asks for a password, no password is set and debug logs are on
 - **THEN** one line says `password challenge`
+
+### Requirement: The pairing password is never logged
+The password given to `PinPrompt::finish_with_password` SHALL NOT be in any log line, also with
+the feature `sensitive-logs`.
+
+#### Scenario: Pairing with the password and sensitive logs
+- **WHEN** a caller pairs with `finish_with_password`, `sensitive-logs` on and trace logs on
+- **THEN** no log line holds the password
