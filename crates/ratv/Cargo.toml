@@ -151,6 +151,10 @@ name = "mrp_ios_probe"
 required-features = ["mrp", "discovery", "opus"]
 
 [[example]]
+name = "txt_change_probe"
+required-features = ["companion", "discovery"]
+
+[[example]]
 name = "scan"
 required-features = ["discovery"]
 

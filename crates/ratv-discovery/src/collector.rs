@@ -253,25 +253,23 @@ impl Device {
     /// Home". With tvOS 27.3.1, MRP then also fails to connect with stored
     /// credentials, and Companion still connects with them.
     ///
-    /// Read from AirPlay `acl` (`1`) and from bit `0x04` of Companion `rpFl`;
-    /// true when one of them says so. `None` when neither value is there in
-    /// a known form. The value is from the last TXT records seen, so the
-    /// result of pairing decides.
+    /// Read from AirPlay `acl` (`1`). When the device has no `acl` value in a
+    /// known form, read from bit `0x04` of Companion `rpFl`. `None` when
+    /// neither value is there in a known form. The value is from the last TXT
+    /// records seen, so the result of pairing decides.
+    ///
+    /// With tvOS 27.3.1, `acl` had the new value in a scan sent 1.5 s after
+    /// a change of the setting. After the setting was turned off, `rpFl` had
+    /// it only about 6 s after the change.
     #[must_use]
     pub fn pairing_disabled(&self) -> Option<bool> {
-        let airplay = match self.txt(ServiceKind::AirPlay, "acl") {
+        match self.txt(ServiceKind::AirPlay, "acl") {
             Some("0") => Some(false),
             Some("1") => Some(true),
-            _ => None,
-        };
-        let companion = self
-            .txt(ServiceKind::Companion, "rpFl")
-            .and_then(parse_flags)
-            .map(|flags| flags & 0x04 != 0);
-        match (airplay, companion) {
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            (None, None) => None,
-            _ => Some(false),
+            _ => self
+                .txt(ServiceKind::Companion, "rpFl")
+                .and_then(parse_flags)
+                .map(|flags| flags & 0x04 != 0),
         }
     }
 
@@ -785,8 +783,8 @@ mod tests {
         assert_eq!(both("acl=0", "rpFl=0x367A2"), Some(false));
         assert_eq!(both("acl=0", "rpFl=0x36782"), Some(false));
         assert_eq!(both("acl=1", "rpFl=0x367A6"), Some(true));
-        // The two values do not agree.
-        assert_eq!(both("acl=0", "rpFl=0x367A6"), Some(true));
+        // The two values do not agree: `acl` decides.
+        assert_eq!(both("acl=0", "rpFl=0x367A6"), Some(false));
         assert_eq!(both("acl=1", "rpFl=0x36782"), Some(true));
         // One value is missing or not in a known form.
         assert_eq!(both("acl=2", "rpFl=0x36782"), Some(false));

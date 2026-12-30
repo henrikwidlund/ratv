@@ -565,7 +565,10 @@ level `ERROR`. See
   Companion and over AirPlay, and the TV showed nothing. With credentials
   from before, Companion connected and MRP did not. With "Everyone" set
   again, both connected. `Error::is_access_denied` was true for the
-  error of the MRP connect and of both pairing starts.
+  error of the MRP connect and of both pairing starts. After a change of
+  the setting, a scan sent 1.5 s later had the new AirPlay `acl` value.
+  After the setting was turned off, the Companion `rpFl` value followed
+  about 6 s after the change.
 
 ## Not tested
 

@@ -440,11 +440,7 @@ fn access(data: &[u8]) {
     assert_eq!(devices.len(), 1);
     let disabled = devices[0].pairing_disabled();
     if known {
-        let expected = match (airplay, companion) {
-            (None, None) => None,
-            (a, b) => Some(a == Some(true) || b == Some(true)),
-        };
-        assert_eq!(disabled, expected);
+        assert_eq!(disabled, airplay.or(companion));
     }
 }
 

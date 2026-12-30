@@ -66,7 +66,8 @@ First release, version 0.1.0.
   password before it connects.
 - `Device::pairing_disabled` says whether "Allow Access" in the AirPlay
   settings of the device is "Only People Sharing This Home", from the
-  AirPlay `acl` TXT value and bit `0x04` of the Companion `rpFl` TXT value.
+  AirPlay `acl` TXT value, or from bit `0x04` of the Companion `rpFl` TXT
+  value when the device has no `acl` value in a known form.
   Pairing fails then, so a host can tell the user to change the setting.
 
 **Remote control**
