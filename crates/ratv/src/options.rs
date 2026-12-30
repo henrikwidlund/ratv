@@ -8,7 +8,8 @@ use crate::{Argument, Credentials, Error, MacAddress, SecretString, rng};
 ///
 /// Start from `ClientOptions::default()` and change the fields you need.
 /// Connect calls fail with [`Error::InvalidArgument`] if `timeout`,
-/// `connect_timeout`, `stall_timeout` or `write_timeout` is zero.
+/// `connect_timeout`, `stall_timeout` or `write_timeout` is zero, or if
+/// `airplay_password` is an empty text.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ClientOptions {
@@ -124,12 +125,15 @@ pub struct ClientOptions {
     /// is true. When the device does not accept the password,
     /// `Error::is_password_rejected` is true. When the device has locked the
     /// check after wrong passwords, `Error::is_password_locked` is true.
-    /// Every text is used as it is, also an empty one.
+    /// Every text that is not empty is used as it is. With an empty text,
+    /// every connect call fails with
+    /// `Error::InvalidArgument(Argument::Password)` and sends nothing.
     pub airplay_password: Option<SecretString>,
 }
 
 impl ClientOptions {
-    /// Fails with [`Error::InvalidArgument`] if a time limit is zero.
+    /// Fails with [`Error::InvalidArgument`] if a time limit is zero or the
+    /// AirPlay password is empty.
     pub(crate) fn check(&self) -> Result<(), Error> {
         let invalid = |argument| Err(Error::InvalidArgument(argument));
         if self.timeout.is_zero() {
@@ -143,6 +147,9 @@ impl ClientOptions {
         }
         if self.write_timeout.is_zero() {
             return invalid(Argument::WriteTimeout);
+        }
+        if let Some(password) = &self.airplay_password {
+            crate::check_password(password)?;
         }
         Ok(())
     }
@@ -354,6 +361,19 @@ mod tests {
             ..PairOptions::default()
         };
         assert!(p.check().is_ok());
+    }
+
+    #[test]
+    fn check_refuses_an_empty_airplay_password() {
+        let with = |password: &str| ClientOptions {
+            airplay_password: Some(SecretString::from(password)),
+            ..ClientOptions::default()
+        };
+        assert!(matches!(
+            with("").check(),
+            Err(Error::InvalidArgument(Argument::Password))
+        ));
+        assert!(with(" ").check().is_ok());
     }
 
     #[test]

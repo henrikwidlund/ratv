@@ -2656,6 +2656,7 @@ async fn button_hold_keeps_connection() {
 }
 
 /// Connect and pairing with a time limit of zero fail before they connect.
+/// So does a connect with an empty AirPlay password.
 #[tokio::test]
 async fn zero_time_limits_are_refused() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2688,6 +2689,10 @@ async fn zero_time_limits_are_refused() {
     invalid(
         Client::connect(addr, &credentials(), &o).await,
         Argument::WriteTimeout,
+    );
+    invalid(
+        Client::connect(addr, &credentials(), &options_with_password("")).await,
+        Argument::Password,
     );
     let mut p = PairOptions::default();
     p.timeout = Duration::ZERO;

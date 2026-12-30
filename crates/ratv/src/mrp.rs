@@ -872,7 +872,8 @@ impl Client {
     /// The device info of the client has the values that the media remote
     /// service of iOS sends, with the name, the identifier and the iOS
     /// build from `options`.
-    /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of zero.
+    /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of
+    /// zero or an empty `airplay_password`.
     /// If this future is dropped before it ends, the open connections close at
     /// once, without TEARDOWN.
     pub async fn connect(

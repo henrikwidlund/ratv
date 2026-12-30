@@ -293,6 +293,10 @@ never logs the password and does not store it. An MRP connection that
 answered the password challenge keeps a hash of the password in memory
 until the connection ends.
 
+Set the option to `None` when the user gave no password. With an empty
+password, every connect call fails with
+`Error::InvalidArgument(Argument::Password)` and sends nothing.
+
 After 7 connects in a row with a wrong password, the TV locked the check:
 the next connect with a password failed with an error for which
 `Error::is_password_locked` is true. Do not connect again at once then. How
@@ -745,7 +749,8 @@ The iPhone remote can also do these over Companion. ratv does not do them:
 - A time limit of zero in `ClientOptions::timeout`, `connect_timeout`,
   `stall_timeout` or `write_timeout` makes connect fail with
   `Error::InvalidArgument`. A zero `PairOptions::timeout` makes pairing fail
-  in the same way.
+  in the same way, and an empty `ClientOptions::airplay_password` makes
+  connect fail in the same way.
 - `ClientOptions::device_id` sets the device id that the TV sees, as a
   `MacAddress`, for example `"AA:BB:CC:DD:EE:FF".parse()?`. By default it is
   made from the credentials.

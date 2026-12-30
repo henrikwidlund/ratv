@@ -72,7 +72,8 @@ mod mrp_device {
 
             /// `AppleTv::connect`, `connect_missing` and `pair` with a time
             /// limit of zero fail before they connect, also when all
-            /// protocols are open.
+            /// protocols are open. So do the two connect calls with an
+            /// empty AirPlay password.
             #[tokio::test]
             async fn zero_time_limits_are_refused() {
                 use std::time::Duration;
@@ -86,7 +87,7 @@ mod mrp_device {
                 let endpoints = Endpoints::new(Some(addr), Some(addr));
                 let (mrp_log, comp_log, tv) = connect(|_| {}).await;
                 let credentials = mrp::credentials();
-                let cases: [(Change, Argument); 4] = [
+                let cases: [(Change, Argument); 5] = [
                     (|o| o.timeout = Duration::ZERO, Argument::Timeout),
                     (
                         |o| o.connect_timeout = Some(Duration::ZERO),
@@ -97,6 +98,10 @@ mod mrp_device {
                         Argument::StallTimeout,
                     ),
                     (|o| o.write_timeout = Duration::ZERO, Argument::WriteTimeout),
+                    (
+                        |o| o.airplay_password = Some(ratv::SecretString::from("")),
+                        Argument::Password,
+                    ),
                 ];
                 for (change, argument) in cases {
                     let mut options = mrp::options();

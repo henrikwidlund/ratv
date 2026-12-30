@@ -504,7 +504,7 @@ impl AppleTv {
     /// [`Error::NoEndpoints`] if no endpoint is given. On success, see
     /// [`connect_error`](Self::connect_error) for the protocol that failed.
     /// Fails with [`Error::InvalidArgument`] before it connects if `options`
-    /// has a time limit of zero.
+    /// has a time limit of zero or an empty `airplay_password`.
     ///
     /// If this future is dropped before it ends, MRP that is still
     /// connecting closes at once, without TEARDOWN. Companion that is still
@@ -590,7 +590,7 @@ impl AppleTv {
     /// [`ClientOptions::play_pause_key_when_nothing_plays`] of `self`.
     ///
     /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of
-    /// zero, also when all protocols are open.
+    /// zero or an empty `airplay_password`, also when all protocols are open.
     ///
     /// If this future is dropped before it ends, a protocol that is still
     /// connecting closes as in [`connect`](Self::connect). The open protocols

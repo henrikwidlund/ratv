@@ -388,7 +388,9 @@ First release, version 0.1.0.
   (Digest with MD5). With `AppleTv`, a device that asks for the password
   leaves the handle with Companion only; `connect_missing` with the
   password in the options connects MRP. The password is never logged, and
-  `Debug` of `ClientOptions` does not show it.
+  `Debug` of `ClientOptions` does not show it. With an empty password,
+  every connect call fails with
+  `Error::InvalidArgument(Argument::Password)` and sends nothing.
 - `ClientOptions::connect_timeout` limits each connect step. `None` (the
   default) uses `timeout`. If `stall_timeout` is set and is shorter, a
   connect starts again, one time, when a step gets no answer in that

@@ -54,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut options = ClientOptions::default();
     options.airplay_password = std::env::var("AIRPLAY_PASSWORD")
         .ok()
+        .filter(|password| !password.is_empty())
         .map(SecretString::from);
     let client = match Client::connect(addr, &credentials, &options).await {
         Ok(client) => client,

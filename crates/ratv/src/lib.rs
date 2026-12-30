@@ -150,7 +150,7 @@ fn check_pin(pin: &str) -> Result<(), Error> {
     }
 }
 
-/// Gives the text of a pairing password. Fails if it is empty.
+/// Gives the text of a password. Fails if it is empty.
 #[cfg(any(feature = "companion", feature = "mrp"))]
 fn check_password(password: &SecretString) -> Result<&str, Error> {
     match password.expose_secret() {

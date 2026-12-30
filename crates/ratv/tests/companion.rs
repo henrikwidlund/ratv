@@ -8689,8 +8689,9 @@ async fn apple_tv_connects_missing_companion() {
     log.assert_closes(2).await;
 }
 
-/// Options with each time limit that is refused, and the argument it names.
-fn invalid_client_options() -> [(ClientOptions, Argument); 4] {
+/// Options that are refused, each with the argument it names: every time
+/// limit of zero and an empty AirPlay password.
+fn invalid_client_options() -> [(ClientOptions, Argument); 5] {
     let with = |change: fn(&mut ClientOptions)| {
         let mut options = options();
         change(&mut options);
@@ -8709,6 +8710,10 @@ fn invalid_client_options() -> [(ClientOptions, Argument); 4] {
         (
             with(|o| o.write_timeout = Duration::ZERO),
             Argument::WriteTimeout,
+        ),
+        (
+            with(|o| o.airplay_password = Some(ratv::SecretString::from(""))),
+            Argument::Password,
         ),
     ]
 }
@@ -8732,6 +8737,7 @@ async fn assert_nothing_sent(mut device_io: DuplexStream) {
 }
 
 /// Connect and pairing with a time limit of zero fail before they connect.
+/// So does a connect with an empty AirPlay password.
 #[tokio::test]
 async fn zero_time_limits_are_refused() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

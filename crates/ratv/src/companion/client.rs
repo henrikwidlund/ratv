@@ -1287,7 +1287,8 @@ impl Shared {
 
 impl Client {
     /// Connects to `addr`, runs pair-verify and starts a session.
-    /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of zero.
+    /// Fails with [`Error::InvalidArgument`] if `options` has a time limit of
+    /// zero or an empty `airplay_password`.
     ///
     /// The start messages follow the order of the iPhone remote of iOS
     /// 27.3.1. The connect registers for the events `MediaControlStatus`,
