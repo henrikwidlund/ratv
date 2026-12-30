@@ -452,12 +452,31 @@ impl core::fmt::Debug for PinPrompt {
 ///
 /// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero or
 /// `options.name` has a control character.
+///
+/// Fails with `Error::Airplay(AccessDenied)` if the device answers
+/// `POST /pair-pin-start` or pair-setup M1 with status 403. An Apple TV 4K
+/// (AppleTV18,1, tvOS 27.3.1) answers so when "Allow Access" in its AirPlay
+/// settings is "Only People Sharing This Home". It shows no PIN then.
+/// Pairing again does not help: the user must change the setting.
+/// `Device::pairing_disabled` of a scan tells the setting.
+/// [`Error::is_access_denied`] is true for the error.
 pub async fn pair(addr: SocketAddr, options: &PairOptions) -> Result<PinPrompt, Error> {
     options.check()?;
     let span = log::session("airplay pairing", Some(addr));
     pair_inner(addr, options, span.clone())
         .instrument(span)
         .await
+}
+
+/// `AccessDenied` for status 403, for the requests of the pairing start.
+/// Every other error stays as it is.
+fn access_denied(err: Error) -> Error {
+    match err {
+        Error::Airplay(ratv_airplay::Error::Status(403)) => {
+            Error::Airplay(ratv_airplay::Error::AccessDenied)
+        }
+        err => err,
+    }
 }
 
 async fn pair_inner(
@@ -475,9 +494,9 @@ async fn pair_inner(
     };
     let name = Some(options.name.as_str());
     link.session.pair_pin_start(&mut link.channel, name);
-    link.receive().await?;
+    link.receive().await.map_err(access_denied)?;
     let (m1, state) = pair_setup::start(false);
-    let m2 = link.step(&m1, name).await?;
+    let m2 = link.step(&m1, name).await.map_err(access_denied)?;
     tracing::debug!("waiting for PIN");
     Ok(PinPrompt {
         span,

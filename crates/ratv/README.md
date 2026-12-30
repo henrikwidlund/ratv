@@ -129,7 +129,8 @@ Minimum supported Rust version: 1.100.
 - "Allow Access" in the AirPlay settings of the TV must not be "Only People
   Sharing This Home". With it, pairing fails, and MRP does not connect with
   credentials from before. Companion still connects with them.
-  `Device::pairing_disabled` of a scan is `Some(true)` then.
+  `Device::pairing_disabled` of a scan is `Some(true)` then, and
+  `Error::is_access_denied` is true for these errors.
 - The library uses these ports of the TV: Companion on the port of
   `_companion-link._tcp`, AirPlay on the port of `_airplay._tcp` (usually
   7000), and the event and data ports that the TV gives in the AirPlay
@@ -223,9 +224,10 @@ password. An empty password fails with
 
 Read `Device::pairing_disabled` too. `Some(true)` means that "Allow Access"
 in the AirPlay settings of the TV is "Only People Sharing This Home". `pair`
-fails then, and the TV shows nothing: over AirPlay with status 403, over
-Companion with an error for the first reply of the TV. Tell the user to
-change the setting. The value is from the scan and can be old.
+fails then, and the TV shows nothing. `Error::is_access_denied` is true for
+the error of `pair`, and for the error of an MRP connect with credentials
+from before. Tell the user to change the setting. The value is from the scan
+and can be old, so check the error too.
 
 ### Connect
 
@@ -562,7 +564,8 @@ level `ERROR`. See
   "Only People Sharing This Home": the start of a pairing failed over
   Companion and over AirPlay, and the TV showed nothing. With credentials
   from before, Companion connected and MRP did not. With "Everyone" set
-  again, both connected.
+  again, both connected. `Error::is_access_denied` was true for the
+  error of the MRP connect and of both pairing starts.
 
 ## Not tested
 

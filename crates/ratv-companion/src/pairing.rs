@@ -2,11 +2,14 @@
 //!
 //! Pairing TLV8 is sent in the `_pd` field of an OPACK dictionary.
 //! Pair-setup messages also carry `_pwTy: 1` (PIN), pair-verify messages `_auTy: 4`.
+//! A device that refuses the pairing can answer with `_ec` and `_em`
+//! and no `_pd`. Such a reply is read as [`Error::Device`].
 
 use std::borrow::Cow;
 
 use ratv_codec::opack::{self, Encoder, Value};
 
+use crate::message::device_error;
 use crate::{Error, Frame, FrameType};
 
 /// Payload bytes shown in [`Error::PairingReply`].
@@ -47,29 +50,47 @@ pub fn encode(flow: Flow, tlv: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Extracts the pairing TLV8 from a received payload.
+///
+/// A dictionary with `_pd` data gives the data, also when it has `_ec`.
+///
+/// # Errors
+/// [`Error::Device`] for a dictionary without `_pd` data that has an integer
+/// `_ec` or a string `_em`: the code is 0 without such an `_ec`, the domain
+/// (`_ed`) and the message are empty when missing.
+/// [`Error::InvalidField`] for every other payload without `_pd` data.
+/// [`Error::Opack`] for a payload that is not valid OPACK.
 pub fn decode(payload: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
     let value = opack::decode(payload)?;
-    let Value::Dict(entries) = value else {
+    let Value::Dict(mut entries) = value else {
         return Err(Error::InvalidField("_pd"));
     };
-    entries
-        .into_iter()
-        .find_map(|(k, v)| match (k, v) {
-            (Value::Str(k), Value::Data(d)) if k == "_pd" => Some(d),
-            _ => None,
-        })
-        .ok_or(Error::InvalidField("_pd"))
+    let data = entries
+        .iter()
+        .position(|(k, v)| matches!((k, v), (Value::Str(k), Value::Data(_)) if k == "_pd"));
+    if let Some(index) = data
+        && let (_, Value::Data(data)) = entries.swap_remove(index)
+    {
+        return Ok(data);
+    }
+    Err(device_error(&Value::Dict(entries)).unwrap_or(Error::InvalidField("_pd")))
 }
 
-/// Extracts the pairing TLV8 from a reply frame. On error, the frame type,
-/// length and first bytes are in [`Error::PairingReply`].
+/// Extracts the pairing TLV8 from a reply frame.
+///
+/// # Errors
+/// [`Error::Device`] as [`decode`] returns it. For every other error of
+/// [`decode`], [`Error::PairingReply`] with the frame type, the length, the
+/// first bytes and that error as the source.
 pub fn decode_reply(frame: &Frame) -> Result<Cow<'_, [u8]>, Error> {
     let payload = &frame.payload;
-    decode(payload).map_err(|e| Error::PairingReply {
-        ty: frame.ty.0,
-        len: payload.len(),
-        head: payload[..payload.len().min(REPLY_HEAD)].to_vec(),
-        source: Box::new(e),
+    decode(payload).map_err(|e| match e {
+        Error::Device { .. } => e,
+        e => Error::PairingReply {
+            ty: frame.ty.0,
+            len: payload.len(),
+            head: payload[..payload.len().min(REPLY_HEAD)].to_vec(),
+            source: Box::new(e),
+        },
     })
 }
 
@@ -176,6 +197,152 @@ mod tests {
             },
         };
         assert_eq!(&*decode_reply(&ok).unwrap(), &[6, 1, 2]);
+    }
+
+    /// Reply to pair-setup M1 of an Apple TV 4K (AppleTV18,1), tvOS 27.3.1,
+    /// with "Allow Access" set to "Only People Sharing This Home".
+    const HOME_ONLY_REPLY: [u8; 40] = [
+        0xE2, 0x43, 0x5F, 0x65, 0x63, 0x31, 0x88, 0xE5, 0x43, 0x5F, 0x65, 0x6D, 0x5B, 0x4E, 0x6F,
+        0x6E, 0x2D, 0x68, 0x6F, 0x6D, 0x65, 0x20, 0x61, 0x63, 0x63, 0x65, 0x73, 0x73, 0x20, 0x6E,
+        0x6F, 0x74, 0x20, 0x61, 0x6C, 0x6C, 0x6F, 0x77, 0x65, 0x64,
+    ];
+
+    fn device(code: i64, domain: &str, message: &str) -> Error {
+        Error::Device {
+            code,
+            domain: domain.to_owned(),
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn decode_device_error_of_home_only_reply() {
+        let value = opack::decode(&HOME_ONLY_REPLY).unwrap();
+        assert_eq!(value.get("_ec"), Some(&Value::Int(58_760)));
+        assert_eq!(value.get("_ed"), None);
+
+        let expected = device(58_760, "", "Non-home access not allowed");
+        assert_eq!(decode(&HOME_ONLY_REPLY), Err(expected.clone()));
+
+        let frame = Frame {
+            ty: FrameType::PAIR_SETUP_NEXT,
+            payload: bytes::Bytes::from_static(&HOME_ONLY_REPLY),
+        };
+        assert_eq!(frame.ty.0, 4);
+        let err = decode_reply(&frame).unwrap_err();
+        assert_eq!(err, expected);
+        assert_eq!(
+            err.to_string(),
+            "device error 58760: \"Non-home access not allowed\""
+        );
+    }
+
+    #[test]
+    fn decode_device_error_fields() {
+        // Only a message.
+        let mut out = Vec::new();
+        Encoder::new(&mut out).dict(1, |e| {
+            e.str("_em").str("refused");
+        });
+        assert_eq!(decode(&out), Err(device(0, "", "refused")));
+
+        // Only a code.
+        out.clear();
+        Encoder::new(&mut out).dict(1, |e| {
+            e.str("_ec").int(7);
+        });
+        assert_eq!(decode(&out), Err(device(7, "", "")));
+
+        // Code, domain and message.
+        out.clear();
+        Encoder::new(&mut out).dict(3, |e| {
+            e.str("_ec").int(-6727);
+            e.str("_ed").str("domain");
+            e.str("_em").str("refused");
+        });
+        assert_eq!(decode(&out), Err(device(-6727, "domain", "refused")));
+
+        // A code that is not an integer counts as missing.
+        out.clear();
+        Encoder::new(&mut out).dict(2, |e| {
+            e.str("_ec").str("7");
+            e.str("_em").str("refused");
+        });
+        assert_eq!(decode(&out), Err(device(0, "", "refused")));
+
+        // `_pd` that is not data is not pairing data.
+        out.clear();
+        Encoder::new(&mut out).dict(2, |e| {
+            e.str("_pd").str("not data");
+            e.str("_ec").int(7);
+        });
+        assert_eq!(decode(&out), Err(device(7, "", "")));
+    }
+
+    #[test]
+    fn decode_data_with_error_code() {
+        for data_first in [true, false] {
+            let mut out = Vec::new();
+            Encoder::new(&mut out).dict(3, |e| {
+                if data_first {
+                    e.str("_pd").data(&[6, 1, 2]);
+                }
+                e.str("_ec").int(58_760);
+                e.str("_em").str("refused");
+                if !data_first {
+                    e.str("_pd").data(&[6, 1, 2]);
+                }
+            });
+            assert_eq!(&*decode(&out).unwrap(), &[6, 1, 2]);
+            let frame = Frame {
+                ty: FrameType::PAIR_SETUP_NEXT,
+                payload: out.into(),
+            };
+            assert_eq!(&*decode_reply(&frame).unwrap(), &[6, 1, 2]);
+        }
+    }
+
+    #[test]
+    fn decode_reply_without_data_and_error() {
+        let replies: [&dyn Fn(&mut Encoder<'_>); 3] = [
+            // No `_pd`, no `_ec` and no `_em`.
+            &|e| {
+                e.dict(1, |e| {
+                    e.str("_ed").str("domain");
+                });
+            },
+            // `_ec` and `_em` of the wrong type.
+            &|e| {
+                e.dict(2, |e| {
+                    e.str("_ec").str("7");
+                    e.str("_em").int(7);
+                });
+            },
+            &|e| {
+                e.dict(0, |_| {});
+            },
+        ];
+        for reply in replies {
+            let mut out = Vec::new();
+            reply(&mut Encoder::new(&mut out));
+            assert_eq!(decode(&out), Err(Error::InvalidField("_pd")));
+            let frame = Frame {
+                ty: FrameType::PAIR_SETUP_NEXT,
+                payload: out.clone().into(),
+            };
+            let err = decode_reply(&frame).unwrap_err();
+            let Error::PairingReply {
+                ty,
+                len,
+                head,
+                source,
+            } = err
+            else {
+                panic!("{err:?}");
+            };
+            assert_eq!((ty, len, head), (4, out.len(), out));
+            assert_eq!(*source, Error::InvalidField("_pd"));
+        }
     }
 
     #[test]

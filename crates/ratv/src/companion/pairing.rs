@@ -36,6 +36,10 @@ impl<S> core::fmt::Debug for PinPrompt<S> {
 /// A device that requires an AirPlay password shows no PIN: finish with
 /// [`PinPrompt::finish_with_password`] then.
 ///
+/// Fails, with nothing shown on the device, when "Allow Access" in its
+/// AirPlay settings is "Only People Sharing This Home".
+/// [`Error::is_access_denied`] is true for the error.
+///
 /// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero or
 /// `options.name` has a control character.
 pub async fn pair(addr: SocketAddr, options: &PairOptions) -> Result<PinPrompt<TcpStream>, Error> {

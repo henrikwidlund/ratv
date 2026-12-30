@@ -63,6 +63,45 @@ async fn invalid_pairing_reply_shows_frame() {
     );
 }
 
+/// A device that allows access only to people who share its home answers
+/// pair-setup M1 with an error code and a message, and no pairing data.
+#[tokio::test]
+async fn pairing_refused_for_non_home_access() {
+    // The reply of an Apple TV 4K with tvOS 27.3.1.
+    const REPLY: &[u8] = b"\xE2\x43_ec\x31\x88\xE5\x43_em\x5BNon-home access not allowed";
+    let (client, mut device) = tokio::io::duplex(8192);
+    let device = tokio::spawn(async move {
+        let mut conn = Connection::new();
+        read_frame(&mut device, &mut conn).await.unwrap();
+        send(&mut device, &mut conn, FrameType::PAIR_SETUP_NEXT, REPLY).await;
+        // The client sends no pair-setup M3.
+        assert!(read_frame(&mut device, &mut conn).await.is_none());
+    });
+    let err = companion::pair_stream(client, &PairOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "pair-setup M2: device error 58760: \"Non-home access not allowed\""
+    );
+    assert!(
+        matches!(
+            err.root_cause(),
+            Error::Companion(ratv_companion::Error::Device { code: 58_760, domain, message })
+                if domain.is_empty() && message == "Non-home access not allowed"
+        ),
+        "{err:?}"
+    );
+    assert!(err.is_access_denied());
+    assert!(!err.is_rejected());
+    assert!(!err.is_auth());
+    assert!(!err.is_transient());
+    tokio::time::timeout(WAIT_LIMIT, device)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn pairing_close_shows_skipped_frames() {
     let (client, mut device) = tokio::io::duplex(8192);

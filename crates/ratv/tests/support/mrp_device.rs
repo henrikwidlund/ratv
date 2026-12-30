@@ -133,6 +133,8 @@ struct Log {
     password: Option<&'static str>,
     /// Each request on the control connection after pair-verify.
     requests: Vec<Request>,
+    /// Number of pair-verify requests on the control connection.
+    verify_requests: usize,
 }
 
 /// Realm of [`CHALLENGE`].
@@ -409,6 +411,12 @@ enum Fault {
     /// The password check is locked: each request with `Authorization` gets
     /// status 453.
     PasswordLocked,
+    /// Pair-verify M1 gets status 200 and no body.
+    VerifyEmpty,
+    /// Pair-verify M1 gets status 200 and a body that has no state item.
+    VerifyNoState,
+    /// Pair-verify M1 gets status 403 and no body.
+    Verify403,
 }
 
 struct Device {
@@ -508,6 +516,19 @@ async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
         };
         match (req.method().unwrap(), req.uri().unwrap()) {
             ("POST", "/pair-verify") => {
+                log.lock().unwrap().verify_requests += 1;
+                // TLV8 with one public key item of one byte.
+                let no_state: &[u8] = &[0x03, 0x01, 0x00];
+                let answer = match fault {
+                    Fault::VerifyEmpty => Some((200, &[][..])),
+                    Fault::VerifyNoState => Some((200, no_state)),
+                    Fault::Verify403 => Some((403, &[][..])),
+                    _ => None,
+                };
+                if let Some((status, body)) = answer {
+                    reply_status(&mut s, &mut ch, &req, status, body).await;
+                    continue;
+                }
                 let out = verify.handle(&req.body()).unwrap();
                 reply(&mut s, &mut ch, &req, &out).await;
                 if let Some(sec) = verify.shared_secret() {
@@ -560,6 +581,9 @@ async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
                         // With `DataSetup401`, this SETUP was refused before
                         // and does not come here.
                         Fault::Record | Fault::DataSetup401 => continue,
+                        Fault::VerifyEmpty | Fault::VerifyNoState | Fault::Verify403 => {
+                            panic!("SETUP after a failed pair-verify")
+                        }
                         Fault::DeviceInfo => {
                             let listener = socket.listen(8).unwrap();
                             spawn_fake(&log, silent_data_stream(listener, log.clone()));
@@ -1280,16 +1304,42 @@ async fn pair_device_with(
     listener: TcpListener,
     secret: &str,
 ) -> (Option<PairedController>, Vec<String>) {
+    let (controller, names, _) = pair_device_inner(listener, secret, None).await;
+    (controller, names)
+}
+
+/// Like [`pair_device`], but the request with the index `at` gets `status`
+/// and no body. The requests of a pairing are `/pair-pin-start` (index 0)
+/// and pair-setup M1, M3 and M5. Returns the URI of each request it read.
+async fn pair_device_refusing(listener: TcpListener, at: usize, status: u16) -> Vec<String> {
+    pair_device_inner(listener, PIN, Some((at, status))).await.2
+}
+
+/// Fake AirPlay pair-setup with `secret`. With `refused`, the request with
+/// that index gets that status and no body. Returns the paired controller,
+/// the client names it saw and the URI of each request it read.
+async fn pair_device_inner(
+    listener: TcpListener,
+    secret: &str,
+    refused: Option<(usize, u16)>,
+) -> (Option<PairedController>, Vec<String>, Vec<String>) {
     let (mut s, _) = listener.accept().await.unwrap();
     let mut ch = Channel::new();
     let mut server = PairSetupServer::new(DEVICE_ID, &DEVICE_LTSK, secret, [9; 16], &[0x77; 32]);
     let mut names = Vec::new();
+    let mut uris = Vec::new();
     while server.controller().is_none() {
         let Some(req) = read_msg(&mut s, &mut ch).await else {
             break;
         };
         names.extend(req.header("X-Apple-Client-Name").map(str::to_owned));
-        match (req.method().unwrap(), req.uri().unwrap()) {
+        let (method, uri) = (req.method().unwrap(), req.uri().unwrap());
+        uris.push(uri.to_owned());
+        if let Some((_, status)) = refused.filter(|r| r.0 == uris.len() - 1) {
+            reply_status(&mut s, &mut ch, &req, status, b"").await;
+            continue;
+        }
+        match (method, uri) {
             ("POST", "/pair-pin-start") => reply(&mut s, &mut ch, &req, b"").await,
             ("POST", "/pair-setup") => {
                 let out = server.handle(&req.body()).unwrap();
@@ -1299,5 +1349,5 @@ async fn pair_device_with(
         }
     }
     close_gracefully(s).await;
-    (server.controller().cloned(), names)
+    (server.controller().cloned(), names, uris)
 }

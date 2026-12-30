@@ -348,9 +348,16 @@ fuzz_target!(|data: &[u8]| {
     assert!(opened.error.is_none());
     assert_eq!(opened.items, whole.items);
     for frame in &whole.items {
-        // `decode_reply` only adds the frame to the error.
+        // `decode_reply` returns the data or the device error of `decode`,
+        // and adds the frame to every other error.
         let reply = pairing::decode_reply(frame);
-        assert_eq!(reply.ok(), pairing::decode(&frame.payload).ok());
+        match pairing::decode(&frame.payload) {
+            Ok(data) => assert_eq!(reply, Ok(data)),
+            Err(e @ Error::Device { .. }) => assert_eq!(reply, Err(e)),
+            Err(e) => {
+                assert!(matches!(reply, Err(Error::PairingReply { source, .. }) if *source == e))
+            }
+        }
         let Ok(msg) = Message::decode(&frame.payload) else {
             continue;
         };

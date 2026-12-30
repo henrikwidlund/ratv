@@ -1193,6 +1193,65 @@ mod mrp_device {
                 comp_log.assert_closes(1).await;
             }
 
+            /// When the device allows access only to people who share its
+            /// home, it answers pair-verify M1 with an empty body. The handle
+            /// is connected with Companion only, and the MRP error says so.
+            #[tokio::test]
+            async fn airplay_access_denied_keeps_companion() {
+                use ratv::{Error, Protocol};
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mrp_addr = listener.local_addr().unwrap();
+                let mrp_log = mrp::Fake::default();
+                let devices = vec![(mrp_log.clone(), mrp::Fault::VerifyEmpty)];
+                mrp::spawn_fake(&mrp_log, mrp::serve(listener, devices));
+                let comp_log = companion::Fake::default();
+                let comp_addr = listen(mrp::controller(), comp_log.clone()).await;
+                let endpoints = Endpoints::new(Some(comp_addr), Some(mrp_addr));
+
+                let tv = AppleTv::connect(&endpoints, &mrp::credentials(), &mrp::options())
+                    .await
+                    .unwrap();
+                assert!(tv.is_open(Protocol::Companion));
+                assert!(!tv.is_open(Protocol::Mrp));
+                let err = tv.connect_error(Protocol::Mrp).unwrap();
+                assert!(
+                    matches!(*err, Error::Airplay(ratv_airplay::Error::AccessDenied)),
+                    "{err:?}"
+                );
+                assert!(err.is_access_denied());
+                assert!(err.is_rejected());
+                // Control. The events connection was not made.
+                mrp_log.assert_closes(1).await;
+                tv.close().await.unwrap();
+                comp_log.assert_closes(1).await;
+            }
+
+            /// `ratv::pair` with only an AirPlay address fails with the
+            /// access denied error when the device answers the pairing start
+            /// with status 403.
+            #[tokio::test]
+            async fn pairing_start_access_denied() {
+                use ratv::{Error, PairOptions};
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let endpoints = Endpoints::new(None, Some(listener.local_addr().unwrap()));
+                let device = tokio::spawn(mrp::pair_device_refusing(listener, 1, 403));
+                let err = ratv::pair(&endpoints, &PairOptions::default())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, Error::Airplay(ratv_airplay::Error::AccessDenied)),
+                    "{err:?}"
+                );
+                assert!(err.is_access_denied());
+                let uris = tokio::time::timeout(mrp::WAIT_LIMIT, device)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(uris, ["/pair-pin-start", "/pair-setup"]);
+            }
+
             /// Waits until the client has ended both sessions and closed all
             /// connections gracefully. Use it in each test that closes or
             /// drops an `AppleTv`.

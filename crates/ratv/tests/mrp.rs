@@ -2478,6 +2478,73 @@ async fn pairing_with_empty_password_sends_nothing() {
     assert_eq!(names.len(), 2);
 }
 
+/// Status 403 for a request of the pairing start is `AccessDenied`. The
+/// request after it is not sent.
+#[tokio::test]
+async fn pairing_start_refused_with_status_403() {
+    let start = ["/pair-pin-start", "/pair-setup"];
+    for at in 0..start.len() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let device = tokio::spawn(pair_device_refusing(listener, at, 403));
+        let err = mrp::pair(addr, &PairOptions::default()).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Airplay(ratv_airplay::Error::AccessDenied)),
+            "{at}: {err:?}"
+        );
+        assert!(err.is_access_denied(), "{at}");
+        assert!(err.is_rejected(), "{at}");
+        let uris = tokio::time::timeout(WAIT_LIMIT, device)
+            .await
+            .unwrap()
+            .unwrap();
+        // The refused request is the last one: no pair-setup M3.
+        assert_eq!(uris, start[..=at], "{at}");
+    }
+}
+
+/// Another error status for a request of the pairing start stays that
+/// status.
+#[tokio::test]
+async fn pairing_start_refused_with_status_500() {
+    let start = ["/pair-pin-start", "/pair-setup"];
+    for at in 0..start.len() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let device = tokio::spawn(pair_device_refusing(listener, at, 500));
+        let err = mrp::pair(addr, &PairOptions::default()).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Airplay(ratv_airplay::Error::Status(500))),
+            "{at}: {err:?}"
+        );
+        let uris = tokio::time::timeout(WAIT_LIMIT, device)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(uris, start[..=at], "{at}");
+    }
+}
+
+/// Status 403 for pair-setup M3, after the PIN, stays status 403.
+#[tokio::test]
+async fn pairing_m3_refused_with_status_403() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let device = tokio::spawn(pair_device_refusing(listener, 2, 403));
+    let prompt = mrp::pair(addr, &PairOptions::default()).await.unwrap();
+    let err = prompt.finish(PIN).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Airplay(ratv_airplay::Error::Status(403))),
+        "{err:?}"
+    );
+    let uris = tokio::time::timeout(WAIT_LIMIT, device)
+        .await
+        .unwrap()
+        .unwrap();
+    // pin-start and pair-setup M1 and M3.
+    assert_eq!(uris, ["/pair-pin-start", "/pair-setup", "/pair-setup"]);
+}
+
 #[tokio::test]
 async fn hold_released_when_canceled() {
     let device = start_device().await;
@@ -4516,6 +4583,68 @@ async fn record_refused_with_status_500() {
     assert_eq!(
         methods(&log.requests),
         ["SETUP", "RECORD", "SETUP", "TEARDOWN"]
+    );
+}
+
+/// Connects to a device with `fault` in pair-verify. Returns the error, after
+/// the checks that only pair-verify M1 came and that the client closed the
+/// control connection gracefully.
+async fn failed_verify(fault: Fault) -> Error {
+    let device = start_faulty_device(fault).await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let err = Client::connect(addr, &credentials(), &options())
+        .await
+        .unwrap_err();
+    // The control connection.
+    device.log.assert_closes(1).await;
+    let log = device.log.lock().unwrap();
+    // No pair-verify M3.
+    assert_eq!(log.verify_requests, 1, "{err:?}");
+    // No SETUP and no TEARDOWN.
+    assert!(log.device_ids.is_empty(), "{:?}", log.device_ids);
+    assert!(log.requests.is_empty(), "{:?}", log.requests);
+    assert!(!log.teardown);
+    err
+}
+
+/// An answer to pair-verify M1 with status 200 and no body is
+/// `AccessDenied`. Pair-verify M3 and SETUP are not sent.
+#[tokio::test]
+async fn empty_pair_verify_answer_is_access_denied() {
+    let err = failed_verify(Fault::VerifyEmpty).await;
+    let Error::Airplay(inner @ ratv_airplay::Error::AccessDenied) = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(
+        inner.to_string(),
+        "the device allows access only to people who share its home"
+    );
+}
+
+/// An answer to pair-verify M1 with status 200 and a body that has no state
+/// item fails with the pairing error of that body.
+#[tokio::test]
+async fn pair_verify_answer_without_state_is_a_pairing_error() {
+    let err = failed_verify(Fault::VerifyNoState).await;
+    assert!(
+        matches!(
+            err,
+            Error::Hap(ratv_hap::Error::UnexpectedState {
+                expected: 2,
+                got: None
+            })
+        ),
+        "{err:?}"
+    );
+}
+
+/// An answer to pair-verify M1 with status 403 and no body stays status 403.
+#[tokio::test]
+async fn pair_verify_refused_with_status_403() {
+    let err = failed_verify(Fault::Verify403).await;
+    assert!(
+        matches!(err, Error::Airplay(ratv_airplay::Error::Status(403))),
+        "{err:?}"
     );
 }
 

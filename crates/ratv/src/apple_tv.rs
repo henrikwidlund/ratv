@@ -137,6 +137,7 @@ struct ProtocolMatch;
 /// Fails, with nothing shown on the device, when "Allow Access" in its
 /// AirPlay settings is "Only People Sharing This Home".
 /// `Device::pairing_disabled` of a scan tells it.
+/// [`Error::is_access_denied`] is true for the error.
 ///
 /// Uses Companion if `endpoints` has it, else AirPlay. Credentials from
 /// Companion pairing work for both protocols on recent tvOS versions.

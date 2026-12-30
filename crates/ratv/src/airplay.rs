@@ -64,6 +64,11 @@ const fn password_error(err: ratv_airplay::Error, answered: bool) -> ratv_airpla
 /// connections with [`teardown`]; for pair-verify, see [`verify`]. After a
 /// stall ([`Error::is_stall`]), the connections are dropped at once.
 ///
+/// When the device answers pair-verify M1 with status 200 and an empty body,
+/// the connect fails with `AccessDenied`. An Apple TV 4K (AppleTV18,1,
+/// tvOS 27.3.1) answers so when "Allow Access" in its AirPlay settings is
+/// "Only People Sharing This Home".
+///
 /// When the device answers the first SETUP with a password challenge
 /// ([`Challenge::parse`]), the SETUP is sent once more with the answer for
 /// `password`, and every later request carries an answer too. Without a
@@ -206,6 +211,8 @@ async fn setup_events(
 
 /// Runs pair-verify on `control`. Returns the session and the shared secret.
 /// `limits` has the time for each step and the time for each write.
+/// An answer to M1 with status 200 and an empty body fails with
+/// `AccessDenied`, and M3 is not sent.
 /// On an error that is not a stall ([`Error::is_stall`]), closes `control`
 /// with [`close`].
 async fn verify(
@@ -226,7 +233,11 @@ async fn verify(
         session.pair_verify(channel, &m1);
         let m2 =
             ok(tokio::time::timeout(timeout, exchange(control, channel, write_timeout)).await??)?;
-        let (m3, state) = state.handle_m2(&m2.body())?;
+        let m2 = m2.body();
+        if m2.is_empty() {
+            return Err(ratv_airplay::Error::AccessDenied.into());
+        }
+        let (m3, state) = state.handle_m2(&m2)?;
         session.pair_verify(channel, &m3);
         let m4 =
             ok(tokio::time::timeout(timeout, exchange(control, channel, write_timeout)).await??)?;

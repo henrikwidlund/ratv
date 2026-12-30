@@ -481,6 +481,19 @@ First release, version 0.1.0.
   `is_rejected` is true for it; `is_auth` and `is_transient` are false. A
   connect request with the password answer that gets status 453 gives
   `Error::Airplay(PasswordLocked)`, not `Error::Airplay(Status(453))`.
+- `Error::is_access_denied`: a pairing start or an MRP connect failed
+  because "Allow Access" in the AirPlay settings of the device is "Only
+  People Sharing This Home". Pairing again does not help; `is_auth` and
+  `is_transient` are false. The errors, seen on an Apple TV 4K with tvOS
+  27.3.1: an MRP connect whose pair-verify M1 gets status 200 and an empty
+  body gives `Error::Airplay(AccessDenied)`, not
+  `Error::Hap(UnexpectedState { .. })`. An AirPlay pairing start that gets
+  status 403 gives `Error::Airplay(AccessDenied)`, not
+  `Error::Airplay(Status(403))`. A Companion pairing reply with an error
+  code or a message and no pairing data gives the device error
+  (`ratv_companion::Error::Device`) as the cause of the pairing step, not
+  a pairing reply error for the field `_pd`; the helper is true for the
+  code 58760.
 
 **MRP as iOS**
 

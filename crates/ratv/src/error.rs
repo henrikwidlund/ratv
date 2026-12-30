@@ -221,6 +221,12 @@ impl core::fmt::Display for Skipped<'_> {
     }
 }
 
+/// Companion error code of a device that allows access only to people who
+/// share its home (-6776 as an unsigned 16-bit value). The message is
+/// `Non-home access not allowed`.
+#[cfg(feature = "companion")]
+const NON_HOME_ACCESS: i64 = 58_760;
+
 // `EHOSTDOWN` of the target (`WSAEHOSTDOWN` on Windows): the host is down,
 // for example asleep. std has no `ErrorKind` for it.
 #[cfg(all(
@@ -483,7 +489,10 @@ impl Error {
     /// request, and MRP connect and pairing if the device answers an RTSP
     /// request with an error status. Also true when the MRP connect fails
     /// because the device asks for the AirPlay password, did not accept it
-    /// or has locked its check. Other pairing errors are not included.
+    /// or has locked its check. Also true when the device allows access
+    /// only to people who share its home and answers over AirPlay, see
+    /// [`is_access_denied`](Self::is_access_denied). Other pairing errors are
+    /// not included.
     #[must_use]
     pub const fn is_rejected(&self) -> bool {
         match self {
@@ -496,7 +505,8 @@ impl Error {
                 ratv_airplay::Error::Status(_)
                 | ratv_airplay::Error::PasswordRequired
                 | ratv_airplay::Error::PasswordRejected
-                | ratv_airplay::Error::PasswordLocked,
+                | ratv_airplay::Error::PasswordLocked
+                | ratv_airplay::Error::AccessDenied,
             ) => true,
             _ => false,
         }
@@ -533,6 +543,32 @@ impl Error {
     #[must_use]
     pub const fn is_password_locked(&self) -> bool {
         matches!(self, Self::Airplay(ratv_airplay::Error::PasswordLocked))
+    }
+
+    /// True if the device refused a pairing start or an MRP connect because
+    /// "Allow Access" in its AirPlay settings is "Only People Sharing This
+    /// Home". Pairing again does not help: the user must change the setting.
+    /// `Device::pairing_disabled` of a scan tells the setting before a call.
+    ///
+    /// Seen on an Apple TV 4K (AppleTV18,1, tvOS 27.3.1): the MRP connect and
+    /// the start of an AirPlay pairing fail with `AccessDenied`, and the start
+    /// of a Companion pairing fails with the device error 58760. A Companion
+    /// connect with stored credentials works. The device shows no message.
+    #[must_use]
+    pub const fn is_access_denied(&self) -> bool {
+        match self {
+            #[cfg(feature = "mrp")]
+            Self::Airplay(ratv_airplay::Error::AccessDenied) => true,
+            #[cfg(feature = "companion")]
+            Self::PairingStep { source, .. } => matches!(
+                source.root_cause(),
+                Self::Companion(ratv_companion::Error::Device {
+                    code: NON_HOME_ACCESS,
+                    ..
+                })
+            ),
+            _ => false,
+        }
     }
 
     /// The code of an MRP device error, see
@@ -574,7 +610,9 @@ impl Error {
     ///
     /// A device with another identifier is [`is_other_device`](Self::is_other_device) instead.
     /// False for an AirPlay password that is missing or wrong: pairing again
-    /// does not help there.
+    /// does not help there. False too for a device that allows access only
+    /// to people who share its home, see
+    /// [`is_access_denied`](Self::is_access_denied).
     #[must_use]
     pub const fn is_auth(&self) -> bool {
         matches!(
@@ -888,6 +926,71 @@ mod tests {
             rejected.to_string(),
             "the device did not accept the AirPlay password"
         );
+    }
+
+    #[cfg(feature = "mrp")]
+    #[test]
+    fn airplay_access_denied() {
+        let denied = Error::Airplay(ratv_airplay::Error::AccessDenied);
+        assert!(denied.is_access_denied());
+        assert!(denied.is_rejected());
+        assert!(!denied.is_auth());
+        assert!(!denied.is_transient());
+        assert!(!denied.is_password_required());
+        assert!(!denied.is_password_rejected());
+        assert!(!denied.is_password_locked());
+        assert_eq!(
+            denied.to_string(),
+            "the device allows access only to people who share its home"
+        );
+        for err in [
+            Error::Airplay(ratv_airplay::Error::Status(403)),
+            Error::Airplay(ratv_airplay::Error::PasswordRequired),
+            Error::Airplay(ratv_airplay::Error::PasswordRejected),
+            Error::Airplay(ratv_airplay::Error::PasswordLocked),
+            Error::Hap(ratv_hap::Error::UnexpectedState {
+                expected: 2,
+                got: None,
+            }),
+            Error::Timeout,
+        ] {
+            assert!(!err.is_access_denied(), "{err}");
+        }
+    }
+
+    #[cfg(feature = "companion")]
+    #[test]
+    fn companion_access_denied() {
+        let device = |code| {
+            Error::Companion(ratv_companion::Error::Device {
+                code,
+                domain: String::new(),
+                message: "Non-home access not allowed".to_owned(),
+            })
+        };
+        let step = |source| Error::PairingStep {
+            step: "pair-setup M2",
+            skipped: Vec::new(),
+            source: Box::new(source),
+        };
+        let denied = step(device(58_760));
+        assert!(denied.is_access_denied());
+        assert!(step(step(device(58_760))).is_access_denied());
+        assert!(!denied.is_rejected());
+        assert!(!denied.is_auth());
+        assert!(!denied.is_transient());
+        assert_eq!(
+            denied.to_string(),
+            "pair-setup M2: device error 58760: \"Non-home access not allowed\""
+        );
+        // Only as the cause of a pairing step, and only this code.
+        assert!(!device(58_760).is_access_denied());
+        assert!(!step(device(58_822)).is_access_denied());
+        assert!(!step(device(-6776)).is_access_denied());
+        assert!(
+            !step(Error::Companion(ratv_companion::Error::InvalidField("_pd"))).is_access_denied()
+        );
+        assert!(!step(Error::Timeout).is_access_denied());
     }
 
     #[cfg(feature = "mrp")]

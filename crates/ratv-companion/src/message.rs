@@ -145,21 +145,7 @@ impl<'a> Message<'a> {
     /// Returns the device error carried by this message, if any.
     #[must_use]
     pub fn error(&self) -> Option<Error> {
-        let code = self.0.get("_ec").and_then(Value::as_i64);
-        let message = self.0.get("_em").and_then(Value::as_str);
-        if code.is_none() && message.is_none() {
-            return None;
-        }
-        Some(Error::Device {
-            code: code.unwrap_or(0),
-            domain: self
-                .0
-                .get("_ed")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            message: message.unwrap_or_default().to_owned(),
-        })
+        device_error(&self.0)
     }
 
     /// Returns `Err` if the message carries a device error.
@@ -172,6 +158,26 @@ impl<'a> Message<'a> {
     pub fn into_owned(self) -> Message<'static> {
         Message(self.0.into_owned())
     }
+}
+
+/// Returns the device error of a dictionary with an integer `_ec` or a
+/// string `_em`. The code is 0 without such an `_ec`. The domain (`_ed`) and
+/// the message are empty when they are missing or not strings.
+pub(crate) fn device_error(value: &Value<'_>) -> Option<Error> {
+    let code = value.get("_ec").and_then(Value::as_i64);
+    let message = value.get("_em").and_then(Value::as_str);
+    if code.is_none() && message.is_none() {
+        return None;
+    }
+    Some(Error::Device {
+        code: code.unwrap_or(0),
+        domain: value
+            .get("_ed")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        message: message.unwrap_or_default().to_owned(),
+    })
 }
 
 /// Requests device information. Must be sent before [`SessionStart`].

@@ -32,4 +32,8 @@ pub enum Error {
     /// The device has locked the check of the AirPlay password.
     #[error("the device has locked the check of the AirPlay password")]
     PasswordLocked,
+    /// The device allows access only to people who share its home: "Allow
+    /// Access" in its AirPlay settings is "Only People Sharing This Home".
+    #[error("the device allows access only to people who share its home")]
+    AccessDenied,
 }

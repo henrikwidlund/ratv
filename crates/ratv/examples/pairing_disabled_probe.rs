@@ -11,9 +11,11 @@
 //! its time (UTC), how long it took and its result.
 //!
 //! 1. One Companion connect with the stored key.
-//! 2. One MRP connect with the stored key.
+//! 2. One MRP connect with the stored key. Then one raw AirPlay pair-verify M1 with a throwaway
+//!    key; the status, the headers and the body of the answer are logged.
 //! 3. The start of a Companion pairing. No PIN is sent, so no pairing is added.
-//! 4. The start of an AirPlay pairing. No PIN is sent, so no pairing is added.
+//! 4. The start of an AirPlay pairing. No PIN is sent, so no pairing is added. Then one raw pairing
+//!    start; the status of each of its two requests is logged.
 //! 5. You set "Allow Access" back. One Companion connect and one MRP connect.
 //!
 //! Set `AIRPLAY_PASSWORD` when "Require Password" is on; it is used for the MRP connects, and it
@@ -33,7 +35,9 @@ mod credentials;
 use std::fs::File;
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use ratv::mrp::{Client, ClientOptions};
 use ratv::{Credentials, ExposeSecret, PairOptions, SecretString, companion};
@@ -139,7 +143,8 @@ impl Probe {
                 self.line(&format!("CLOSE Companion {label}: {closed:?}"));
             }
             Err(err) => self.line(&format!(
-                "RESULT Companion {label}: failed, {ms} ms, error \"{err}\", debug {err:?}"
+                "RESULT Companion {label}: failed, {ms} ms, error \"{err}\", debug {err:?}, access denied {}",
+                err.is_access_denied()
             )),
         }
     }
@@ -159,8 +164,42 @@ impl Probe {
                 self.line(&format!("CLOSE MRP {label}: {closed:?}"));
             }
             Err(err) => self.line(&format!(
-                "RESULT MRP {label}: failed, {ms} ms, error \"{err}\", debug {err:?}"
+                "RESULT MRP {label}: failed, {ms} ms, error \"{err}\", debug {err:?}, access denied {}",
+                err.is_access_denied()
             )),
+        }
+    }
+
+    /// Sends one AirPlay pair-verify M1 with a throwaway key and logs the status, the headers
+    /// and the body of the answer. The stored key is not used.
+    async fn raw_verify(&mut self) {
+        self.line("SEND raw AirPlay pair-verify M1");
+        let start = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(5), raw_verify_m1(self.airplay))
+            .await
+            .map_err(|_| "no answer in 5 s".into())
+            .and_then(|r| r);
+        let ms = start.elapsed().as_millis();
+        match result {
+            Ok(text) => self.line(&format!("RESULT raw pair-verify M1: {text}, {ms} ms")),
+            Err(err) => self.line(&format!(
+                "RESULT raw pair-verify M1: failed, {ms} ms, {err}"
+            )),
+        }
+    }
+
+    /// Sends the two requests of an AirPlay pairing start and logs the status of each answer.
+    async fn raw_pair_start(&mut self) {
+        self.line("SEND raw AirPlay pairing start");
+        let start = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(5), raw_pair_start(self.airplay))
+            .await
+            .map_err(|_| "no answer in 5 s".into())
+            .and_then(|r| r);
+        let ms = start.elapsed().as_millis();
+        match result {
+            Ok(text) => self.line(&format!("RESULT raw pairing start: {text}, {ms} ms")),
+            Err(err) => self.line(&format!("RESULT raw pairing start: failed, {ms} ms, {err}")),
         }
     }
 
@@ -175,8 +214,9 @@ impl Probe {
                 Ok(prompt) => ("the device waits for a PIN".into(), Some(Box::new(prompt))),
                 Err(err) => (
                     format!(
-                        "failed, error \"{err}\", debug {err:?}, rejected {}",
-                        err.is_rejected()
+                        "failed, error \"{err}\", debug {err:?}, rejected {}, access denied {}",
+                        err.is_rejected(),
+                        err.is_access_denied()
                     ),
                     None,
                 ),
@@ -186,8 +226,9 @@ impl Probe {
                 Ok(prompt) => ("the device waits for a PIN".into(), Some(Box::new(prompt))),
                 Err(err) => (
                     format!(
-                        "failed, error \"{err}\", debug {err:?}, rejected {}",
-                        err.is_rejected()
+                        "failed, error \"{err}\", debug {err:?}, rejected {}, access denied {}",
+                        err.is_rejected(),
+                        err.is_access_denied()
                     ),
                     None,
                 ),
@@ -203,6 +244,78 @@ impl Probe {
         drop(prompt);
         self.line(&format!("{over} pairing ended with no PIN sent"));
     }
+}
+
+/// Sends pair-verify M1 on a new connection and returns the answer as text.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test tool: the caller limits the time"
+)]
+async fn raw_verify_m1(addr: SocketAddr) -> Res<String> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    // TLV8: state 1 and a public key of 32 bytes.
+    let mut m1 = vec![0x06, 0x01, 0x01, 0x03, 0x20];
+    m1.extend((0..32u32).map(|i| (nanos.rotate_left(i) ^ i.wrapping_mul(0x9E37)) as u8));
+    let mut channel = ratv_airplay::Channel::new();
+    let mut session = ratv_airplay::rtsp::Session::new(stream.local_addr()?.ip(), nanos, 1, nanos);
+    session.pair_verify(&mut channel, &m1);
+    let msg = raw_answer(&mut stream, &mut channel).await?;
+    let headers: Vec<String> = msg.headers().map(|(k, v)| format!("{k}: {v}")).collect();
+    let body = msg.body();
+    let hex: String = body.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!(
+        "status {:?}, headers {headers:?}, body {} bytes: {hex}",
+        msg.status(),
+        body.len()
+    ))
+}
+
+/// Sends what is queued in `channel` and reads one answer.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test tool: the caller limits the time"
+)]
+async fn raw_answer(
+    stream: &mut tokio::net::TcpStream,
+    channel: &mut ratv_airplay::Channel,
+) -> Res<ratv_airplay::http::Message> {
+    stream.write_all(&channel.take_transmit()).await?;
+    loop {
+        if let Some(msg) = channel.poll_message()? {
+            return Ok(msg);
+        }
+        if stream.read_buf(channel.receive_buffer(4096)).await? == 0 {
+            return Err("the device closed the connection with no answer".into());
+        }
+    }
+}
+
+/// Sends `POST /pair-pin-start` and pair-setup M1 on a new connection and returns the status
+/// of each answer as text. Sends no PIN.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test tool: the caller limits the time"
+)]
+async fn raw_pair_start(addr: SocketAddr) -> Res<String> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    let mut channel = ratv_airplay::Channel::new();
+    let mut session = ratv_airplay::rtsp::Session::new(stream.local_addr()?.ip(), 1, 1, 1);
+    let name = Some("ratv probe");
+    session.pair_pin_start(&mut channel, name);
+    let pin_start = raw_answer(&mut stream, &mut channel).await?;
+    let (m1, _state) = ratv_hap::pair_setup::start(false);
+    session.pair_setup(&mut channel, &m1, name);
+    let m2 = raw_answer(&mut stream, &mut channel).await?;
+    Ok(format!(
+        "pair-pin-start status {:?}, pair-setup M1 status {:?} with a body of {} bytes",
+        pin_start.status(),
+        m2.status(),
+        m2.body().len()
+    ))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -257,6 +370,15 @@ async fn main() -> Res<()> {
     }
     if probe
         .go(
+            "STEP 2b",
+            "one raw AirPlay pair-verify M1 with a throwaway key, to log the answer",
+        )
+        .await
+    {
+        probe.raw_verify().await;
+    }
+    if probe
+        .go(
             "STEP 3",
             "start a Companion pairing, with no PIN sent. Watch the screen of the Apple TV",
         )
@@ -272,6 +394,15 @@ async fn main() -> Res<()> {
         .await
     {
         probe.pair_start("AirPlay").await;
+    }
+    if probe
+        .go(
+            "STEP 4b",
+            "one raw AirPlay pairing start, to log the status of each request. No PIN is sent",
+        )
+        .await
+    {
+        probe.raw_pair_start().await;
     }
 
     let setting = ask(
