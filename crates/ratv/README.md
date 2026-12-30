@@ -253,6 +253,11 @@ true. Keep the old handle then: Companion still works on it. When
 read its `connect_error(Protocol::Mrp)` for the password error. The library
 does not store the password and never logs it.
 
+To know before the connect that the TV asks for a password, read
+`Device::airplay_password_required` of the device from the scan. `Some(true)`
+means that "Require Password" is on in the AirPlay settings of the TV. The
+value is from the scan and can be old, so the error of the connect decides.
+
 ### Connections
 
 - The TV closes an open Companion connection when a new one connects with

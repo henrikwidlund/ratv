@@ -76,6 +76,21 @@ pub(crate) fn parse_features(s: &str) -> Option<u64> {
     Some(u64::from(high) << 32 | u64::from(low))
 }
 
+/// Parses AirPlay `flags`: one hex number that fits in 64 bits, with or
+/// without `0x` before it.
+#[must_use]
+pub(crate) fn parse_flags(s: &str) -> Option<u64> {
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    // `from_str_radix` alone takes a sign.
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +123,20 @@ mod tests {
         assert_eq!(parse_features("0x5A7FFFF7"), Some(0x5A7F_FFF7));
         assert_eq!(parse_features("zz"), None);
         assert_eq!(parse_features("0x1,zz"), None);
+    }
+
+    #[test]
+    fn flags() {
+        assert_eq!(parse_flags("0x18644"), Some(0x1_8644));
+        assert_eq!(parse_flags("0X184C4"), Some(0x1_84C4));
+        assert_eq!(parse_flags("184c4"), Some(0x1_84C4));
+        assert_eq!(parse_flags("0xFFFFFFFFFFFFFFFF"), Some(u64::MAX));
+        assert_eq!(parse_flags("0x00000000000000080"), Some(0x80));
+        assert_eq!(parse_flags("0x10000000000000000"), None);
+        for bad in [
+            "", "0x", "+80", "-80", "0x+80", "0x8z", "0x80 ", "0x0x80", "0x1,0x80",
+        ] {
+            assert_eq!(parse_flags(bad), None, "{bad:?}");
+        }
     }
 }

@@ -55,6 +55,10 @@ First release, version 0.1.0.
   up the prompt.
 - A scan with no service types in `ScanOptions::services` returns an
   empty list at once, as a scan with no targets does.
+- `Device::airplay_password_required` says whether the device asks for an
+  AirPlay password ("Require Password" in its AirPlay settings), from bit
+  `0x80` of the AirPlay `flags` TXT value. A host can ask the user for the
+  password before it connects.
 
 **Remote control**
 

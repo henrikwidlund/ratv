@@ -4,7 +4,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 
 use crate::dns::{self, RData, RecordType};
-use crate::txt::{Txt, parse_features};
+use crate::txt::{Txt, parse_features, parse_flags};
 
 /// Service types used by Apple TV.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -232,6 +232,20 @@ impl Device {
     pub fn airplay_features(&self) -> Option<u64> {
         self.txt(ServiceKind::AirPlay, "features")
             .and_then(parse_features)
+    }
+
+    /// True when the AirPlay service asks for a password ("Require Password"
+    /// in the AirPlay settings of the device): bit `0x80` of AirPlay `flags`.
+    /// MRP then connects only with `ClientOptions::airplay_password` of
+    /// `ratv`. `None` when the device has no AirPlay service, the service
+    /// has no `flags` value, or the value is not a hex number that fits in
+    /// 64 bits. The value is from the last TXT record seen, so the error of
+    /// the connect decides.
+    #[must_use]
+    pub fn airplay_password_required(&self) -> Option<bool> {
+        self.txt(ServiceKind::AirPlay, "flags")
+            .and_then(parse_flags)
+            .map(|flags| flags & 0x80 != 0)
     }
 
     /// Address of the first service of `kind`, using the first device address
@@ -705,6 +719,28 @@ mod tests {
         let d = device(&[(ServiceKind::Raop, &["am=AppleTV14,1"])]);
         assert_eq!(d.identifiers().next(), None);
         assert_eq!(d.identifier(), None);
+    }
+
+    #[test]
+    fn airplay_password_required_from_flags() {
+        let required = |kind, item: &str| device(&[(kind, &[item])]).airplay_password_required();
+        // Values of an Apple TV 4K with tvOS 27.3.1, "Require Password" off
+        // and on.
+        assert_eq!(required(ServiceKind::AirPlay, "flags=0x18644"), Some(false));
+        assert_eq!(required(ServiceKind::AirPlay, "flags=0x184c4"), Some(true));
+        assert_eq!(required(ServiceKind::AirPlay, "flags=80"), Some(true));
+        assert_eq!(required(ServiceKind::AirPlay, "model=AppleTV14,1"), None);
+        assert_eq!(required(ServiceKind::AirPlay, "flags=0x8z"), None);
+        assert_eq!(required(ServiceKind::AirPlay, "flags="), None);
+        assert_eq!(required(ServiceKind::AirPlay, "sf=0x184c4"), None);
+        assert_eq!(required(ServiceKind::AirPlay, "pw=true"), None);
+        assert_eq!(required(ServiceKind::Raop, "sf=0x184c4"), None);
+        assert_eq!(required(ServiceKind::Raop, "flags=0x184c4"), None);
+        let d = device(&[
+            (ServiceKind::AirPlay, &["model=AppleTV14,1"]),
+            (ServiceKind::Raop, &["sf=0x184c4"]),
+        ]);
+        assert_eq!(d.airplay_password_required(), None);
     }
 
     #[test]
