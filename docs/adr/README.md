@@ -47,7 +47,7 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0014](0014-apple-tv-picks-the-protocol-per-call.md) | `AppleTv` picks the protocol for each call from a fixed table | Accepted |
 | [0015](0015-errors-are-typed.md) | Errors are typed; callers never match error text | Accepted |
 | [0016](0016-siri-uses-companion-first.md) | Siri uses Companion first, as the iPhone remote does | Accepted |
-| [0017](0017-readme-for-users-architecture-for-contributors.md) | The README is for users, ARCHITECTURE.md is for contributors | Accepted |
+| [0017](0017-readme-for-users-architecture-for-contributors.md) | The README is for users, ARCHITECTURE.md is for contributors | Superseded by [0051](0051-the-readme-is-for-users-device-and-protocol-notes-have-their-own-files.md) |
 | [0018](0018-scope-is-a-remote-control-with-a-display.md) | The scope is a remote control with a display | Accepted |
 | [0019](0019-features-that-fail-on-the-device-are-not-shipped.md) | Features that fail on the device are not shipped | Accepted; the `Key::PageUp` part superseded by [0047](0047-the-kept-key-with-no-effect-was-code-18-the-mute-key.md) |
 | [0020](0020-playback-follows-the-apps-command-list.md) | Playback follows the app's command list | Accepted; item 1 for `play_pause` with nothing playing and the option on superseded by [0048](0048-play-pause-can-press-the-key-when-nothing-plays.md) |
@@ -81,3 +81,4 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0048](0048-play-pause-can-press-the-key-when-nothing-plays.md) | Play/pause can press the key when nothing plays | Accepted, supersedes part of [0020](0020-playback-follows-the-apps-command-list.md) |
 | [0049](0049-a-fuzz-target-builds-what-a-short-run-does-not-find.md) | A fuzz target builds what a short run does not find | Accepted; the proof of the reach of a new check superseded by [0050](0050-the-reach-of-a-fuzz-check-is-proved-with-five-runs.md) |
 | [0050](0050-the-reach-of-a-fuzz-check-is-proved-with-five-runs.md) | The reach of a fuzz check is proved with five runs | Accepted, supersedes part of [0049](0049-a-fuzz-target-builds-what-a-short-run-does-not-find.md) |
+| [0051](0051-the-readme-is-for-users-device-and-protocol-notes-have-their-own-files.md) | The README is for users; device notes and protocol notes have their own files | Accepted, supersedes [0017](0017-readme-for-users-architecture-for-contributors.md) |

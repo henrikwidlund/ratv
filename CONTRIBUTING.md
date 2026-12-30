@@ -212,6 +212,9 @@ Before a manual test run or a device test run, tell the person who runs it what 
 when. A longer manual run uses a guided script: the script shows one step at a time and waits for
 the person before it goes on.
 
+A test result that users need goes into [docs/device-notes.md](docs/device-notes.md)
+([ADR 0051](docs/adr/0051-the-readme-is-for-users-device-and-protocol-notes-have-their-own-files.md)).
+
 ## Updating dependencies
 
 The fuzz crate in `fuzz/` is its own workspace with its own `fuzz/Cargo.lock`. `cargo update` in

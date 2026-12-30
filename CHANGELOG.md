@@ -501,7 +501,8 @@ First release, version 0.1.0.
 **MRP as iOS**
 
 - MRP follows the media remote service of iOS (`mediaremoted`, read from
-  the code of iOS 27.3.1). The README lists the differences that stay.
+  the code of iOS 27.3.1). `docs/protocol-notes.md` lists the
+  differences that stay.
   - The device info of the client has the values that iOS sends: the
     bundle id `com.apple.mediaremoted`, no bundle version, 139 as the
     last supported message type, no `supportsExtendedMotion`, shared
