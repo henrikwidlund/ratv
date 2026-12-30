@@ -139,6 +139,10 @@ name = "airplay_password_probe"
 required-features = ["companion", "mrp"]
 
 [[example]]
+name = "pairing_disabled_probe"
+required-features = ["companion", "mrp"]
+
+[[example]]
 name = "mute_probe"
 required-features = ["companion", "mrp", "discovery"]
 

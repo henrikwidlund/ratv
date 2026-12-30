@@ -248,6 +248,33 @@ impl Device {
             .map(|flags| flags & 0x80 != 0)
     }
 
+    /// True when the settings of the device stop a new client from pairing:
+    /// "Allow Access" in its AirPlay settings is "Only People Sharing This
+    /// Home". With tvOS 27.3.1, MRP then also fails to connect with stored
+    /// credentials, and Companion still connects with them.
+    ///
+    /// Read from AirPlay `acl` (`1`) and from bit `0x04` of Companion `rpFl`;
+    /// true when one of them says so. `None` when neither value is there in
+    /// a known form. The value is from the last TXT records seen, so the
+    /// result of pairing decides.
+    #[must_use]
+    pub fn pairing_disabled(&self) -> Option<bool> {
+        let airplay = match self.txt(ServiceKind::AirPlay, "acl") {
+            Some("0") => Some(false),
+            Some("1") => Some(true),
+            _ => None,
+        };
+        let companion = self
+            .txt(ServiceKind::Companion, "rpFl")
+            .and_then(parse_flags)
+            .map(|flags| flags & 0x04 != 0);
+        match (airplay, companion) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (None, None) => None,
+            _ => Some(false),
+        }
+    }
+
     /// Address of the first service of `kind`, using the first device address
     /// and its [`scope_id`](Address::scope_id). This can be a link-local IPv6
     /// address with scope id 0, which cannot be used to connect, when no other
@@ -741,6 +768,54 @@ mod tests {
             (ServiceKind::Raop, &["sf=0x184c4"]),
         ]);
         assert_eq!(d.airplay_password_required(), None);
+    }
+
+    #[test]
+    fn pairing_disabled_from_acl_and_rpfl() {
+        let both = |acl: &str, rpfl: &str| {
+            device(&[
+                (ServiceKind::AirPlay, &[acl]),
+                (ServiceKind::Companion, &[rpfl]),
+            ])
+            .pairing_disabled()
+        };
+        // Values of an Apple TV 4K with tvOS 27.3.1, "Allow Access" set to
+        // "Everyone", "Anyone on the Same Network" and "Only People Sharing
+        // This Home".
+        assert_eq!(both("acl=0", "rpFl=0x367A2"), Some(false));
+        assert_eq!(both("acl=0", "rpFl=0x36782"), Some(false));
+        assert_eq!(both("acl=1", "rpFl=0x367A6"), Some(true));
+        // The two values do not agree.
+        assert_eq!(both("acl=0", "rpFl=0x367A6"), Some(true));
+        assert_eq!(both("acl=1", "rpFl=0x36782"), Some(true));
+        // One value is missing or not in a known form.
+        assert_eq!(both("acl=2", "rpFl=0x36782"), Some(false));
+        assert_eq!(both("acl=2", "rpFl=0x367A6"), Some(true));
+        assert_eq!(both("acl=0", "rpFl=0x3z"), Some(false));
+        assert_eq!(both("acl=1", "rpMd=AppleTV14,1"), Some(true));
+        assert_eq!(both("model=AppleTV14,1", "rpfl=4"), Some(true));
+        for acl in ["acl=2", "acl=", "acl=01", "acl=true", "model=AppleTV14,1"] {
+            for rpfl in [
+                "rpFl=",
+                "rpFl=0x",
+                "rpFl=0x3z",
+                "rpFl=+4",
+                "rpMd=AppleTV14,1",
+            ] {
+                assert_eq!(both(acl, rpfl), None, "{acl} {rpfl}");
+            }
+        }
+
+        let one = |kind, item: &str| device(&[(kind, &[item])]).pairing_disabled();
+        assert_eq!(one(ServiceKind::AirPlay, "acl=1"), Some(true));
+        assert_eq!(one(ServiceKind::AirPlay, "acl=0"), Some(false));
+        assert_eq!(one(ServiceKind::Companion, "rpFl=0x36782"), Some(false));
+        assert_eq!(one(ServiceKind::Companion, "rpFl=0x367A6"), Some(true));
+        // Each value is read only from its own service.
+        assert_eq!(one(ServiceKind::AirPlay, "rpFl=0x367A6"), None);
+        assert_eq!(one(ServiceKind::Companion, "acl=1"), None);
+        let d = device(&[(ServiceKind::Raop, &["acl=1", "rpFl=0x367A6"])]);
+        assert_eq!(d.pairing_disabled(), None);
     }
 
     #[test]

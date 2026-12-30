@@ -134,6 +134,10 @@ struct ProtocolMatch;
 /// A device that requires an AirPlay password shows no PIN: finish with
 /// [`PinPrompt::finish_with_password`] then.
 ///
+/// Fails, with nothing shown on the device, when "Allow Access" in its
+/// AirPlay settings is "Only People Sharing This Home".
+/// `Device::pairing_disabled` of a scan tells it.
+///
 /// Uses Companion if `endpoints` has it, else AirPlay. Credentials from
 /// Companion pairing work for both protocols on recent tvOS versions.
 /// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero or

@@ -76,8 +76,8 @@ pub(crate) fn parse_features(s: &str) -> Option<u64> {
     Some(u64::from(high) << 32 | u64::from(low))
 }
 
-/// Parses AirPlay `flags`: one hex number that fits in 64 bits, with or
-/// without `0x` before it.
+/// Parses AirPlay `flags` and Companion `rpFl`: one hex number that fits in
+/// 64 bits, with or without `0x` before it.
 #[must_use]
 pub(crate) fn parse_flags(s: &str) -> Option<u64> {
     let hex = s

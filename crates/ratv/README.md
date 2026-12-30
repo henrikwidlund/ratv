@@ -126,6 +126,10 @@ Minimum supported Rust version: 1.100.
   needs that password in `ClientOptions::airplay_password`. Companion works
   without it. See [Connect](#connect). Pairing needs the password too: the
   TV shows no PIN then. See [Pair](#pair).
+- "Allow Access" in the AirPlay settings of the TV must not be "Only People
+  Sharing This Home". With it, pairing fails, and MRP does not connect with
+  credentials from before. Companion still connects with them.
+  `Device::pairing_disabled` of a scan is `Some(true)` then.
 - The library uses these ports of the TV: Companion on the port of
   `_companion-link._tcp`, AirPlay on the port of `_airplay._tcp` (usually
   7000), and the event and data ports that the TV gives in the AirPlay
@@ -216,6 +220,12 @@ secret the TV expects. Read `Device::airplay_password_required` of the
 device from the scan before you ask the user: `Some(true)` means the
 password. An empty password fails with
 `Error::InvalidArgument(Argument::Password)` and uses up the prompt.
+
+Read `Device::pairing_disabled` too. `Some(true)` means that "Allow Access"
+in the AirPlay settings of the TV is "Only People Sharing This Home". `pair`
+fails then, and the TV shows nothing: over AirPlay with status 403, over
+Companion with an error for the first reply of the TV. Tell the user to
+change the setting. The value is from the scan and can be old.
 
 ### Connect
 
@@ -547,9 +557,17 @@ level `ERROR`. See
   Companion and MRP connect with the credentials of the Companion pairing,
   MRP with those of the AirPlay pairing. After 7 connects in a row with a
   wrong password, the next connect with a password got status 453.
+- Apple TV 4K (AppleTV18,1) with tvOS 27.3.1: the TXT values that
+  `Device::pairing_disabled` reads, for each "Allow Access" setting. With
+  "Only People Sharing This Home": the start of a pairing failed over
+  Companion and over AirPlay, and the TV showed nothing. With credentials
+  from before, Companion connected and MRP did not. With "Everyone" set
+  again, both connected.
 
 ## Not tested
 
+- Pairing and connects with "Allow Access" set to "Anyone on the Same
+  Network" in the AirPlay settings.
 - `AppleTv::open_url`.
 - `mrp::Client::set_output_volume`.
 - `AppleTv::set_rating`: no app on the test devices sent a rating range.

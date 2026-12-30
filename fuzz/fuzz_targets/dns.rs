@@ -2,7 +2,8 @@
 //! (`check`): as it is, and as the parts of a response that the target builds
 //! (`built`). A short run does not find the name of a known service, so the
 //! collector gets no service from the input as it is. A third read (`flags`)
-//! checks the AirPlay password flag of a device.
+//! checks the AirPlay password flag of a device, and a fourth read (`access`)
+//! checks its pairing disabled flag.
 //!
 //! Input of the built read: the first byte, modulo 8, is the number of
 //! records. Then come four fields: label A, label B, host A, host B. A field
@@ -48,7 +49,7 @@ use ratv_discovery::dns::RecordType;
 use ratv_discovery::{Address, Collector, ServiceKind, dns};
 
 /// TXT keys that `Device` reads in crates/ratv-discovery/src/collector.rs.
-const TXT_KEYS: [&str; 10] = [
+const TXT_KEYS: [&str; 12] = [
     "deviceid",
     "UniqueIdentifier",
     "rpMRtID",
@@ -59,6 +60,8 @@ const TXT_KEYS: [&str; 10] = [
     "osvers",
     "features",
     "flags",
+    "acl",
+    "rpFl",
 ];
 
 /// Same order as the collector: IPv4, other IPv6, scoped link-local, then
@@ -294,6 +297,7 @@ fn check(msg: &[u8]) {
             let _ = (device.output_uid(), device.os_version());
             let _ = device.airplay_features();
             let _ = device.airplay_password_required();
+            let _ = device.pairing_disabled();
             let _ = device.is_apple_tv();
             assert_eq!(device.identifiers().next(), device.identifier());
             let _ = device.socket_addr(ServiceKind::Companion);
@@ -371,8 +375,82 @@ fn flags(data: &[u8]) {
     }
 }
 
+/// Checks `Device::pairing_disabled` with a response of four records for one
+/// host: SRV and TXT of an AirPlay instance, and SRV and TXT of a Companion
+/// instance. Each TXT record has one entry. A short run does not find such a
+/// response.
+///
+/// Input: a form byte, then 8 bytes for a number. Bits 0 to 1 of the form
+/// byte pick the AirPlay entry: `x=`, `acl=0`, `acl=1` or `acl=2`. Bits 2 to
+/// 3 pick the Companion entry: `x=`, or `rpFl=` with nothing, `0x` or `0X`
+/// before the value. The value is the number in hex, in upper case with bit
+/// 6. With bit 7 the value is a field as it is, and the result is not
+/// checked.
+fn access(data: &[u8]) {
+    let mut data = data;
+    let form = byte(&mut data);
+    let number = u64::from_be_bytes(bytes(&mut data));
+    let (acl, airplay) = [
+        ("x=", None),
+        ("acl=0", Some(false)),
+        ("acl=1", Some(true)),
+        ("acl=2", None),
+    ][usize::from(form & 3)];
+    let known = form & 0x80 == 0;
+    let (rpfl, companion) = match form >> 2 & 3 {
+        0 => (b"x=".to_vec(), None),
+        prefix => {
+            let mut entry = b"rpFl=".to_vec();
+            entry.extend_from_slice(["", "0x", "0X"][usize::from(prefix) - 1].as_bytes());
+            if !known {
+                entry.extend_from_slice(field(&mut data));
+            } else if form & 0x40 == 0 {
+                entry.extend_from_slice(format!("{number:x}").as_bytes());
+            } else {
+                entry.extend_from_slice(format!("{number:X}").as_bytes());
+            }
+            (entry, Some(number & 0x04 != 0))
+        }
+    };
+    // Priority 0, weight 0, port 1, then the host.
+    let mut srv = vec![0, 0, 0, 0, 0, 1];
+    write_name(&mut srv, b"h", "local");
+    // The header: id 0, the flags of a response, and 4 answers.
+    let mut msg = vec![0, 0, 0x84, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+    for (kind, entry) in [
+        (ServiceKind::AirPlay, acl.as_bytes()),
+        (ServiceKind::Companion, &rpfl[..]),
+    ] {
+        // The entry is at most 38 bytes long.
+        let mut txt = vec![entry.len() as u8];
+        txt.extend_from_slice(entry);
+        for (ty, rdata) in [(RecordType::SRV, &srv), (RecordType::TXT, &txt)] {
+            write_name(&mut msg, b"f", kind.service_name());
+            msg.extend_from_slice(&ty.0.to_be_bytes());
+            // Class IN, TTL 120.
+            msg.extend_from_slice(&[0, 1, 0, 0, 0, 120]);
+            // The data is shorter than 256 bytes.
+            msg.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            msg.extend_from_slice(rdata);
+        }
+    }
+    let mut c = Collector::new();
+    c.add(&msg, None).unwrap();
+    let devices = c.devices();
+    assert_eq!(devices.len(), 1);
+    let disabled = devices[0].pairing_disabled();
+    if known {
+        let expected = match (airplay, companion) {
+            (None, None) => None,
+            (a, b) => Some(a == Some(true) || b == Some(true)),
+        };
+        assert_eq!(disabled, expected);
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     check(data);
     check(&built(data));
     flags(data);
+    access(data);
 });

@@ -64,6 +64,10 @@ First release, version 0.1.0.
   AirPlay password ("Require Password" in its AirPlay settings), from bit
   `0x80` of the AirPlay `flags` TXT value. A host can ask the user for the
   password before it connects.
+- `Device::pairing_disabled` says whether "Allow Access" in the AirPlay
+  settings of the device is "Only People Sharing This Home", from the
+  AirPlay `acl` TXT value and bit `0x04` of the Companion `rpFl` TXT value.
+  Pairing fails then, so a host can tell the user to change the setting.
 
 **Remote control**
 
