@@ -88,8 +88,9 @@ impl<'a> Challenge<'a> {
     /// `WWW-Authenticate` header with the scheme `Digest`, a quoted `realm`
     /// and a quoted `nonce`, no `qop`, no `opaque`, and `algorithm` missing
     /// or `MD5`. Only the first `WWW-Authenticate` header is read. Other
-    /// parameters are ignored. The realm and the nonce must be printable
-    /// ASCII without `"` and `\`, each at most 256 bytes.
+    /// parameters are ignored. A value that is not quoted must have no
+    /// blank, no `"` and no `=` inside. The realm and the nonce must be
+    /// printable ASCII without `"` and `\`, each at most 256 bytes.
     ///
     /// `None` for every other message: [`Session::set_password`] cannot
     /// answer it.
@@ -126,7 +127,12 @@ impl<'a> Challenge<'a> {
             } else {
                 let end = after.find(',').unwrap_or(after.len());
                 params = &after[end..];
-                (after[..end].trim_end_matches(BLANK), false)
+                let value = after[..end].trim_end_matches(BLANK);
+                // A value with these would hide the parameter after it.
+                if value.contains([' ', '\t', '"', '=']) {
+                    return None;
+                }
+                (value, false)
             };
             let slot = if name.eq_ignore_ascii_case("realm") {
                 &mut realm
@@ -643,6 +649,7 @@ mod tests {
             r#"Digest realm="r", nonce="n", algorithm=MD5"#,
             r#"Digest realm="r", nonce="n", algorithm="md5""#,
             r#"Digest realm="r", nonce="n", stale=false"#,
+            "Digest realm=\"r\", nonce=\"n\", stale=false \t, x=",
             r#"Digest domain="a, b=\"c\"", realm="r", nonce="n""#,
         ] {
             assert_eq!(parse(value), pair, "{value}");
@@ -682,6 +689,12 @@ mod tests {
             r#"Digest realm="r", nonce="n", x, y=1"#,
             r#"Digest realm="r", nonce="n", ="v""#,
             r#"Digest realm="r", nonce="n", "x"=1"#,
+            r#"Digest realm="r", nonce="n", stale=false qop="auth""#,
+            r#"Digest realm="r", nonce="n", stale=false opaque=o"#,
+            "Digest realm=\"r\", nonce=\"n\", stale=false\talgorithm=SHA-256",
+            r#"Digest realm="r", nonce="n", stale=a"b"#,
+            r#"Digest realm="r", nonce="n", stale=a=b"#,
+            r#"Digest stale=false realm="r", nonce="n""#,
             r#"Digest realm="a\"b", nonce="n""#,
             r#"Digest realm="r", nonce="a\\b""#,
             r#"Digest realm="r", nonce="n", x="a\"#,

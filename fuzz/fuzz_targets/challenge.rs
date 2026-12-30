@@ -36,10 +36,11 @@
 //!
 //! In the exact form each byte of the realm, of the nonce and of a value is
 //! mapped to printable ASCII without `"` and `\`, and for a value that is not
-//! quoted also without `,`. The name of a parameter is `algorithm`, `stale` or
-//! `domain` (the index modulo 3), and the value of `algorithm` is `MD5`, with
-//! no field read for it. Such a value with the scheme `Digest` must give a
-//! challenge, and the answer must hold its realm and its nonce (`check_exact`).
+//! quoted also without `,`, blank and `=`. The name of a parameter is
+//! `algorithm`, `stale` or `domain` (the index modulo 3), and the value of
+//! `algorithm` is `MD5`, with no field read for it. Such a value with the
+//! scheme `Digest` must give a challenge, and the answer must hold its realm
+//! and its nonce (`check_exact`).
 #![no_main]
 
 mod answer;
@@ -92,12 +93,14 @@ fn push_case(out: &mut String, text: &str, upper: bool) {
 }
 
 /// Appends `bytes` to `out`, each mapped to printable ASCII without `"` and
-/// `\`. A `,` is kept only with `comma`.
-fn push_plain(out: &mut String, bytes: &[u8], comma: bool) {
+/// `\`. A `,`, a blank and a `=` are kept only with `quoted`.
+fn push_plain(out: &mut String, bytes: &[u8], quoted: bool) {
     out.extend(bytes.iter().map(|b| match b' ' + b % 95 {
         b'"' => '\'',
         b'\\' => '/',
-        b',' if !comma => ';',
+        b',' if !quoted => ';',
+        b' ' if !quoted => '_',
+        b'=' if !quoted => '-',
         mapped => char::from(mapped),
     }));
 }
