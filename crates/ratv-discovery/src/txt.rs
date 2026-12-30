@@ -80,6 +80,9 @@ pub(crate) fn parse_features(s: &str) -> Option<u64> {
         Some(p) => parse(p)?,
         None => 0,
     };
+    if parts.next().is_some() {
+        return None;
+    }
     Some(u64::from(high) << 32 | u64::from(low))
 }
 
@@ -140,6 +143,11 @@ mod tests {
             "0x0x80",
             "0x1,+80",
             "0x1,0x0X2",
+            "0x1,",
+            ",0x2",
+            "0x1,0x2,0x3",
+            "0x1,0x2,",
+            "0x1,0x2,zz",
         ] {
             assert_eq!(parse_features(bad), None, "{bad:?}");
         }
