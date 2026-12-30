@@ -248,6 +248,7 @@ mod mrp_device {
                 warn_keeps_span_at_info().await;
                 personal_data_logs().await;
                 airplay_password_logs().await;
+                pairing_password_logs().await;
             }
 
             /// Each password challenge gives one `password challenge` line,
@@ -325,6 +326,59 @@ mod mrp_device {
                 device.log.assert_closes(1).await;
                 assert_eq!(challenge_lines(&logs), 1, "{}", logs.text());
                 assert!(!logs.text().contains(PASSWORD));
+            }
+
+            /// A pairing with the AirPlay password logs `password accepted`
+            /// and never the password, over Companion and over AirPlay.
+            async fn pairing_password_logs() {
+                use std::fmt::Write;
+
+                use ratv::SecretString;
+
+                const PASSWORD: &str = "0pen-Sesame-42";
+                let (logs, _guard) = LogBuffer::capture();
+                let (client, device) = tokio::io::duplex(8192);
+                let device = tokio::spawn(companion_fake::device_pair_setup_with_password(
+                    device, PASSWORD,
+                ));
+                let first = companion::pair_stream(client, &companion::PairOptions::default())
+                    .await
+                    .unwrap()
+                    .finish_with_password(&SecretString::from(PASSWORD))
+                    .await
+                    .unwrap();
+                tokio::time::timeout(companion_fake::WAIT_LIMIT, device)
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let pair_log = mrp_fake::Fake::default();
+                mrp_fake::spawn_fake(&pair_log, mrp_fake::pair_device_with(listener, PASSWORD));
+                let second = mrp::pair(addr, &mrp::PairOptions::default())
+                    .await
+                    .unwrap()
+                    .finish_with_password(&SecretString::from(PASSWORD))
+                    .await
+                    .unwrap();
+
+                assert_no_secrets(&logs, &[&first, &second]);
+                let text = logs.text();
+                let accepted = text
+                    .lines()
+                    .filter(|line| line.ends_with("password accepted"))
+                    .count();
+                assert_eq!(accepted, 2, "{text}");
+                assert!(!text.contains("PIN accepted"), "{text}");
+                let bytes = format!("{:?}", PASSWORD.as_bytes());
+                let hex = PASSWORD.bytes().fold(String::new(), |mut hex, b| {
+                    write!(hex, "{b:02x}").unwrap();
+                    hex
+                });
+                for hidden in [PASSWORD, &bytes[1..bytes.len() - 1], &hex] {
+                    assert!(!text.contains(hidden), "{hidden} in:\n{text}");
+                }
             }
 
             /// Makes the fake device send three text events: a `_tiC` that

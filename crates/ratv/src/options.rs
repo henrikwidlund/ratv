@@ -122,8 +122,9 @@ pub struct ClientOptions {
     /// When the device asks for the password and this is `None`, the MRP
     /// connect fails with an error for which `Error::is_password_required`
     /// is true. When the device does not accept the password,
-    /// `Error::is_password_rejected` is true. Every text is used as it is,
-    /// also an empty one.
+    /// `Error::is_password_rejected` is true. When the device has locked the
+    /// check after wrong passwords, `Error::is_password_locked` is true.
+    /// Every text is used as it is, also an empty one.
     pub airplay_password: Option<SecretString>,
 }
 

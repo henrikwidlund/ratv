@@ -29,7 +29,8 @@ Contents:
 
 What you can do:
 
-- Discovery with mDNS, and pairing with the PIN that the TV shows.
+- Discovery with mDNS, and pairing with the PIN that the TV shows, or with
+  the AirPlay password of a TV that requires one.
 - Remote keys: arrows, select, menu, home, play/pause, volume, mute, power,
   Siri, Guide, page up and down, screensaver and more (see `Key`). Press,
   double tap, hold, and separate key down and up. `click` sends a key as
@@ -123,7 +124,8 @@ Minimum supported Rust version: 1.100.
   have the same name, removing one can remove the others too.
 - When "Require Password" is on in the AirPlay settings of the TV, MRP
   needs that password in `ClientOptions::airplay_password`. Companion works
-  without it. See [Connect](#connect).
+  without it. See [Connect](#connect). Pairing needs the password too: the
+  TV shows no PIN then. See [Pair](#pair).
 - The library uses these ports of the TV: Companion on the port of
   `_companion-link._tcp`, AirPlay on the port of `_airplay._tcp` (usually
   7000), and the event and data ports that the TV gives in the AirPlay
@@ -191,6 +193,30 @@ If pairing or the write fails, the sample removes the new file. On Windows
 the file gets the permissions of its folder. Use a folder in the user
 profile.
 
+When "Require Password" is on in the AirPlay settings of the TV, the TV
+shows no PIN. The secret of the pairing is then the AirPlay password. Ask
+the user for it and finish with `finish_with_password`:
+
+```rust
+use ratv::{Credentials, Endpoints, Error, PairOptions, SecretString};
+
+async fn pair_with_password(
+    endpoints: &Endpoints,
+    password: String,
+) -> Result<Credentials, Error> {
+    let prompt = ratv::pair(endpoints, &PairOptions::default()).await?;
+    prompt
+        .finish_with_password(&SecretString::from(password))
+        .await
+}
+```
+
+`pair` returns the same prompt in both cases, so it does not tell which
+secret the TV expects. Read `Device::airplay_password_required` of the
+device from the scan before you ask the user: `Some(true)` means the
+password. An empty password fails with
+`Error::InvalidArgument(Argument::Password)` and uses up the prompt.
+
 ### Connect
 
 Find the device and connect:
@@ -252,6 +278,12 @@ true. Keep the old handle then: Companion still works on it. When
 `connect_missing` also connected Companion again, it gives a new handle;
 read its `connect_error(Protocol::Mrp)` for the password error. The library
 does not store the password and never logs it.
+
+After 7 connects in a row with a wrong password, the TV locked the check:
+the next connect with a password failed with an error for which
+`Error::is_password_locked` is true. Do not connect again at once then. How
+long the lock lasts is not known. In one test it was gone about 12 minutes
+later, after "Require Password" was turned off and on.
 
 To know before the connect that the TV asks for a password, read
 `Device::airplay_password_required` of the device from the scan. `Some(true)`
@@ -509,6 +541,12 @@ level `ERROR`. See
   on in the AirPlay settings. No password and a wrong password give their
   errors. With the right password in `ClientOptions::airplay_password`, MRP
   connects, stays open for 60 s and closes.
+- Apple TV 4K (AppleTV18,1) with tvOS 27.3.1: with "Require Password" on,
+  the TV shows no PIN.
+  Pairing with `finish_with_password` over Companion and over AirPlay.
+  Companion and MRP connect with the credentials of the Companion pairing,
+  MRP with those of the AirPlay pairing. After 7 connects in a row with a
+  wrong password, the next connect with a password got status 453.
 
 ## Not tested
 

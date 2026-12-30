@@ -126,6 +126,9 @@ fn subscribe<T: Clone>(
 /// `PinPrompt::finish` fails for any other PIN and uses up the prompt, so
 /// pairing must start again. Check the input of the user with this first.
 ///
+/// A device that requires an AirPlay password shows no PIN. The rule does not
+/// apply to the password: give it to `PinPrompt::finish_with_password`.
+///
 /// ```
 /// assert!(ratv::is_valid_pin("1234"));
 /// assert!(!ratv::is_valid_pin("12a4"));
@@ -144,6 +147,15 @@ fn check_pin(pin: &str) -> Result<(), Error> {
         Ok(())
     } else {
         Err(Error::InvalidArgument(Argument::Pin))
+    }
+}
+
+/// Gives the text of a pairing password. Fails if it is empty.
+#[cfg(any(feature = "companion", feature = "mrp"))]
+fn check_password(password: &SecretString) -> Result<&str, Error> {
+    match password.expose_secret() {
+        "" => Err(Error::InvalidArgument(Argument::Password)),
+        text => Ok(text),
     }
 }
 
@@ -187,5 +199,17 @@ mod tests {
                 "{pin:?}"
             );
         }
+    }
+
+    #[test]
+    fn password_rule() {
+        for text in ["0", "1234", "hunter2-airplay", " ", "\n"] {
+            let password = SecretString::from(text);
+            assert_eq!(check_password(&password).unwrap(), text);
+        }
+        assert!(matches!(
+            check_password(&SecretString::from("")),
+            Err(Error::InvalidArgument(Argument::Password))
+        ));
     }
 }

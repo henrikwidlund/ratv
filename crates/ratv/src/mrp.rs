@@ -62,7 +62,7 @@ use tokio::net::TcpStream;
 use crate::airplay::{self, Connections, Identity};
 use crate::link::{self, Batches, CloseGuard, Link, LinkTx, Queued};
 use crate::tcp::READ_CHUNK;
-use crate::{Argument, Credentials, Error, log, mac, rng, tcp};
+use crate::{Argument, Credentials, Error, SecretString, log, mac, rng, tcp};
 pub use crate::{ClientOptions, MacAddress, PairOptions};
 
 /// Encoded messages that are not sent yet. Checked before each push, so the
@@ -427,7 +427,8 @@ impl core::fmt::Display for VoiceFields<'_> {
 /// Current item plus next items to request for [`NowPlaying::up_next`].
 const QUEUE_LENGTH: i32 = 10;
 
-/// AirPlay pairing that waits for the PIN shown on the device.
+/// AirPlay pairing that waits for the PIN shown on the device, or for the
+/// AirPlay password of a device that requires one.
 pub struct PinPrompt {
     span: Span,
     link: PairLink,
@@ -444,7 +445,10 @@ impl core::fmt::Debug for PinPrompt {
 }
 
 /// Asks the AirPlay service at `addr` to show a PIN and starts pair-setup.
-/// Complete it with [`PinPrompt::finish`].
+///
+/// Complete it with [`PinPrompt::finish`]. A device that requires an AirPlay
+/// password shows no PIN: complete it with
+/// [`PinPrompt::finish_with_password`] then.
 ///
 /// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero or
 /// `options.name` has a control character.
@@ -489,13 +493,46 @@ impl PinPrompt {
     /// empty or has a character that is not a digit from 0 to 9. The prompt
     /// is used up then, so pairing must start again.
     /// Check the PIN with [`is_valid_pin`](crate::is_valid_pin) first.
+    ///
+    /// A device that requires an AirPlay password shows no PIN: use
+    /// [`finish_with_password`](Self::finish_with_password) then.
     pub async fn finish(self, pin: &str) -> Result<Credentials, Error> {
         let span = self.span.clone();
-        self.finish_inner(pin).instrument(span).await
+        async {
+            crate::check_pin(pin)?;
+            self.finish_inner(pin, "PIN accepted").await
+        }
+        .instrument(span)
+        .await
     }
 
-    async fn finish_inner(self, pin: &str) -> Result<Credentials, Error> {
-        crate::check_pin(pin)?;
+    /// Completes pairing with the AirPlay password of the device as the
+    /// secret. Use it when the device requires an AirPlay password ("Require
+    /// Password" in its AirPlay settings): it shows no PIN then.
+    /// `Device::airplay_password_required` of a scan tells it.
+    ///
+    /// Fails with [`Error::InvalidArgument`] and sends nothing if `password`
+    /// is empty. The prompt is used up then, so pairing must start again.
+    /// Every other text is used as it is. A wrong password fails with the
+    /// error of the device, as a wrong PIN does. Whether such a try counts
+    /// toward the lock of `Error::is_password_locked` is not known.
+    pub async fn finish_with_password(self, password: &SecretString) -> Result<Credentials, Error> {
+        let span = self.span.clone();
+        async {
+            let password = crate::check_password(password)?;
+            self.finish_inner(password, "password accepted").await
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// Runs pair-setup M3 to M6 with `secret`, the PIN or the password.
+    /// Logs `accepted` when the device took it.
+    async fn finish_inner(
+        self,
+        secret: &str,
+        accepted: &'static str,
+    ) -> Result<Credentials, Error> {
         let Self {
             span: _,
             mut link,
@@ -510,10 +547,10 @@ impl PinPrompt {
             e.str("name").str(&options.name);
         });
         let mut rng = rng::os();
-        let (m3, state) = state.submit_pin(pin, &mut rng)?;
+        let (m3, state) = state.submit_pin(secret, &mut rng)?;
         let m4 = link.step(&m3, name).await?;
         let verified = state.handle_m4(&m4.body())?;
-        tracing::debug!("PIN accepted");
+        tracing::debug!("{accepted}");
         let identity = ClientIdentity {
             id: client_id.as_bytes(),
             metadata: Some(&metadata),

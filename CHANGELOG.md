@@ -53,6 +53,11 @@ First release, version 0.1.0.
   device, which can make the device refuse new tries for a time.
 - `ratv::is_valid_pin` checks a PIN by the same rule, before `finish` uses
   up the prompt.
+- `PinPrompt::finish_with_password` finishes a pairing with the AirPlay
+  password as the secret, over Companion and over AirPlay. A TV with
+  "Require Password" on in its AirPlay settings shows no PIN. An empty
+  password fails with `Error::InvalidArgument(Argument::Password)` and
+  sends nothing.
 - A scan with no service types in `ScanOptions::services` returns an
   empty list at once, as a scan with no targets does.
 - `Device::airplay_password_required` says whether the device asks for an
@@ -466,6 +471,12 @@ First release, version 0.1.0.
   A connect to a device with "Require Password" on, without a password,
   gives `Error::Airplay(PasswordRequired)`, not
   `Error::Airplay(Status(401))`.
+- `Error::is_password_locked` (feature `mrp`): the MRP connect failed
+  because the device has locked the check of the AirPlay password. An
+  Apple TV did this after 7 connects in a row with a wrong password.
+  `is_rejected` is true for it; `is_auth` and `is_transient` are false. A
+  connect request with the password answer that gets status 453 gives
+  `Error::Airplay(PasswordLocked)`, not `Error::Airplay(Status(453))`.
 
 **MRP as iOS**
 
@@ -622,7 +633,8 @@ First release, version 0.1.0.
 - `ratv-airplay`: `rtsp::Challenge::parse` reads the Digest challenge of a
   401 response, and `rtsp::Session::set_password` makes every later SETUP,
   RECORD, TEARDOWN and feedback request carry the `Authorization` header.
-  New errors `Error::PasswordRequired` and `Error::PasswordRejected`.
+  New errors `Error::PasswordRequired`, `Error::PasswordRejected` and
+  `Error::PasswordLocked`.
   `Debug` of `rtsp::Session` shows whether a password is set, not the hash
   or the header value. New dependency `md-5`.
 - `Debug` of `ratv_companion::Connection`, `ratv_airplay::Channel` and

@@ -67,7 +67,8 @@ pub struct NeedPin {
 }
 
 impl NeedPin {
-    /// Computes M3 from the PIN.
+    /// Computes M3 from the PIN. For a device that requires an AirPlay
+    /// password and shows no PIN, `pin` is that password.
     pub fn submit_pin(
         self,
         pin: &str,

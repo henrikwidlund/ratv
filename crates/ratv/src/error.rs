@@ -29,6 +29,8 @@ pub enum Argument {
     /// A pairing PIN that is empty or has a character that is not a digit
     /// from 0 to 9.
     Pin,
+    /// A pairing password that is empty.
+    Password,
     /// The size of an MRP message: more than 4 MiB after encoding.
     MessageSize,
 }
@@ -52,6 +54,7 @@ impl Argument {
             Self::Name => "name",
             Self::MacAddress => "MAC address",
             Self::Pin => "PIN",
+            Self::Password => "password",
             Self::MessageSize => "message size",
         }
     }
@@ -103,8 +106,8 @@ pub enum Error {
     NoEndpoints,
     /// A value is outside its range, for example a volume of NaN, an option
     /// of a connect or pairing call is not valid, a PIN is not only digits,
-    /// text is not a MAC address, or an MRP message is over 4 MiB after
-    /// encoding.
+    /// a pairing password is empty, text is not a MAC address, or an MRP
+    /// message is over 4 MiB after encoding.
     #[error("invalid {0}")]
     InvalidArgument(Argument),
     /// The app's command list does not have this command. For
@@ -479,8 +482,8 @@ impl Error {
     /// also returns it if the device rejects the system info or session start
     /// request, and MRP connect and pairing if the device answers an RTSP
     /// request with an error status. Also true when the MRP connect fails
-    /// because the device asks for the AirPlay password or did not accept
-    /// it. Other pairing errors are not included.
+    /// because the device asks for the AirPlay password, did not accept it
+    /// or has locked its check. Other pairing errors are not included.
     #[must_use]
     pub const fn is_rejected(&self) -> bool {
         match self {
@@ -492,7 +495,8 @@ impl Error {
             | Self::Airplay(
                 ratv_airplay::Error::Status(_)
                 | ratv_airplay::Error::PasswordRequired
-                | ratv_airplay::Error::PasswordRejected,
+                | ratv_airplay::Error::PasswordRejected
+                | ratv_airplay::Error::PasswordLocked,
             ) => true,
             _ => false,
         }
@@ -511,11 +515,24 @@ impl Error {
     /// True if the MRP connect failed because the device did not accept the
     /// AirPlay password. Correct
     /// [`ClientOptions::airplay_password`](crate::ClientOptions::airplay_password)
-    /// and connect again.
+    /// and connect again. After several wrong passwords in a row the device
+    /// locks the check, see [`is_password_locked`](Self::is_password_locked).
     #[cfg(feature = "mrp")]
     #[must_use]
     pub const fn is_password_rejected(&self) -> bool {
         matches!(self, Self::Airplay(ratv_airplay::Error::PasswordRejected))
+    }
+
+    /// True if the MRP connect failed because the device has locked the
+    /// check of the AirPlay password: it answered a request that carried the
+    /// password with status 453. An Apple TV did this after 7 connects in a
+    /// row with a wrong password. How long the lock lasts is not known, so
+    /// do not connect again at once. In one test the lock was gone about
+    /// 12 minutes later, after the password setting was turned off and on.
+    #[cfg(feature = "mrp")]
+    #[must_use]
+    pub const fn is_password_locked(&self) -> bool {
+        matches!(self, Self::Airplay(ratv_airplay::Error::PasswordLocked))
     }
 
     /// The code of an MRP device error, see
@@ -775,6 +792,7 @@ mod tests {
             (Argument::Name, "invalid name"),
             (Argument::MacAddress, "invalid MAC address"),
             (Argument::Pin, "invalid PIN"),
+            (Argument::Password, "invalid password"),
             (Argument::MessageSize, "invalid message size"),
         ];
         for (argument, text) in texts {
@@ -823,6 +841,7 @@ mod tests {
             assert!(Error::Airplay(ratv_airplay::Error::Status(403)).is_rejected());
             assert!(Error::Airplay(ratv_airplay::Error::PasswordRequired).is_rejected());
             assert!(Error::Airplay(ratv_airplay::Error::PasswordRejected).is_rejected());
+            assert!(Error::Airplay(ratv_airplay::Error::PasswordLocked).is_rejected());
             assert!(!Error::Airplay(ratv_airplay::Error::HeadTooLarge).is_rejected());
         }
     }
@@ -832,23 +851,35 @@ mod tests {
     fn airplay_password_errors() {
         let required = Error::Airplay(ratv_airplay::Error::PasswordRequired);
         let rejected = Error::Airplay(ratv_airplay::Error::PasswordRejected);
+        let locked = Error::Airplay(ratv_airplay::Error::PasswordLocked);
         assert!(required.is_password_required());
         assert!(!required.is_password_rejected());
         assert!(rejected.is_password_rejected());
         assert!(!rejected.is_password_required());
-        for err in [&required, &rejected] {
+        assert!(locked.is_password_locked());
+        assert!(!locked.is_password_required());
+        assert!(!locked.is_password_rejected());
+        assert!(!required.is_password_locked());
+        assert!(!rejected.is_password_locked());
+        for err in [&required, &rejected, &locked] {
             assert!(!err.is_auth(), "{err}");
             assert!(!err.is_transient(), "{err}");
             assert!(!err.is_not_sent(), "{err}");
         }
         for err in [
             Error::Airplay(ratv_airplay::Error::Status(401)),
+            Error::Airplay(ratv_airplay::Error::Status(453)),
             Error::Airplay(ratv_airplay::Error::MissingField("eventPort")),
             Error::Timeout,
         ] {
             assert!(!err.is_password_required(), "{err}");
             assert!(!err.is_password_rejected(), "{err}");
+            assert!(!err.is_password_locked(), "{err}");
         }
+        assert_eq!(
+            locked.to_string(),
+            "the device has locked the check of the AirPlay password"
+        );
         assert_eq!(
             required.to_string(),
             "the device asks for the AirPlay password"

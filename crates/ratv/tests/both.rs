@@ -1131,6 +1131,68 @@ mod mrp_device {
                 assert_graceful(&second, &comp_log).await;
             }
 
+            /// `ratv::pair` with only an AirPlay address pairs with the
+            /// AirPlay password of a device that shows no PIN.
+            #[tokio::test]
+            async fn pairing_with_password() {
+                use ratv::{PairOptions, SecretString};
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let endpoints = Endpoints::new(None, Some(listener.local_addr().unwrap()));
+                let device = tokio::spawn(mrp::pair_device_with(listener, "hunter2-airplay"));
+                let creds = ratv::pair(&endpoints, &PairOptions::default())
+                    .await
+                    .unwrap()
+                    .finish_with_password(&SecretString::from("hunter2-airplay"))
+                    .await
+                    .unwrap();
+                assert_eq!(creds.accessory_id(), mrp::DEVICE_ID);
+                let (controller, _) = tokio::time::timeout(mrp::WAIT_LIMIT, device)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(creds.client_id(), controller.unwrap().id);
+            }
+
+            /// When the device has locked the password check, the handle is
+            /// connected with Companion only, and the MRP error says so.
+            #[tokio::test]
+            async fn airplay_password_locked_keeps_companion() {
+                use ratv::{Error, Protocol, SecretString};
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mrp_addr = listener.local_addr().unwrap();
+                let mrp_log = mrp::Fake::default();
+                {
+                    let mut log = mrp_log.lock().unwrap();
+                    log.challenge = Some(mrp::CHALLENGE);
+                    log.password = Some("secret");
+                }
+                let devices = vec![(mrp_log.clone(), mrp::Fault::PasswordLocked)];
+                mrp::spawn_fake(&mrp_log, mrp::serve(listener, devices));
+                let comp_log = companion::Fake::default();
+                let comp_addr = listen(mrp::controller(), comp_log.clone()).await;
+                let endpoints = Endpoints::new(Some(comp_addr), Some(mrp_addr));
+                let mut options = mrp::options();
+                options.airplay_password = Some(SecretString::from("secret"));
+
+                let tv = AppleTv::connect(&endpoints, &mrp::credentials(), &options)
+                    .await
+                    .unwrap();
+                assert!(tv.is_open(Protocol::Companion));
+                assert!(!tv.is_open(Protocol::Mrp));
+                let err = tv.connect_error(Protocol::Mrp).unwrap();
+                assert!(
+                    matches!(*err, Error::Airplay(ratv_airplay::Error::PasswordLocked)),
+                    "{err:?}"
+                );
+                assert!(err.is_password_locked());
+                // Control. The events connection was not made.
+                mrp_log.assert_closes(1).await;
+                tv.close().await.unwrap();
+                comp_log.assert_closes(1).await;
+            }
+
             /// Waits until the client has ended both sessions and closed all
             /// connections gracefully. Use it in each test that closes or
             /// drops an `AppleTv`.

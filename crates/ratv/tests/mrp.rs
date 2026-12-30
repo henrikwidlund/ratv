@@ -2402,6 +2402,82 @@ async fn pairing_with_invalid_pin_sends_nothing() {
     assert_eq!(names.len(), 2);
 }
 
+/// A device that shows no PIN pairs with its AirPlay password as the
+/// secret. A password of digits only is used as it is.
+#[tokio::test]
+async fn pairing_with_password() {
+    for password in ["hunter2-airplay", "12345678"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let device = tokio::spawn(pair_device_with(listener, password));
+        let mut options = PairOptions::default();
+        options.name = "Test Remote".into();
+        options.client_id = Some("client-9".into());
+        let creds = mrp::pair(addr, &options)
+            .await
+            .unwrap()
+            .finish_with_password(&ratv::SecretString::from(password))
+            .await
+            .unwrap();
+        assert_eq!(creds.accessory_id(), DEVICE_ID, "{password}");
+        assert_eq!(creds.client_id(), b"client-9", "{password}");
+
+        let (controller, names) = tokio::time::timeout(WAIT_LIMIT, device)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(controller.unwrap().id, b"client-9", "{password}");
+        // pin-start and the three pair-setup requests carry the name.
+        assert_eq!(names, ["Test Remote"; 4], "{password}");
+    }
+}
+
+#[tokio::test]
+async fn pairing_with_wrong_password_fails() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = Fake::default();
+    spawn_fake(&log, pair_device_with(listener, "hunter2-airplay"));
+    let prompt = mrp::pair(addr, &PairOptions::default()).await.unwrap();
+    let err = prompt
+        .finish_with_password(&ratv::SecretString::from("hunter2-airplaY"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Hap(ratv_hap::Error::Device(
+                ratv_hap::DeviceError::Authentication
+            ))
+        ),
+        "{err}"
+    );
+}
+
+/// An empty password is refused before pair-setup step M3 is sent.
+#[tokio::test]
+async fn pairing_with_empty_password_sends_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let device = tokio::spawn(pair_device_with(listener, "hunter2-airplay"));
+    let prompt = mrp::pair(addr, &PairOptions::default()).await.unwrap();
+    let err = prompt
+        .finish_with_password(&ratv::SecretString::from(""))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(Argument::Password)),
+        "{err}"
+    );
+    let (controller, names) = tokio::time::timeout(WAIT_LIMIT, device)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(controller.is_none());
+    // Only pin-start and pair-setup M1.
+    assert_eq!(names.len(), 2);
+}
+
 #[tokio::test]
 async fn hold_released_when_canceled() {
     let device = start_device().await;
@@ -4343,6 +4419,82 @@ async fn airplay_password_refused_after_the_answer() {
         assert!(log.teardown);
         assert!(log.requests.iter().all(|r| r.authorization.is_none()));
     }
+}
+
+/// Status 453 for a request with the answer is a locked password check: the
+/// request is not sent again. Without an answer it stays status 453.
+#[tokio::test]
+async fn airplay_password_locked() {
+    // The second SETUP gets status 453.
+    let device = start_password_device(Fault::PasswordLocked).await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let err = Client::connect(addr, &credentials(), &options_with_password("secret"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Airplay(ratv_airplay::Error::PasswordLocked)),
+        "{err:?}"
+    );
+    assert!(err.is_password_locked());
+    assert!(!err.is_password_rejected());
+    assert!(!err.is_password_required());
+    assert!(err.is_rejected());
+    assert!(!err.is_auth());
+    assert!(!err.is_transient());
+    // Control. The events connection was not made.
+    device.log.assert_closes(1).await;
+    {
+        let log = device.log.lock().unwrap();
+        assert_eq!(methods(&log.requests), ["SETUP", "SETUP", "TEARDOWN"]);
+        assert_eq!(log.requests[0].authorization, None);
+        // TEARDOWN carries the answer, so the device refuses it too.
+        for request in &log.requests[1..] {
+            assert_answer(request, "secret");
+            assert!(request.refused, "{request:?}");
+        }
+    }
+
+    // RECORD gets status 453 after the answer was accepted for the SETUP.
+    let device = start_password_device(Fault::Record453).await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let err = Client::connect(addr, &credentials(), &options_with_password("secret"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Airplay(ratv_airplay::Error::PasswordLocked)),
+        "{err:?}"
+    );
+    // Control and events. The data connection was not made.
+    device.log.assert_closes(2).await;
+    {
+        let log = device.log.lock().unwrap();
+        assert!(log.teardown);
+        let requests = &log.requests;
+        assert_eq!(
+            methods(requests),
+            ["SETUP", "SETUP", "RECORD", "SETUP", "TEARDOWN"]
+        );
+        for (i, request) in requests.iter().enumerate().skip(1) {
+            assert_answer(request, "secret");
+            assert_eq!(request.refused, i == 2, "{request:?}");
+        }
+    }
+
+    // The same answer from a device that sent no challenge.
+    let device = start_faulty_device(Fault::Record453).await;
+    let addr = format!("127.0.0.1:{}", device.port).parse().unwrap();
+    let err = Client::connect(addr, &credentials(), &options_with_password("secret"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Airplay(ratv_airplay::Error::Status(453))),
+        "{err:?}"
+    );
+    assert!(!err.is_password_locked());
+    device.log.assert_closes(2).await;
+    let log = device.log.lock().unwrap();
+    assert!(log.teardown);
+    assert!(log.requests.iter().all(|r| r.authorization.is_none()));
 }
 
 /// Status 500 for RECORD fails the connect with that status.

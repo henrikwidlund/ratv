@@ -1245,24 +1245,34 @@ async fn device_pair_setup(s: DuplexStream) -> PairedController {
 
 /// Like [`device_pair_setup`]. With `noise`, sends other frames before each reply.
 async fn device_pair_setup_with_noise(s: DuplexStream, noise: bool) -> PairedController {
-    pair_setup_steps(s, noise).await.0.expect("paired")
+    pair_setup_steps(s, noise, PIN).await.0.expect("paired")
 }
 
 /// Fake device side of pair-setup that ends when the controller is paired
 /// or the stream ends. Returns the paired controller, if any, and the number
 /// of pair-setup frames read.
 async fn device_pair_setup_count(s: DuplexStream) -> (Option<PairedController>, usize) {
-    pair_setup_steps(s, false).await
+    pair_setup_steps(s, false, PIN).await
 }
 
-/// Pair-setup until the controller is paired or the stream ends. With
-/// `noise`, sends other frames before each reply.
+/// Like [`device_pair_setup_count`], for a device that shows no PIN and
+/// expects `password` as the secret.
+async fn device_pair_setup_with_password(
+    s: DuplexStream,
+    password: &str,
+) -> (Option<PairedController>, usize) {
+    pair_setup_steps(s, false, password).await
+}
+
+/// Pair-setup with `secret` until the controller is paired or the stream
+/// ends. With `noise`, sends other frames before each reply.
 async fn pair_setup_steps(
     mut s: DuplexStream,
     noise: bool,
+    secret: &str,
 ) -> (Option<PairedController>, usize) {
     let mut conn = Connection::new();
-    let mut server = PairSetupServer::new(DEVICE_ID, &DEVICE_LTSK, PIN, [9; 16], &[0x77; 32]);
+    let mut server = PairSetupServer::new(DEVICE_ID, &DEVICE_LTSK, secret, [9; 16], &[0x77; 32]);
     let mut frames = 0;
     while server.controller().is_none() {
         let Some(frame) = read_frame(&mut s, &mut conn).await else {

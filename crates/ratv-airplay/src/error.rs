@@ -29,4 +29,7 @@ pub enum Error {
     /// The device did not accept the AirPlay password.
     #[error("the device did not accept the AirPlay password")]
     PasswordRejected,
+    /// The device has locked the check of the AirPlay password.
+    #[error("the device has locked the check of the AirPlay password")]
+    PasswordLocked,
 }

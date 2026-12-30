@@ -48,11 +48,13 @@ pub(crate) struct Connections {
     pub(crate) write_timeout: Duration,
 }
 
-/// `PasswordRejected` for status 401, if `answered`: the request carried
-/// the answer to a password challenge. Every other error stays as it is.
-const fn password_rejected(err: ratv_airplay::Error, answered: bool) -> ratv_airplay::Error {
+/// `PasswordRejected` for status 401 and `PasswordLocked` for status 453, if
+/// `answered`: the request carried the answer to a password challenge. Every
+/// other error stays as it is.
+const fn password_error(err: ratv_airplay::Error, answered: bool) -> ratv_airplay::Error {
     match err {
         ratv_airplay::Error::Status(401) if answered => ratv_airplay::Error::PasswordRejected,
+        ratv_airplay::Error::Status(453) if answered => ratv_airplay::Error::PasswordLocked,
         err => err,
     }
 }
@@ -66,7 +68,8 @@ const fn password_rejected(err: ratv_airplay::Error, answered: bool) -> ratv_air
 /// ([`Challenge::parse`]), the SETUP is sent once more with the answer for
 /// `password`, and every later request carries an answer too. Without a
 /// password, the connect fails with `PasswordRequired`. Status 401 for a
-/// request with an answer fails it with `PasswordRejected`.
+/// request with an answer fails it with `PasswordRejected`, and status 453
+/// with `PasswordLocked`.
 pub(crate) async fn connect(
     addr: SocketAddr,
     credentials: &Credentials,
@@ -102,7 +105,7 @@ pub(crate) async fn connect(
             let (control, channel) = (&mut control, &mut channel);
             setup_events(control, channel, &mut session, &info, password, limits).await?
         };
-        let rejected = |err| password_rejected(err, answered);
+        let rejected = |err| password_error(err, answered);
         let event_port = rtsp::event_port(&resp).map_err(rejected)?;
         tracing::debug!(event_port, "event SETUP done");
 

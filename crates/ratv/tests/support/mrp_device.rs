@@ -150,7 +150,7 @@ struct Request {
     cseq: Option<u32>,
     authorization: Option<String>,
     body: bytes::Bytes,
-    /// The device answered with status 401.
+    /// The device answered with status 401 or 453.
     refused: bool,
 }
 
@@ -181,11 +181,13 @@ fn md5_hex(text: &str) -> String {
     })
 }
 
-/// Logs `req` in `requests`. Returns true if it gets 401: a SETUP without
-/// `Authorization` while the device has a challenge, an `Authorization`
-/// value that is not the answer for the password of the device, or the
-/// request that `fault` names.
-fn refuses(req: &Message, log: &Arc<Watched<Log>>, fault: Fault) -> bool {
+/// Logs `req` in `requests`. Returns the error status that it gets, if any.
+/// 453: a request with `Authorization` while the password check is locked,
+/// or the request that `fault` names. 401: a SETUP without `Authorization`
+/// while the device has a challenge, an `Authorization` value that is not
+/// the answer for the password of the device, or the request that `fault`
+/// names.
+fn refuses(req: &Message, log: &Arc<Watched<Log>>, fault: Fault) -> Option<u16> {
     let (method, uri) = (req.method().unwrap(), req.uri().unwrap());
     let value = req.header("Authorization");
     let mut l = log.lock().unwrap();
@@ -198,26 +200,28 @@ fn refuses(req: &Message, log: &Arc<Watched<Log>>, fault: Fault) -> bool {
     // Only the events SETUP has this key.
     let data_setup = method == "SETUP"
         && bplist::decode(&req.body()).is_ok_and(|b| b.get("isRemoteControlOnly").is_none());
-    let refused = wrong
-        || match fault {
-            Fault::Record401 => method == "RECORD",
-            Fault::DataSetup401 => data_setup,
-            _ => false,
-        };
+    let status = match fault {
+        Fault::PasswordLocked if value.is_some() => Some(453),
+        Fault::Record453 if method == "RECORD" => Some(453),
+        _ if wrong => Some(401),
+        Fault::Record401 if method == "RECORD" => Some(401),
+        Fault::DataSetup401 if data_setup => Some(401),
+        _ => None,
+    };
     l.requests.push(Request {
         method: method.to_owned(),
         uri: uri.to_owned(),
         cseq: req.cseq(),
         authorization: value.map(str::to_owned),
         body: req.body(),
-        refused,
+        refused: status.is_some(),
     });
-    refused
+    status
 }
 
 /// Reads the next request on the control connection, like [`try_read_msg`].
 /// After pair-verify (`verified`), a request that [`refuses`] names is
-/// answered with 401 here, and the request after it is read.
+/// answered with its error status here, and the request after it is read.
 async fn next_request(
     s: &mut TcpStream,
     ch: &mut Channel,
@@ -226,28 +230,37 @@ async fn next_request(
     verified: bool,
 ) -> std::io::Result<Option<Message>> {
     loop {
-        match try_read_msg(s, ch).await? {
-            Some(req) if verified && refuses(&req, log, fault) => {
-                reply_unauthorized(s, ch, &req, log).await;
-            }
-            other => return Ok(other),
+        let req = try_read_msg(s, ch).await?;
+        let status = match &req {
+            Some(req) if verified => refuses(req, log, fault),
+            _ => None,
+        };
+        match (&req, status) {
+            (Some(req), Some(status)) => reply_refused(s, ch, req, status, log).await,
+            _ => return Ok(req),
         }
     }
 }
 
-/// Answers `req` with status 401 and the challenge of the device, if it has
-/// one. A write error is ignored, as in [`reply`].
-async fn reply_unauthorized(
+/// Answers `req` with `status`: 401 with the challenge of the device, if it
+/// has one, or 453. A write error is ignored, as in [`reply`].
+async fn reply_refused(
     s: &mut TcpStream,
     ch: &mut Channel,
     req: &Message,
+    status: u16,
     log: &Arc<Watched<Log>>,
 ) {
     let cseq = req.cseq().map_or_default(|c| c.to_string());
     let challenge = log.lock().unwrap().challenge;
     let mut headers = vec![("CSeq", &cseq[..]), ("Content-Length", "0")];
-    headers.extend(challenge.map(|c| ("WWW-Authenticate", c)));
-    ch.send_response(req.protocol(), 401, "Unauthorized", &headers, b"");
+    let reason = if status == 401 {
+        headers.extend(challenge.map(|c| ("WWW-Authenticate", c)));
+        "Unauthorized"
+    } else {
+        "Not Enough Bandwidth"
+    };
+    ch.send_response(req.protocol(), status, reason, &headers, b"");
     let _ = s.write_all(&ch.take_transmit()).await;
 }
 
@@ -391,6 +404,11 @@ enum Fault {
     Record500,
     /// The data stream SETUP gets status 401.
     DataSetup401,
+    /// RECORD gets status 453.
+    Record453,
+    /// The password check is locked: each request with `Authorization` gets
+    /// status 453.
+    PasswordLocked,
 }
 
 struct Device {
@@ -469,6 +487,7 @@ fn bound_socket() -> tokio::net::TcpSocket {
 }
 
 /// Runs the fake device on the control connection `s`.
+#[allow(clippy::too_many_lines, reason = "one function that answers each kind of request")]
 async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
     let mut ch = Channel::new();
     let mut verify = PairVerifyServer::new(
@@ -533,7 +552,11 @@ async fn run_device(mut s: TcpStream, log: Arc<Watched<Log>>, fault: Fault) {
                     .encode();
                     match fault {
                         // The client does not connect to the data port.
-                        Fault::DataPort | Fault::Record401 | Fault::Record500 => {}
+                        Fault::DataPort
+                        | Fault::Record401
+                        | Fault::Record453
+                        | Fault::Record500
+                        | Fault::PasswordLocked => {}
                         // With `DataSetup401`, this SETUP was refused before
                         // and does not come here.
                         Fault::Record | Fault::DataSetup401 => continue,
@@ -1248,9 +1271,18 @@ fn options() -> ClientOptions {
 
 /// Fake AirPlay pair-setup. Returns the paired controller and the client names it saw.
 async fn pair_device(listener: TcpListener) -> (Option<PairedController>, Vec<String>) {
+    pair_device_with(listener, PIN).await
+}
+
+/// Like [`pair_device`], with `secret` in place of the PIN: the password of
+/// a device that shows no PIN.
+async fn pair_device_with(
+    listener: TcpListener,
+    secret: &str,
+) -> (Option<PairedController>, Vec<String>) {
     let (mut s, _) = listener.accept().await.unwrap();
     let mut ch = Channel::new();
-    let mut server = PairSetupServer::new(DEVICE_ID, &DEVICE_LTSK, PIN, [9; 16], &[0x77; 32]);
+    let mut server = PairSetupServer::new(DEVICE_ID, &DEVICE_LTSK, secret, [9; 16], &[0x77; 32]);
     let mut names = Vec::new();
     while server.controller().is_none() {
         let Some(req) = read_msg(&mut s, &mut ch).await else {

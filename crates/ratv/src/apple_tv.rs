@@ -19,7 +19,9 @@ use crate::mrp::{
     RepeatMode, ShuffleMode,
 };
 use crate::paused_skips::{self, PausedSkips};
-use crate::{Argument, ClientOptions, Credentials, Error, PairOptions, Siri, log, now_playing};
+use crate::{
+    Argument, ClientOptions, Credentials, Error, PairOptions, SecretString, Siri, log, now_playing,
+};
 
 /// Gives back a wake claim of [`AppleTv::play_pause`] when dropped while
 /// armed: when Menu fails or the call is dropped before Menu is answered.
@@ -129,6 +131,9 @@ struct ProtocolMatch;
 
 /// Starts pairing. The device shows a PIN when this returns.
 ///
+/// A device that requires an AirPlay password shows no PIN: finish with
+/// [`PinPrompt::finish_with_password`] then.
+///
 /// Uses Companion if `endpoints` has it, else AirPlay. Credentials from
 /// Companion pairing work for both protocols on recent tvOS versions.
 /// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero or
@@ -143,7 +148,8 @@ pub async fn pair(endpoints: &Endpoints, options: &PairOptions) -> Result<PinPro
     Ok(PinPrompt(prompt))
 }
 
-/// Pairing that waits for the PIN shown on the device, from [`pair`].
+/// Pairing that waits for the PIN shown on the device, or for the AirPlay
+/// password of a device that requires one, from [`pair`].
 #[derive(Debug)]
 pub struct PinPrompt(Prompt);
 
@@ -159,10 +165,30 @@ impl PinPrompt {
     /// empty or has a character that is not a digit from 0 to 9. The prompt
     /// is used up then, so pairing must start again.
     /// Check the PIN with [`is_valid_pin`](crate::is_valid_pin) first.
+    ///
+    /// A device that requires an AirPlay password shows no PIN: use
+    /// [`finish_with_password`](Self::finish_with_password) then.
     pub async fn finish(self, pin: &str) -> Result<Credentials, Error> {
         match self.0 {
             Prompt::Companion(p) => p.finish(pin).await,
             Prompt::Mrp(p) => p.finish(pin).await,
+        }
+    }
+
+    /// Completes pairing with the AirPlay password of the device as the
+    /// secret. Use it when the device requires an AirPlay password ("Require
+    /// Password" in its AirPlay settings): it shows no PIN then.
+    /// `Device::airplay_password_required` of a scan tells it.
+    ///
+    /// Fails with [`Error::InvalidArgument`] and sends nothing if `password`
+    /// is empty. The prompt is used up then, so pairing must start again.
+    /// Every other text is used as it is. A wrong password fails with the
+    /// error of the device, as a wrong PIN does. Whether such a try counts
+    /// toward the lock of `Error::is_password_locked` is not known.
+    pub async fn finish_with_password(self, password: &SecretString) -> Result<Credentials, Error> {
+        match self.0 {
+            Prompt::Companion(p) => p.finish_with_password(password).await,
+            Prompt::Mrp(p) => p.finish_with_password(password).await,
         }
     }
 }

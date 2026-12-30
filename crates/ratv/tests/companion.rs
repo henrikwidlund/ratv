@@ -168,6 +168,81 @@ async fn pairing_with_wrong_pin_fails() {
     );
 }
 
+/// A device that shows no PIN pairs with its AirPlay password as the
+/// secret. A password of digits only is used as it is.
+#[tokio::test]
+async fn pairing_with_password() {
+    for password in ["hunter2-airplay", "12345678"] {
+        let (client, device) = tokio::io::duplex(8192);
+        let device = tokio::spawn(device_pair_setup_with_password(device, password));
+        let creds = companion::pair_stream(client, &PairOptions::default())
+            .await
+            .unwrap()
+            .finish_with_password(&ratv::SecretString::from(password))
+            .await
+            .unwrap();
+        let (controller, frames) = tokio::time::timeout(WAIT_LIMIT, device)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(creds.accessory_id(), DEVICE_ID, "{password}");
+        assert_eq!(creds.client_id(), controller.unwrap().id, "{password}");
+        // M1, M3 and M5.
+        assert_eq!(frames, 3, "{password}");
+    }
+}
+
+#[tokio::test]
+async fn pairing_with_wrong_password_fails() {
+    let (client, device) = tokio::io::duplex(8192);
+    let log = Fake::default();
+    spawn_fake(
+        &log,
+        device_pair_setup_with_password(device, "hunter2-airplay"),
+    );
+    let prompt = companion::pair_stream(client, &PairOptions::default())
+        .await
+        .unwrap();
+    let err = prompt
+        .finish_with_password(&ratv::SecretString::from("hunter2-airplaY"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Hap(ratv_hap::Error::Device(
+                ratv_hap::DeviceError::Authentication
+            ))
+        ),
+        "{err}"
+    );
+}
+
+/// An empty password is refused before pair-setup step M3 is sent.
+#[tokio::test]
+async fn pairing_with_empty_password_fails() {
+    let (client, device) = tokio::io::duplex(8192);
+    let device = tokio::spawn(device_pair_setup_with_password(device, "hunter2-airplay"));
+    let prompt = companion::pair_stream(client, &PairOptions::default())
+        .await
+        .unwrap();
+    let err = prompt
+        .finish_with_password(&ratv::SecretString::from(""))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(Argument::Password)),
+        "{err}"
+    );
+    let (controller, frames) = tokio::time::timeout(WAIT_LIMIT, device)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(controller.is_none());
+    // Only M1.
+    assert_eq!(frames, 1);
+}
+
 #[tokio::test]
 async fn session_commands() {
     use companion::MediaControl::{Play, SetVolume, SkipBy};

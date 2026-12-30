@@ -9,9 +9,11 @@ use tokio::net::TcpStream;
 use tracing::{Instrument, Span};
 
 use super::io::{Step, pairing_step};
-use crate::{Error, PairOptions, log, rng, tcp};
+use crate::{Error, PairOptions, SecretString, log, rng, tcp};
 
 /// The device shows a PIN. Call [`PinPrompt::finish`] with it.
+/// A device that requires an AirPlay password shows no PIN. Call
+/// [`PinPrompt::finish_with_password`] with the password then.
 pub struct PinPrompt<S> {
     span: Span,
     stream: S,
@@ -30,6 +32,10 @@ impl<S> core::fmt::Debug for PinPrompt<S> {
 }
 
 /// Connects to `addr` and starts pairing. The device shows a PIN when this returns.
+///
+/// A device that requires an AirPlay password shows no PIN: finish with
+/// [`PinPrompt::finish_with_password`] then.
+///
 /// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero or
 /// `options.name` has a control character.
 pub async fn pair(addr: SocketAddr, options: &PairOptions) -> Result<PinPrompt<TcpStream>, Error> {
@@ -88,16 +94,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PinPrompt<S> {
     /// empty or has a character that is not a digit from 0 to 9. The prompt
     /// is used up then, so pairing must start again.
     /// Check the PIN with [`is_valid_pin`](crate::is_valid_pin) first.
+    ///
+    /// A device that requires an AirPlay password shows no PIN: use
+    /// [`finish_with_password`](Self::finish_with_password) then.
     pub async fn finish(self, pin: &str) -> Result<Credentials, Error> {
         let span = self.span.clone();
-        self.finish_inner(pin).instrument(span).await
+        async {
+            crate::check_pin(pin)?;
+            self.finish_inner(pin, "PIN accepted").await
+        }
+        .instrument(span)
+        .await
     }
 
-    async fn finish_inner(mut self, pin: &str) -> Result<Credentials, Error> {
-        crate::check_pin(pin)?;
+    /// Completes pairing with the AirPlay password of the device as the
+    /// secret. Use it when the device requires an AirPlay password ("Require
+    /// Password" in its AirPlay settings): it shows no PIN then.
+    /// `Device::airplay_password_required` of a scan tells it.
+    ///
+    /// Fails with [`Error::InvalidArgument`] and sends nothing if `password`
+    /// is empty. The prompt is used up then, so pairing must start again.
+    /// Every other text is used as it is. A wrong password fails with the
+    /// error of the device, as a wrong PIN does. Whether such a try counts
+    /// toward the lock of `Error::is_password_locked` is not known.
+    pub async fn finish_with_password(self, password: &SecretString) -> Result<Credentials, Error> {
+        let span = self.span.clone();
+        async {
+            let password = crate::check_password(password)?;
+            self.finish_inner(password, "password accepted").await
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// Runs pair-setup M3 to M6 with `secret`, the PIN or the password.
+    /// Logs `accepted` when the device took it.
+    async fn finish_inner(
+        mut self,
+        secret: &str,
+        accepted: &'static str,
+    ) -> Result<Credentials, Error> {
         let mut rng = rng::os();
         let mut buf = Vec::with_capacity(1024);
-        let (m3, state) = self.state.submit_pin(pin, &mut rng)?;
+        let (m3, state) = self.state.submit_pin(secret, &mut rng)?;
         let m4 = pairing_step(
             &mut self.stream,
             &mut self.conn,
@@ -108,7 +147,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PinPrompt<S> {
         )
         .await?;
         let verified = state.handle_m4(&m4)?;
-        tracing::debug!("PIN accepted");
+        tracing::debug!("{accepted}");
 
         let metadata = ClientInfo {
             account_id: &self.client_id,
