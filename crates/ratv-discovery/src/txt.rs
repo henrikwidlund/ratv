@@ -58,15 +58,22 @@ impl Txt {
 }
 
 /// Parses AirPlay `features`: `0xLOW` or `0xLOW,0xHIGH` into one 64-bit value.
+/// Each part is a hex number that fits in 32 bits, with or without `0x`
+/// before it. White space around a part is ignored.
 #[must_use]
 pub(crate) fn parse_features(s: &str) -> Option<u64> {
     let mut parts = s.split(',');
     let parse = |p: &str| {
-        u32::from_str_radix(
-            p.trim().trim_start_matches("0x").trim_start_matches("0X"),
-            16,
-        )
-        .ok()
+        let p = p.trim();
+        let hex = p
+            .strip_prefix("0x")
+            .or_else(|| p.strip_prefix("0X"))
+            .unwrap_or(p);
+        // `from_str_radix` alone takes a sign.
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()
     };
     let low = parse(parts.next()?)?;
     let high = match parts.next() {
@@ -123,6 +130,19 @@ mod tests {
         assert_eq!(parse_features("0x5A7FFFF7"), Some(0x5A7F_FFF7));
         assert_eq!(parse_features("zz"), None);
         assert_eq!(parse_features("0x1,zz"), None);
+        assert_eq!(parse_features("0X1, 2 "), Some(0x2_0000_0001));
+        for bad in [
+            "",
+            "0x",
+            "+80",
+            "-80",
+            "0x+80",
+            "0x0x80",
+            "0x1,+80",
+            "0x1,0x0X2",
+        ] {
+            assert_eq!(parse_features(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
