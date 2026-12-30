@@ -119,8 +119,9 @@ operations:
     guidance:
       - Run the verification lines of the project context before marking a task done; report
         failures word for word; do not summarize them.
-      - When a task needs a test with a real Apple TV, run it in any way you choose and check
-        the results before you mark the task done.
+      - When a task needs a test with a real Apple TV, ask the user before each run (AGENTS.md,
+        "Ask First"). Then run it in any way you choose and check the results before you mark
+        the task done.
   archive:
     guidance:
       - Archive only after the implementing pull request has merged to `main`, and name the

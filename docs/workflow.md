@@ -59,18 +59,14 @@ behavior change reviewable next to the code.
 ## Applying a change
 
 - Complete the artifacts, then **apply** — work through the `tasks.md` checklist. Every pull
-  request passes the checks CI runs: `cargo fmt --all --check`, the comment wrap check
-  (`tools/fmt-comments.sh --check`), clippy, the tests and the docs over the feature sets, the
-  build with the minimum supported Rust version, the embedded build, the docs as docs.rs builds
-  them, the fuzz crate checks, the generated MRP code check, the coverage limit, the publish dry
-  run, and
-  `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes
-  --strict --no-interactive`, the same with `--specs`, the same tool with `schema validate
-  spec-driven-with-adr`, and `python3 tools/openspec-version.py`
-  ([CONTRIBUTING.md](../CONTRIBUTING.md)).
+  request passes the checks CI runs. [CONTRIBUTING.md](../CONTRIBUTING.md#suggested-workflow)
+  has the commands (step 6).
 - A change that affects how the library talks to the device is also tested with a real Apple TV.
   The developer chooses how to run the test; what matters is that it runs and that the developer
-  checks the results. The pull request names the Apple TV model and tvOS version.
+  checks the results. The pull request names the Apple TV model and tvOS version. A fix for a
+  quirk known only from a public report follows
+  [ADR 0039](adr/0039-tvos-quirks-are-handled-only-with-device-evidence-reports-included.md)
+  instead.
 - When the implementation has to differ from the change, update the **change's artifacts** in the
   same PR. Do not write code that differs from them without saying so.
 - A change is **archived after its pull request has merged**, not in that pull request: archiving

@@ -21,7 +21,7 @@ Contributions must also follow the other rules in this document.
 Please do:
 
 - **DO** follow the style of the file you change, even if it differs from the general guidelines.
-- **DO** run `tools/fmt-comments.sh` (needs nightly rustfmt, see the README) and `cargo clippy` before you push.
+- **DO** run `tools/fmt-comments.sh` and `cargo clippy` before you push. The script needs a fixed nightly toolchain with rustfmt; step 6 of the [Suggested Workflow](#suggested-workflow) has the install command.
 - **DO** use `tcp::connect`, `tcp::write_all` and `tcp::close_gracefully` (`crates/ratv/src/tcp.rs`) for TCP connections. `clippy.toml` blocks the direct connect, write, flush and shutdown calls.
 - **DO** keep discussions focused. For a new topic, open a new issue.
 - **DO** add a `CHANGELOG.md` entry for each change that users notice, in the same commit.
@@ -95,8 +95,17 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
         cargo +nightly fuzz build <target>
         cargo +nightly fuzz run <target> <new empty folder> -- -max_total_time=60 -max_len=16384
         ```
-6. Run the checks that CI runs. `cargo deny` and `cargo audit` need
-   `cargo-deny` and `cargo-audit`:
+6. Run the checks that CI runs. `tools/fmt-comments.sh` needs a nightly
+   toolchain with a fixed date. Install it with:
+    ```
+    rustup toolchain install "$(tools/fmt-comments.sh --toolchain)" --profile minimal --component rustfmt
+    ```
+   `cargo deny` and `cargo audit` need `cargo-deny` and `cargo-audit`. CI
+   runs the four `cargo deny` and `cargo audit` commands of the list below
+   in the workflow `.github/workflows/audit.yml`,
+   not on every pull request: on a pull request or a push to `main` that
+   changes a `Cargo.toml`, a `Cargo.lock`, `deny.toml` or that workflow, and
+   one time each day. The checks:
     ```
     export RUSTFLAGS="-D warnings"
     cargo fmt --all --check

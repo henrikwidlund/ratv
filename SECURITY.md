@@ -2,7 +2,8 @@
 
 ## Supported Versions
 
-Only the latest version gets security fixes.
+Only the latest release gets security fixes. Before the first release, only the `main` branch
+gets them.
 
 ## Reporting a Vulnerability
 

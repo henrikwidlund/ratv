@@ -1,5 +1,9 @@
 # Spec-Driven With ADR OpenSpec Schema
 
+> Note for ratv: the text below is the README of the community schema, as copied. Its install
+> command is not for this repository. The rules of this project are in
+> [openspec/README.md](../../README.md).
+
 `spec-driven-with-adr` is for changes that need the standard proposal-to-tasks
 OpenSpec flow plus durable Architecture Decision Records.
 

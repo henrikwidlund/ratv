@@ -63,21 +63,21 @@ and reviews them here. The design step reads the ADRs that are in force (it foll
 | [0030](0030-every-feature-set-is-checked-in-ci.md) | Every feature set is checked in CI | Superseded by [0034](0034-every-feature-set-is-checked-in-ci-discovery-sets-included.md) |
 | [0031](0031-releases-come-from-tags.md) | Releases come from tags; git only until the first release | Accepted; consequence on the first version superseded by [0043](0043-provenance-is-attested-in-its-own-job.md) |
 | [0032](0032-tests-wait-for-events-with-one-limit.md) | Tests wait for events, with one limit | Accepted |
-| [0033](0033-a-pressed-key-is-always-released-no-release-without-a-press.md) | A pressed key is always released, and no release without a press | Accepted |
-| [0034](0034-every-feature-set-is-checked-in-ci-discovery-sets-included.md) | Every feature set is checked in CI, discovery sets included | Accepted |
+| [0033](0033-a-pressed-key-is-always-released-no-release-without-a-press.md) | A pressed key is always released, and no release without a press | Accepted, supersedes [0021](0021-a-pressed-key-is-always-released.md) |
+| [0034](0034-every-feature-set-is-checked-in-ci-discovery-sets-included.md) | Every feature set is checked in CI, discovery sets included | Accepted, supersedes [0030](0030-every-feature-set-is-checked-in-ci.md) |
 | [0035](0035-ci-builds-the-docs-as-docs-rs-does.md) | CI builds the docs as docs.rs does | Accepted |
-| [0036](0036-personal-data-stays-out-of-logs-and-debug.md) | Personal data and secrets stay out of logs and Debug output | Accepted |
-| [0037](0037-performance-first-every-allocation-test-checks-the-effect.md) | Performance first; every allocation test checks the effect | Accepted |
+| [0036](0036-personal-data-stays-out-of-logs-and-debug.md) | Personal data and secrets stay out of logs and Debug output | Accepted, supersedes [0012](0012-personal-data-and-secrets-stay-out-of-logs.md) |
+| [0037](0037-performance-first-every-allocation-test-checks-the-effect.md) | Performance first; every allocation test checks the effect | Accepted, supersedes [0025](0025-performance-first-allocations-are-measured.md) |
 | [0038](0038-a-skip-while-paused-is-a-seek.md) | A skip while paused is sent as a seek | Accepted |
-| [0039](0039-tvos-quirks-are-handled-only-with-device-evidence-reports-included.md) | tvOS quirks are handled only with device evidence, public reports included | Accepted |
+| [0039](0039-tvos-quirks-are-handled-only-with-device-evidence-reports-included.md) | tvOS quirks are handled only with device evidence, public reports included | Accepted, supersedes [0023](0023-tvos-quirks-are-handled-only-with-device-evidence.md) and part of [0004](0004-bunatv-first-pyatv-second-the-device-decides.md) |
 | [0040](0040-public-values-are-typed.md) | Public values are typed; types that can grow are non-exhaustive | Accepted |
 | [0041](0041-relative-volume-and-fades-wait-for-a-device-test.md) | Relative volume and fades wait for a device test | Accepted |
 | [0042](0042-ratv-stays-a-generic-apple-tv-library.md) | ratv stays a generic Apple TV library | Accepted |
-| [0043](0043-provenance-is-attested-in-its-own-job.md) | Provenance is attested in its own job | Accepted |
+| [0043](0043-provenance-is-attested-in-its-own-job.md) | Provenance is attested in its own job | Accepted, supersedes part of [0031](0031-releases-come-from-tags.md) |
 | [0044](0044-companion-siri-follows-the-iphone-remote.md) | Companion Siri follows the iPhone remote, as read from the iOS code | Accepted |
 | [0045](0045-the-companion-connection-follows-the-iphone-remote.md) | The Companion connection follows the iPhone remote in every part | Accepted |
 | [0046](0046-mrp-follows-the-ios-mediaremoted.md) | MRP follows `mediaremoted` of iOS | Accepted |
-| [0047](0047-the-kept-key-with-no-effect-was-code-18-the-mute-key.md) | The kept key with no effect was code 18, the Mute key | Accepted |
+| [0047](0047-the-kept-key-with-no-effect-was-code-18-the-mute-key.md) | The kept key with no effect was code 18, the Mute key | Accepted, supersedes part of [0019](0019-features-that-fail-on-the-device-are-not-shipped.md) |
 | [0048](0048-play-pause-can-press-the-key-when-nothing-plays.md) | Play/pause can press the key when nothing plays | Accepted, supersedes part of [0020](0020-playback-follows-the-apps-command-list.md) |
 | [0049](0049-a-fuzz-target-builds-what-a-short-run-does-not-find.md) | A fuzz target builds what a short run does not find | Accepted; the proof of the reach of a new check superseded by [0050](0050-the-reach-of-a-fuzz-check-is-proved-with-five-runs.md) |
 | [0050](0050-the-reach-of-a-fuzz-check-is-proved-with-five-runs.md) | The reach of a fuzz check is proved with five runs | Accepted, supersedes part of [0049](0049-a-fuzz-target-builds-what-a-short-run-does-not-find.md) |
