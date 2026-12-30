@@ -289,7 +289,9 @@ A wrong password gives an error for which `Error::is_password_rejected` is
 true. Keep the old handle then: Companion still works on it. When
 `connect_missing` also connected Companion again, it gives a new handle;
 read its `connect_error(Protocol::Mrp)` for the password error. The library
-does not store the password and never logs it.
+never logs the password and does not store it. An MRP connection that
+answered the password challenge keeps a hash of the password in memory
+until the connection ends.
 
 After 7 connects in a row with a wrong password, the TV locked the check:
 the next connect with a password failed with an error for which

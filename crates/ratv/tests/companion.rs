@@ -255,6 +255,7 @@ async fn pairing_with_wrong_password_fails() {
         ),
         "{err}"
     );
+    assert!(err.is_auth());
 }
 
 /// An empty password is refused before pair-setup step M3 is sent.

@@ -82,7 +82,7 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
     - To run a fuzz target, you need the nightly toolchain and
       `cargo-fuzz`:
         ```
-        cargo +nightly fuzz run opack -- -max_total_time=60
+        cargo +nightly fuzz run opack -- -max_total_time=60 -max_len=16384
         ```
     - A new fuzz target, or a new check in a target, needs a proof that the
       weekly run reaches it. That run has 60 s and no stored inputs. Put a

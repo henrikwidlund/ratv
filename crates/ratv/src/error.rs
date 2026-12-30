@@ -420,6 +420,9 @@ impl Error {
     /// an error answer to a request (see [`is_rejected`](Self::is_rejected)),
     /// an AirPlay password that is missing or wrong, or rejected credentials.
     #[must_use]
+    /// Also false for a locked check of the AirPlay password
+    /// (`is_password_locked`): how long the lock lasts is not known, so do
+    /// not try again in a loop.
     pub fn is_transient(&self) -> bool {
         use ratv_hap::DeviceError;
         use std::io::ErrorKind;
@@ -555,6 +558,9 @@ impl Error {
     /// of a Companion pairing fails with the device error 58760. A Companion
     /// connect with stored credentials works. The device shows no message.
     #[must_use]
+    ///
+    /// [`is_rejected`](Self::is_rejected) is true only for the answer over
+    /// AirPlay, not for the Companion pairing error.
     pub const fn is_access_denied(&self) -> bool {
         match self {
             #[cfg(feature = "mrp")]
@@ -604,14 +610,14 @@ impl Error {
         }
     }
 
-    /// True if the device rejected the credentials, or the PIN while pairing.
-    /// Also true as the cause of a failed pairing step. After a failed
-    /// connect, pair again to fix it.
+    /// True if the device rejected the credentials, or the PIN or the AirPlay
+    /// password while pairing. Also true as the cause of a failed pairing
+    /// step. After a failed connect, pair again to fix it.
     ///
     /// A device with another identifier is [`is_other_device`](Self::is_other_device) instead.
-    /// False for an AirPlay password that is missing or wrong: pairing again
-    /// does not help there. False too for a device that allows access only
-    /// to people who share its home, see
+    /// False for an AirPlay password that is missing or wrong at the MRP
+    /// connect: pairing again does not help there. False too for a device
+    /// that allows access only to people who share its home, see
     /// [`is_access_denied`](Self::is_access_denied).
     #[must_use]
     pub const fn is_auth(&self) -> bool {

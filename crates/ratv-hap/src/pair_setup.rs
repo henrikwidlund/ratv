@@ -1,4 +1,5 @@
-//! Pair-setup: create long-term [`Credentials`] using the PIN shown on the device.
+//! Pair-setup: create long-term [`Credentials`] using the PIN shown on the
+//! device, or its AirPlay password.
 //!
 //! Each step consumes the previous state, so steps cannot run out of order:
 //!
@@ -58,7 +59,8 @@ impl AwaitingM2 {
     }
 }
 
-/// Device is showing a PIN. Call [`NeedPin::submit_pin`] with it.
+/// The device shows a PIN, or waits for its AirPlay password. Call
+/// [`NeedPin::submit_pin`] with it.
 #[derive(Debug)]
 pub struct NeedPin {
     salt: Vec<u8>,
