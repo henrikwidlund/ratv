@@ -7,8 +7,10 @@
 //! Bit 2 of the first byte builds one message (`build`): a short run does
 //! not find the keys that the readers look for. The bytes after the chunk
 //! sizes are read as the parts of the message. The built frame takes their
-//! place, and the input bytes that are left come after it as they are. Bits
-//! 3 to 7 of the first byte are not used.
+//! place, and the input bytes that are left come after it as they are. Bit 3
+//! of the first byte adds `_pd` data to the built message, as a pairing
+//! reply has it: a short run does not find that key with data. Bits 4 to 7
+//! of the first byte are not used.
 //!
 //! The built frame is one type byte from the input, the length and the
 //! payload: an OPACK dictionary. A byte that is missing at the end of the
@@ -21,6 +23,7 @@
 //!   event id with that index in `EVENTS`. 11: `_tiStart`. 12: a text. 13: a value. 14 to 15: no
 //!   `_i`. Bit 6 adds `_x` with a value. Bit 7 adds `_ec`, `_em` and `_ed`, each with a value.
 //! - The bytes of `_t`, `_i`, `_x`, `_ec`, `_em` and `_ed`, where byte A asks for them.
+//! - With bit 3 of the first byte: a field. It is the data of `_pd`.
 //! - Byte B. Exactly 0: no `_c`. Exactly 1: `_c` is a value. Each other byte: `_c` is a dictionary
 //!   with `B % 8` entries, and the bits 6 and 7 count.
 //! - With bit 7 of byte B: the bytes of a type 5 value, with no type byte, and a value. They are
@@ -233,12 +236,13 @@ impl<'a> Parts<'a> {
 }
 
 /// Builds one frame with a message from `data`, see the top of the file.
-/// The bytes of `data` that are left come after the frame.
-fn build(data: &[u8]) -> Vec<u8> {
+/// The bytes of `data` that are left come after the frame. `pairing` adds
+/// `_pd` data.
+fn build(data: &[u8], pairing: bool) -> Vec<u8> {
     let mut parts = Parts(data);
     let ty = parts.byte();
     let a = parts.byte();
-    let mut message = Vec::with_capacity(7);
+    let mut message = Vec::with_capacity(8);
     let kind = match a & 3 {
         0 => parts.value(0),
         kind => Value::Int(kind.into()),
@@ -260,6 +264,10 @@ fn build(data: &[u8]) -> Vec<u8> {
         for key in ["_ec", "_em", "_ed"] {
             message.push((Value::from(key), parts.value(0)));
         }
+    }
+    if pairing {
+        let data = Value::Data(Cow::Borrowed(parts.field()));
+        message.push((Value::from("_pd"), data));
     }
     match parts.byte() {
         0 => {}
@@ -314,7 +322,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let built;
     let rest = if data[0] & 4 != 0 {
-        built = build(rest);
+        built = build(rest, data[0] & 8 != 0);
         &built[..]
     } else {
         rest
