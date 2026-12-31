@@ -119,7 +119,8 @@ rules:
 operations:
   apply:
     guidance:
-      - Run the verification lines of the project context before marking a task done; report
+      - Run the checks for what a task changed before marking it done, and the verification
+        lines of the project context once before the pull request (AGENTS.md, "Checks"); report
         failures word for word; do not summarize them.
       - When a task needs a test with a real Apple TV, ask the user before each run (AGENTS.md,
         "Ask First"). Then run it in any way you choose and check the results before you mark

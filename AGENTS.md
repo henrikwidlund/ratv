@@ -32,7 +32,8 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Treat examples, probes and scripts as test tools, not production code: they get no edge-case
   hardening and no review rounds of their own. Tests, fake devices and fuzz targets are reviewed
   like library code.
-- Run the checks CI runs (CONTRIBUTING.md) before opening a pull request.
+- Run the checks CI runs ([CONTRIBUTING.md](CONTRIBUTING.md#checks-before-a-pull-request)) before
+  opening a pull request.
 - Add a CHANGELOG.md entry for each change that users notice, in the same commit.
 - Update the docs in the same commit when a change makes them wrong or adds something that
   belongs in them: rustdoc, `crates/ratv/README.md`, the READMEs of the other crates,
@@ -97,8 +98,9 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 ### Checks
 
 - Do not run cargo build, test or clippy while code is still being edited. During review rounds,
-  run only the checks for what changed. Run the full check set (CONTRIBUTING.md) once, after a
-  full review finds nothing new. A failure there starts one more fix round.
+  run only the checks for what changed. Run the full check set
+  ([CONTRIBUTING.md](CONTRIBUTING.md#checks-before-a-pull-request)) once, after a full review
+  finds nothing new. A failure there starts one more fix round.
 - Build with the dev profile. Use a release build only when the result depends on it. Run the
   touched tests in one call per crate.
 - A change that only touches comments or docs needs no build or test run. Exceptions: code blocks
