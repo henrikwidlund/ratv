@@ -136,6 +136,8 @@ Seen on tvOS 27.3, build 24K330.
   and then Back (`Key::Menu`) twice removed the Siri layer.
 - tvOS 27.3 also sends `Event::SiriEndpoint` right after a normal release. So an event that comes
   before the first audio of a hold is most likely from the hold that came before it.
+- The TV stops listening after about 5 s of silence. This was seen on the screen on tvOS
+  27.3.1; it was not measured.
 
 ### Keys
 
@@ -152,6 +154,8 @@ Seen on tvOS 27.3, build 24K330.
 
 - `set_muted` can return `Ok` and not mute. This was seen on tvOS 27.3 with a receiver that the
   Apple TV controls over HDMI-CEC. `Key::Mute` muted the receiver there.
+- With a receiver that the Apple TV controls over HDMI-CEC, the TV does not report the mute
+  state (tvOS 27.3.1).
 - The other volume control modes of tvOS (receiver or TV via IR, a learned IR device, speakers
   over the network such as HomePod) were not tested.
 
@@ -161,6 +165,8 @@ Seen on tvOS 27.3, build 24K330.
   27.3). Check the bundle id with `apps` first.
 - `switch_account`: on tvOS 26.6.1 it switched one time, but switching back to the first account
   failed.
+- The TV does not report the app in front. `NowPlaying::app` is the app that plays media.
+- The TV does not report the current account. `accounts` gives the list only.
 
 ### Text input
 

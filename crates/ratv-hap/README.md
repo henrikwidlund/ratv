@@ -15,6 +15,8 @@ Feature `accessory`: the Apple TV side of pairing, for fake devices in tests.
 Most users want the [`ratv`](https://crates.io/crates/ratv) crate, which uses
 this crate.
 
+Minimum supported Rust version: 1.100.
+
 ## License
 
 MIT or Apache-2.0. You can choose one.

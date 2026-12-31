@@ -98,14 +98,15 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 
 - Do not run cargo build, test or clippy while code is still being edited. During review rounds,
   run only the checks for what changed. Run the full check set (CONTRIBUTING.md) once, after a
-  full review finds nothing new.
+  full review finds nothing new. A failure there starts one more fix round.
 - Build with the dev profile. Use a release build only when the result depends on it. Run the
   touched tests in one call per crate.
 - A change that only touches comments or docs needs no build or test run. Exceptions: code blocks
   in doc comments and in `crates/ratv/README.md` are doctests, `cargo doc` checks the links in
-  doc comments, and `tools/fmt-comments.sh --check` checks the wrap of comments. A change to a
-  `.md` file still needs `python3 tools/openspec-version.py`, and a change under `openspec/`
-  still needs the OpenSpec validate commands (CONTRIBUTING.md).
+  doc comments, `tools/fmt-comments.sh --check` checks the wrap of comments, and the test
+  `crates/ratv/tests/wait_limit.rs` checks the `// Own limit:` and `// No limit:` comments in
+  test code. A change to a `.md` file still needs `python3 tools/openspec-version.py`, and a
+  change under `openspec/` still needs the OpenSpec validate commands (CONTRIBUTING.md).
 - A git worktree uses the target folder of the main checkout (`CARGO_TARGET_DIR`).
 
 ---
@@ -157,6 +158,7 @@ artifact.
 
 - Touch only what the request needs. Do not change nearby code, comments, or formatting.
 - Do not refactor code that works.
+- Report a problem that you find outside the request; do not fix it unless asked.
 - Never remove a comment unless what it says is resolved.
 - Remove imports, variables, or functions that **your** changes made unused. Mention other unused
   code in the pull request; do not delete it unless asked.

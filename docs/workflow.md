@@ -52,9 +52,10 @@ decides.
 ## The living specs
 
 [`openspec/specs/`](../openspec/specs) describes what the library _does_, one capability per
-folder. Do not edit it by hand; it changes when a change is archived. A change that
-alters released behavior carries a `MODIFIED` delta for the affected capability, which makes the
-behavior change reviewable next to the code.
+folder. Do not edit it by hand; it changes when a change is archived. The exception is the
+`## Purpose` section of an existing capability: edit it in the living spec directly, because
+its delta is ignored. A change that alters released behavior carries a `MODIFIED` delta for the
+affected capability, which makes the behavior change reviewable next to the code.
 
 ## Applying a change
 
@@ -102,9 +103,9 @@ the library commits to, a boundary of the public API, a "we are deliberately _no
 
 In short: a **change** describes _work to build_; an **ADR** records _a decision and the
 reason for it_. ADRs are **immutable** once accepted — a new decision is a _new_ ADR whose
-`Supersedes:` field names the old one; the schema's `adr` step follows those links to find the
-ADRs that are in force. When the field names only some parts of the old ADR, the rest of it stays
-in force ([docs/adr/README.md](adr/README.md)).
+`Supersedes:` field names the old one; the schema's `design` and `adr` steps follow those links
+to find the ADRs that are in force. When the field names only some parts of the old ADR, the rest
+of it stays in force ([docs/adr/README.md](adr/README.md)).
 
 ## Reviews of ADRs, docs and specs
 

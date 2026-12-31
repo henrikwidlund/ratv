@@ -67,7 +67,9 @@ the `CHANGELOG.md` entry of the change with **BREAKING**.
 4. Make your changes on the branch.
     - Specs and ADRs: plan a change that is not trivial as an OpenSpec change first. See
       [docs/workflow.md](docs/workflow.md).
-    - If you work with a coding agent, it follows [AGENTS.md](AGENTS.md).
+    - Follow the "Always", "Ask First" and "Never" lists in [AGENTS.md](AGENTS.md). They hold
+      for every contributor, except the rule to ask before a device test: you may test with your
+      own Apple TV without asking. A coding agent follows the whole file.
 5. Add tests for your change, if applicable.
     - [Tests](#tests) has the rules for tests.
     - [Fuzzing](#fuzzing) has the rules for a change to a parser.
@@ -276,7 +278,8 @@ Each job has a time limit, so a step that hangs fails the job:
 ## PR Feedback
 
 Maintainers and community members review PRs. Community feedback is valued. At least one maintainer
-reviews every PR before merge.
+reviews every PR before merge. [AGENTS.md](AGENTS.md#reviews) has the list of points that each
+review of Rust code checks.
 
 Be clear and explicit in your feedback. Be patient with people who do not understand your approach
 at first.

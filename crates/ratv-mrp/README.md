@@ -18,6 +18,8 @@ devices.
 Most users want the [`ratv`](https://crates.io/crates/ratv) crate, which runs
 this crate with tokio.
 
+Minimum supported Rust version: 1.100.
+
 ## License
 
 MIT or Apache-2.0. You can choose one. The `.proto` files come from bunatv.

@@ -444,7 +444,7 @@ impl Scrubs {
 /// | volume | MRP, else Companion |
 /// | power, apps, accounts, text input (`text`, `text_field`, `set_text`, `append_text`, `delete_text`, `clear_text`), swipe, swipe by direction, tap, captions toggle | Companion |
 /// | media control flags, Guide key support | Companion |
-/// | output devices | MRP |
+/// | output device list (`mrp::Volume::outputs`) | MRP |
 /// | Siri | Companion, else MRP |
 ///
 /// Clones share the connections. If one protocol closes, calls that the

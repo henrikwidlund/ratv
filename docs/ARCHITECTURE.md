@@ -93,6 +93,17 @@ The files of `crates/ratv/src`:
 | `mac.rs` | `MacAddress`. |
 | `rng.rs` | Random numbers and UUIDs, and the ids that stay the same for one pairing. |
 
+The other crates:
+
+| Crate | Job |
+| --- | --- |
+| `ratv-codec` | Wire formats: binary plist, OPACK, TLV8 and Apple time. |
+| `ratv-hap` | HAP pair setup and pair verify, and the frame encryption. |
+| `ratv-companion` | Companion frames and their encryption (`Connection`), messages, now playing, pairing frames and text input. |
+| `ratv-airplay` | AirPlay 2: HTTP and RTSP messages, the encrypted channel, the session keys and the data stream frames. |
+| `ratv-mrp` | MRP messages, the generated protobuf code, the now playing state (`NowPlayingState`), the volume state, artwork, HID and voice messages. |
+| `ratv-discovery` | mDNS: DNS messages, the query, and `Collector`, which groups records into devices. |
+
 ## Tasks
 
 See [ADR 0007](adr/0007-one-background-task-per-connection.md). The outbox of each task and its
@@ -623,5 +634,7 @@ level `error`.
   writes the generated MRP code of `ratv-mrp`
   ([ADR 0013](adr/0013-mrp-code-is-generated-and-committed.md)).
   [CONTRIBUTING.md](../CONTRIBUTING.md) has the rules and the commands.
+- The benchmarks use `criterion`. They are in the `benches` folder of `ratv-codec`, `ratv-hap`,
+  `ratv-companion` and `ratv-mrp`. Run the ones of a crate with `cargo bench -p <crate>`.
 - [mrp-virtual-touch.md](mrp-virtual-touch.md) has notes and code for MRP touch. tvOS 26 and
   tvOS 27 do not accept MRP touch, so ratv does not have it.

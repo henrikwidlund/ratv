@@ -43,6 +43,7 @@ Contents:
 - [Networks](#networks)
 - [Time limits](#time-limits)
 - [Development](#development)
+- [Links](#links)
 - [Credits](#credits)
 - [License](#license)
 
@@ -510,7 +511,7 @@ Each method uses the protocol that supports it:
 | volume                                                                                                                | MRP, else Companion                           |
 | power, apps, accounts, text input (read, set, append, delete, clear), swipe, swipe by direction, tap, captions toggle | Companion                                     |
 | media control flags, Guide key support                                                                                | Companion                                     |
-| output devices                                                                                                        | MRP                                           |
+| output device list (`mrp::Volume::outputs`)                                                                           | MRP                                           |
 | Siri                                                                                                                  | Companion, else MRP                           |
 
 How to read "A, else B":
@@ -595,7 +596,7 @@ Details of the messages that ratv sends: the
 
 ```sh
 cargo run --example scan                                                 # list devices
-cargo run --example companion -- 192.168.1.20:49153 pair tv.credentials  # pair, save credentials
+cargo run --example companion -- 192.0.2.20:49153 pair tv.credentials    # pair, save credentials
 cargo run --example remote -- tv.credentials play                        # send a command to the first Apple TV
 cargo run --example remote -- tv.credentials watch                       # print now playing changes
 ```
@@ -747,6 +748,13 @@ Fuzz targets:
 Run `cargo run -p proto-gen` in the repository root. It creates
 `generated.rs` and `payloads.rs` in `crates/ratv-mrp/src` from the `.proto`
 files.
+
+## Links
+
+- [CHANGELOG.md](https://github.com/henrikwidlund/ratv/blob/main/CHANGELOG.md):
+  the changes of each release.
+- [SECURITY.md](https://github.com/henrikwidlund/ratv/blob/main/SECURITY.md):
+  how to report a security problem.
 
 ## Credits
 
