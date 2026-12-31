@@ -14,4 +14,4 @@
 
 - [x] 3.1 `CHANGELOG.md` entries under "Discovery and pairing"
 - [x] 3.2 `npx -y @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive` passes
-- [ ] 3.3 Scan of a real network with an Apple TV and AirPlay speakers; the pull request names the models and the tvOS version
+- [x] 3.3 Scan of a real network with an Apple TV and AirPlay speakers; the pull request names the models and the tvOS version (run on 2026-12-31: an Apple TV 4K (AppleTV18,1) with tvOS 27.3.1 and a Denon AVC-A10H, which has `pi` and no `psi`, were found with an output UID in three scans)
