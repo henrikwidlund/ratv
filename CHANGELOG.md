@@ -43,6 +43,9 @@ First release, version 0.1.0.
   valid UTF-8.
 - Discovery asks for all missing records in each round, in queries of at
   most 1200 bytes each.
+- A scan repeats the service query each second, also while records are
+  missing. It then finds a device whose first answer was lost.
+- `Device::output_uid` is AirPlay `psi`, or `pi` when there is no `psi`.
 - `ratv_discovery::Collector` keeps at most 1024 instances, 1024 hosts and
   16 addresses for each host. More entries are ignored.
 - Pairing fails with `Error::InvalidArgument(Argument::Name)` if

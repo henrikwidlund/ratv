@@ -11,6 +11,7 @@
 //! # }
 //! ```
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -127,7 +128,10 @@ async fn run(
         .unwrap_or_else(|| start + Duration::from_hours(100 * 365 * 24));
     let mut collector = Collector::new();
     let mut buf = vec![0u8; MAX_PACKET];
-    let mut next_send = Instant::now();
+    let mut next_send = start;
+    // The service query is sent at each interval, also while records are
+    // missing: a device whose answer was lost has no record to ask for.
+    let mut next_query = start;
     let unicast = options
         .targets
         .iter()
@@ -142,16 +146,20 @@ async fn run(
             break;
         }
         if now >= next_send {
+            let repeat = now >= next_query;
             send_queries(
                 &socket,
                 options,
-                &initial,
+                repeat.then_some(initial.as_slice()),
                 &collector,
                 &mut sent,
                 &mut send_err,
             )
             .await;
-            next_send = now + RESEND_INTERVAL;
+            if repeat {
+                next_query = now + RESEND_INTERVAL;
+            }
+            next_send = next_query;
         }
         let wait = deadline.min(next_send);
         match tokio::time::timeout_at(wait, socket.recv_from(&mut buf)).await {
@@ -199,33 +207,28 @@ async fn run(
     Ok(devices)
 }
 
-/// Sends one round of queries to each target. Sets `sent` if a send works
-/// and stores the last send error in `send_err`.
+/// Sends one round of queries to each target: `initial`, if it is given, then
+/// the queries for the records that are still missing. Sets `sent` if a send
+/// works and stores the last send error in `send_err`.
 async fn send_queries(
     socket: &UdpSocket,
     options: &ScanOptions,
-    initial: &[u8],
+    initial: Option<&[u8]>,
     collector: &Collector,
     sent: &mut bool,
     send_err: &mut Option<std::io::Error>,
 ) {
-    // Ask again for anything still missing, otherwise repeat the first query.
-    let mut queries = collector.follow_up_queries();
-    let mut follow = queries.next();
-    loop {
-        let msg = follow.as_deref().unwrap_or(initial);
+    let initial = initial.map(Cow::Borrowed);
+    let follow_up = collector.follow_up_queries().map(Cow::Owned);
+    for msg in initial.into_iter().chain(follow_up) {
         for &target in &options.targets {
-            match socket.send_to(msg, send_addr(options.bind, target)).await {
+            match socket.send_to(&msg, send_addr(options.bind, target)).await {
                 Ok(_) => *sent = true,
                 Err(err) => {
                     tracing::debug!(%err, %target, "mDNS send failed");
                     *send_err = Some(err);
                 }
             }
-        }
-        follow = queries.next();
-        if follow.is_none() {
-            break;
         }
     }
 }
@@ -392,6 +395,81 @@ mod tests {
             .unwrap();
         assert_eq!(questions, INSTANCES * 2);
         assert_eq!(queries, 3);
+    }
+
+    /// After an answer that names no service, the early round sends nothing.
+    /// The service query goes out again only with the next round of the resend
+    /// interval.
+    #[tokio::test]
+    async fn an_empty_answer_brings_no_early_service_query() {
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Shorter than the resend interval, and much longer than the time to
+        // the early round.
+        let options = ScanOptions {
+            timeout: Duration::from_millis(500),
+            targets: vec![responder.local_addr().unwrap()],
+            bind: (Ipv4Addr::LOCALHOST, 0).into(),
+            services: vec![ServiceKind::AirPlay],
+        };
+        let mut queries = Vec::new();
+        let answer = async {
+            let mut buf = [0u8; 1500];
+            loop {
+                let (n, from) = responder.recv_from(&mut buf).await.unwrap();
+                queries.push(buf[..n].to_vec());
+                let empty = Response::new().finish();
+                responder.send_to(&empty, from).await.unwrap();
+            }
+        };
+        let devices = tokio::select! {
+            devices = scan(&options) => devices.unwrap(),
+            () = answer => panic!("the responder ended"),
+        };
+        assert_eq!(devices, []);
+        assert_eq!(queries, [query(&options.services)]);
+    }
+
+    /// The service query is sent again while records of a device are missing.
+    /// A device whose first answer was lost is then still found.
+    #[tokio::test]
+    async fn service_query_repeats_while_records_are_missing() {
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = responder.local_addr().unwrap();
+        let services = vec![ServiceKind::AirPlay];
+        let service_query = query(&services);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let mut asked = 0;
+            loop {
+                let (n, from) = responder.recv_from(&mut buf).await.unwrap();
+                if buf[..n] != service_query {
+                    // Nobody answers for the records of "Gone".
+                    continue;
+                }
+                asked += 1;
+                let mut r = Response::new();
+                if asked == 1 {
+                    // The answer of "Kitchen" to the first query is lost.
+                    r.ptr("_airplay._tcp.local", "Gone._airplay._tcp.local");
+                } else {
+                    let inst = "Kitchen._airplay._tcp.local";
+                    r.ptr("_airplay._tcp.local", inst)
+                        .srv(inst, 7000, "kitchen.local")
+                        .txt(inst, &["psi=K"]);
+                }
+                responder.send_to(&r.finish(), from).await.unwrap();
+            }
+        });
+        let options = ScanOptions {
+            // The second service query goes out after 1 s.
+            timeout: Duration::from_millis(1500),
+            targets: vec![addr],
+            bind: (Ipv4Addr::LOCALHOST, 0).into(),
+            services,
+        };
+        let devices = scan(&options).await.unwrap();
+        let uids: Vec<_> = devices.iter().filter_map(Device::output_uid).collect();
+        assert_eq!(uids, ["K"]);
     }
 
     #[tokio::test]

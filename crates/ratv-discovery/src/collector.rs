@@ -189,11 +189,14 @@ impl Device {
             .filter_map(move |(i, id)| id.filter(|id| !ids[..i].contains(&Some(id))))
     }
 
-    /// UID of this device in MRP output device lists, from AirPlay `psi`.
+    /// UID of this device in MRP output device lists, from AirPlay `psi`, or
+    /// from `pi` when there is no `psi`, as pyatv does. Speakers of other
+    /// makers can have only `pi`.
     /// Use it with `add_outputs`, `remove_outputs` and `set_outputs`.
     #[must_use]
     pub fn output_uid(&self) -> Option<&str> {
         self.txt(ServiceKind::AirPlay, "psi")
+            .or_else(|| self.txt(ServiceKind::AirPlay, "pi"))
     }
 
     /// Model identifier, for example `AppleTV14,1`.
@@ -709,6 +712,23 @@ mod tests {
             addresses: vec![],
             services,
         }
+    }
+
+    #[test]
+    fn output_uid_is_psi_or_pi() {
+        let uid = |items: &[&str]| {
+            device(&[(ServiceKind::AirPlay, items)])
+                .output_uid()
+                .map(str::to_owned)
+        };
+        assert_eq!(uid(&["psi=S", "pi=P"]).as_deref(), Some("S"));
+        assert_eq!(uid(&["pi=P", "psi=S"]).as_deref(), Some("S"));
+        // Speakers of other makers can have only `pi`.
+        assert_eq!(
+            uid(&["model=One", "pi=AA:BB:CC:DD:EE:FF"]).as_deref(),
+            Some("AA:BB:CC:DD:EE:FF")
+        );
+        assert_eq!(uid(&["model=One"]), None);
     }
 
     #[test]
