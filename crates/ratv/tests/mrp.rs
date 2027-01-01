@@ -34,7 +34,7 @@ async fn invalid_numbers_not_sent(client: &Client) {
             "{err}"
         );
     }
-    // The fake device lists only scan rates.
+    // The fake device lists only fast forward and rewind rates.
     for rate in [1.5, 1.0] {
         let err = client.set_playback_rate(rate).await.unwrap_err();
         assert!(
@@ -959,7 +959,7 @@ async fn apple_tv_uses_supported_commands() {
         matches!(err, Error::NotListed(Command::ChangePlaybackRate)),
         "{err}"
     );
-    tv.set_playback_rate(8.0).await.unwrap(); // Listed scan rate.
+    tv.set_playback_rate(8.0).await.unwrap(); // Listed fast forward rate.
     tv.play().await.unwrap(); // Already playing: nothing is sent.
     tv.play_pause().await.unwrap(); // Pause.
     tv.stop().await.unwrap(); // Pause.

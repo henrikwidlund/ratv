@@ -27,7 +27,7 @@ pub type PlaybackState = proto::playback_state::Enum;
 const AUTO_LANGUAGE: &str = "__AUTO__";
 /// Seconds of [`skip_interval`] if the app gives no usable interval.
 const DEFAULT_SKIP_INTERVAL: f64 = 10.0;
-/// Highest rate in [`NowPlaying::playback_speeds`]. Higher rates are scan speeds,
+/// Highest rate in [`NowPlaying::playback_speeds`]. Higher rates are fast forward speeds,
 /// and so is 2.0 if the app lists no normal speed other than 1.0.
 const MAX_PLAYBACK_SPEED: f32 = 2.0;
 
@@ -134,7 +134,7 @@ pub struct NowPlaying {
     pub app_name: Option<String>,
     /// Playback state. `None` when nothing is loaded, and for a paused player
     /// whose item is not known yet. `Seeking` while playing
-    /// at a scan speed, see [`is_playback_speed`](Self::is_playback_speed).
+    /// at a fast forward or rewind speed, see [`is_playback_speed`](Self::is_playback_speed).
     /// `Paused` when the app says Playing with a now playing info rate of 0.
     pub state: Option<PlaybackState>,
     /// Title.
@@ -419,7 +419,7 @@ impl NowPlaying {
 
     /// Rates for [`Command::ChangePlaybackRate`] that play at a normal speed:
     /// above 0 and up to 2.0, with 1.0, sorted. [`supported_rates`](Self::supported_rates)
-    /// can also have scan speeds. Rates within 0.01 count as one rate. Empty
+    /// can also have fast forward and rewind speeds. Rates within 0.01 count as one rate. Empty
     /// if the app lists no normal speed other than 1.0. If empty,
     /// [`is_playback_speed`](Self::is_playback_speed) counts rates above 0 and
     /// below 2.0 as normal speeds. Show them only when
@@ -510,7 +510,7 @@ impl NowPlaying {
     /// True if `rate` plays at a normal speed: 1.0, or a rate in
     /// [`playback_speeds`](Self::playback_speeds). If the app lists no such
     /// speeds, rates above 0 and below 2.0 count as normal speeds.
-    /// Other rates are scan speeds, for example fast forward and rewind.
+    /// Other rates are fast forward and rewind speeds.
     /// Returns false for 0, which is paused. Rates are compared with 1.0 and
     /// with listed speeds within 0.01. NaN counts as a normal speed, because
     /// the rate is then not known. Right after the connect, see
@@ -746,7 +746,7 @@ fn is_playback_speed(rate: f32, supported_rates: &[f32]) -> bool {
         .filter(|&r| r > 0.0 && r <= MAX_PLAYBACK_SPEED && !same_rate(r, 1.0))
         .peekable();
     if speeds.peek().is_none() {
-        // Scan speeds usually start at 2.0.
+        // Fast forward speeds usually start at 2.0.
         return rate > 0.0 && rate < MAX_PLAYBACK_SPEED;
     }
     speeds.any(|r| same_rate(r, rate))
@@ -2151,7 +2151,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!np.accepts_rate(1.0));
-        // Scan rates only, as in the Apple TV app: 1.0 and 1.5 are not listed.
+        // Fast forward and rewind rates only, as in the Apple TV app: 1.0 and 1.5 are not listed.
         np.supported_rates = vec![-96.0, -48.0, -24.0, -8.0, 8.0, 24.0, 48.0, 96.0];
         assert!(np.accepts_rate(8.0));
         assert!(np.accepts_rate(-24.0));
@@ -3485,7 +3485,7 @@ mod tests {
         ] {
             assert_eq!(is_playback_speed(rate, fallback), normal, "{rate}");
         }
-        // Only 1.0 and scan speeds listed: as without a list.
+        // Only 1.0 and fast forward and rewind speeds listed: as without a list.
         assert!(is_playback_speed(1.5, &[1.0, 8.0, -2.0]));
         let listed = &[0.5, 1.0, 1.25, 2.0, 8.0];
         for (rate, normal) in [

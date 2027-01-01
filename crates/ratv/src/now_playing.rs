@@ -198,7 +198,7 @@ impl Merger {
             }
             _ => {}
         }
-        // MRP shows playing at a scan speed as seeking.
+        // MRP shows playing at a fast forward or rewind speed as seeking.
         if f.state == Some(PlaybackState::Playing)
             && f.rate
                 .is_some_and(|r| r != 0.0 && !base.is_playback_speed(r))

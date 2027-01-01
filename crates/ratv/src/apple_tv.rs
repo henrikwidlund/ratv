@@ -1787,7 +1787,7 @@ impl AppleTv {
     /// Sets the playback rate, 1.0 is normal speed. Needs MRP.
     /// Rates the app lists are in [`NowPlaying::supported_rates`], normal speeds in
     /// [`NowPlaying::playback_speeds`]. Apps handle other rates in their own way:
-    /// the Apple TV app changes its scan speed, and Apple Podcasts skips to the
+    /// the Apple TV app changes its fast forward speed, and Apple Podcasts skips to the
     /// next episode. So a rate that is not finite gives
     /// [`Error::InvalidArgument`], and a rate that [`NowPlaying::accepts_rate`]
     /// does not accept gives [`Error::NotListed`] with

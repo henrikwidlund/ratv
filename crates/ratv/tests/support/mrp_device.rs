@@ -1112,7 +1112,7 @@ fn supported_commands() -> proto::SupportedCommands {
             enabled: Some(true),
             ..Default::default()
         })
-        // Scan rates only, as in the Apple TV app.
+        // Fast forward and rewind rates only, as in the Apple TV app.
         .chain([proto::CommandInfo {
             command: Some(Command::ChangePlaybackRate as i32),
             enabled: Some(true),
