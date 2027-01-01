@@ -223,17 +223,6 @@ the command without a check.
 - **WHEN** the app's list does not have `ChangeRepeatMode`
 - **THEN** `set_repeat` fails with `Error::NotListed(Command::ChangeRepeatMode)` and nothing is sent
 
-### Requirement: Only listed playback rates are sent
-For `set_playback_rate(rate)`, a rate that is not finite SHALL fail with
-`Error::InvalidArgument(Argument::Rate)`. A rate that the app does not accept SHALL fail with
-`Error::NotListed(Command::ChangePlaybackRate)`, also without a command list. Neither SHALL be sent.
-Otherwise the call SHALL send the listed rate that `mrp-now-playing` gives for the rate. A caller
-should use `play` to get back to normal speed after a scan.
-
-#### Scenario: Scan rates only
-- **WHEN** the app lists `ChangePlaybackRate` with only the rates 8.0 and 24.0, and the caller asks for 1.5
-- **THEN** the call fails with `Error::NotListed(Command::ChangePlaybackRate)` and nothing is sent
-
 ### Requirement: The MRP client checks the rate in the same way
 `mrp::Client::set_playback_rate` SHALL follow the rules of `set_playback_rate`. On a closed
 connection it SHALL fail with `Error::Closed` after the argument check, not with `Error::NotListed`
@@ -671,3 +660,14 @@ screensaver rule SHALL come first. In every other case, and with the option off 
 #### Scenario: No value from MRP yet
 - **WHEN** the option is on, MRP is open but has sent no now playing value, and the caller calls `play_pause` after the wait for the command list
 - **THEN** the library sends the MRP command `TogglePlayPause` and presses no key
+
+### Requirement: Only a listed playback rate is sent
+For `set_playback_rate(rate)`, a rate that is not finite SHALL fail with
+`Error::InvalidArgument(Argument::Rate)`. A rate that the app does not accept SHALL fail with
+`Error::NotListed(Command::ChangePlaybackRate)`, also without a command list. Neither SHALL be sent.
+Otherwise the call SHALL send the listed rate that `mrp-now-playing` gives for the rate. A caller
+should use `play` to get back to normal speed after fast forward or rewind.
+
+#### Scenario: Fast forward rates only
+- **WHEN** the app lists `ChangePlaybackRate` with only the rates 8.0 and 24.0, and the caller asks for 1.5
+- **THEN** the call fails with `Error::NotListed(Command::ChangePlaybackRate)` and nothing is sent

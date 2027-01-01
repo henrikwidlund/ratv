@@ -97,24 +97,6 @@ is not, `series_name` SHALL be the title. An archive that cannot be read SHALL a
 - **WHEN** the item metadata has a genre and the archive has another genre
 - **THEN** `genre` is the genre of the metadata
 
-### Requirement: The state reflects the rate
-`state` SHALL be the playback state of the player, with these changes: `None` for a paused
-player whose item has no metadata; `Paused` for state Playing with a now playing info rate of 0;
-`Seeking` for state Playing at a rate that is not a normal playback speed (see
-`is_playback_speed`).
-
-#### Scenario: Playing at a scan speed
-- **WHEN** the player is Playing with rate 8.0 and the app lists no normal speed above 1.0
-- **THEN** `state` is `Seeking`
-
-#### Scenario: Playing with info rate 0
-- **WHEN** the player is Playing and the now playing info has rate 0
-- **THEN** `state` is `Paused`
-
-#### Scenario: Paused player without an item
-- **WHEN** the player state is Paused and the player has no item metadata
-- **THEN** `state` is `None`
-
 ### Requirement: The rate follows the state
 `rate` SHALL be the finite rate of the now playing info, else the finite rate of the item. An item
 rate of 0 while the state is Playing SHALL give 1.0, because the Apple TV app on tvOS 27.2 keeps the
@@ -314,19 +296,6 @@ app does not list the like or dislike command.
 - **WHEN** the player lists ChangePlaybackRate first disabled with no rates, then enabled with rates 1.0 and 1.5
 - **THEN** `supported_rates` is 1.0 and 1.5
 
-### Requirement: Normal playback speeds
-`playback_speeds` SHALL return the listed rates above 0 and up to 2.0, with 1.0 added, sorted,
-with rates within 0.01 counted as one. It SHALL be empty when the app lists no such rate other
-than 1.0. A caller should show them only when the playback rate command is enabled.
-
-#### Scenario: Scan rates only
-- **WHEN** the app lists the rates 4.0 and 8.0
-- **THEN** `playback_speeds()` is empty
-
-#### Scenario: Normal speeds
-- **WHEN** the app lists the rates 0.5, 1.0, 1.5 and 8.0
-- **THEN** `playback_speeds()` is 0.5, 1.0 and 1.5
-
 ### Requirement: A rate is accepted only when listed
 `listed_rate` SHALL return the listed rate closest to the given rate within 0.01, or 1.0 for a
 rate within 0.01 of 1.0 when `playback_speeds` is not empty. It SHALL return `None` when the
@@ -337,7 +306,7 @@ is not `None`.
 - **WHEN** the command is enabled with rates 0.5 and 1.5, and the caller asks for 1.25
 - **THEN** `accepts_rate(1.25)` is false
 
-### Requirement: Normal speed or scan speed
+### Requirement: Normal speed, or fast forward or rewind speed
 `is_playback_speed` SHALL be true for NaN, for a rate within 0.01 of 1.0 and for a rate in
 `playback_speeds`, and false for 0 and below. When the app lists no normal speed other
 than 1.0, rates above 0 and below 2.0 SHALL count as normal speeds.
@@ -592,3 +561,34 @@ size check SHALL count the appended field.
 #### Scenario: Too large only with the path
 - **WHEN** a command fits the given size without the path bytes and not with them
 - **THEN** the call returns the full length and writes nothing
+
+### Requirement: The state depends on the rate
+`state` SHALL be the playback state of the player, with these changes: `None` for a paused
+player whose item has no metadata; `Paused` for state Playing with a now playing info rate of 0;
+`Seeking` for state Playing at a rate that is not a normal playback speed (see
+`is_playback_speed`).
+
+#### Scenario: Playing at a fast forward speed
+- **WHEN** the player is Playing with rate 8.0 and the app lists no normal speed above 1.0
+- **THEN** `state` is `Seeking`
+
+#### Scenario: Playing with info rate 0
+- **WHEN** the player is Playing and the now playing info has rate 0
+- **THEN** `state` is `Paused`
+
+#### Scenario: Paused player without an item
+- **WHEN** the player state is Paused and the player has no item metadata
+- **THEN** `state` is `None`
+
+### Requirement: The normal playback speeds
+`playback_speeds` SHALL return the listed rates above 0 and up to 2.0, with 1.0 added, sorted,
+with rates within 0.01 counted as one. It SHALL be empty when the app lists no such rate other
+than 1.0. A caller should show them only when the playback rate command is enabled.
+
+#### Scenario: Fast forward rates only
+- **WHEN** the app lists the rates 4.0 and 8.0
+- **THEN** `playback_speeds()` is empty
+
+#### Scenario: Normal speeds
+- **WHEN** the app lists the rates 0.5, 1.0, 1.5 and 8.0
+- **THEN** `playback_speeds()` is 0.5, 1.0 and 1.5
