@@ -140,7 +140,7 @@ struct ProtocolMatch;
 /// [`Error::is_access_denied`] is true for the error.
 ///
 /// Uses Companion if `endpoints` has it, else AirPlay. Credentials from
-/// Companion pairing work for both protocols on recent tvOS versions.
+/// Companion pairing work for both protocols on the tested tvOS versions.
 /// Fails with [`Error::InvalidArgument`] if `options.timeout` is zero or
 /// `options.name` has a control character.
 pub async fn pair(endpoints: &Endpoints, options: &PairOptions) -> Result<PinPrompt, Error> {

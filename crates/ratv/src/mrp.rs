@@ -1,7 +1,7 @@
 //! Media Remote Protocol over AirPlay 2: playback, now playing, buttons and volume.
 //!
 //! The AirPlay port is the one of the `_airplay._tcp` service (usually 7000).
-//! Companion credentials work for AirPlay on recent tvOS versions.
+//! Companion credentials work for AirPlay on the tested tvOS versions.
 //! Otherwise get credentials with [`pair`].
 //!
 //! ```no_run

@@ -38,8 +38,8 @@ breaks code written against an earlier commit of the repository. "At commit
 
 - Discovery: mDNS scan over IPv4 and IPv6, scan of given addresses when
   multicast is blocked, `scan_until` to end early.
-- Pairing with the PIN that the TV shows. On recent tvOS versions,
-  credentials from Companion pairing also work for MRP.
+- Pairing with the PIN that the TV shows. On the tested tvOS
+  versions, credentials from Companion pairing also work for MRP.
 - A unicast scan waits up to 100 ms after an answer before it asks for
   missing records.
 - Discovery asks for the records of an instance name that has a dot.
