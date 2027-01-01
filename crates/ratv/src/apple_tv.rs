@@ -1793,7 +1793,7 @@ impl AppleTv {
     /// does not accept gives [`Error::NotListed`] with
     /// [`Command::ChangePlaybackRate`]. Neither is sent. A rate close to a listed
     /// rate sends the listed rate, see [`NowPlaying::listed_rate`]. To get
-    /// back to normal speed after a scan, use [`play`](Self::play). Without a
+    /// back to normal speed after fast forward or rewind, use [`play`](Self::play). Without a
     /// command list from the app, no rate is accepted.
     pub async fn set_playback_rate(&self, rate: f32) -> Result<(), Error> {
         self.paused.end();

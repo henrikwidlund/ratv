@@ -67,8 +67,8 @@ Contents:
   "subtitles". "Subtitle" has two more meanings: `NowPlaying::subtitle` is the second title line
   of the item, for example the episode title, and the subtitle languages are the languages that
   the item lists.
-- **Scan**: the mDNS scan that finds devices (`discovery::scan`). Some specs and ADR 0020 say
-  "scan speed" or "scan rates" for the speeds of fast forward and rewind.
+- **Scan**: the mDNS scan that finds devices (`discovery::scan`). ADR 0020 says "scan speed" and
+  "scan rates" for the speeds of fast forward and rewind.
 - **Fake device**: test code that acts as an Apple TV (`crates/ratv/tests/support`).
 
 ## Components

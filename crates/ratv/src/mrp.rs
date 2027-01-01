@@ -1616,7 +1616,7 @@ impl Client {
     /// does not accept gives [`Error::NotListed`] with
     /// [`Command::ChangePlaybackRate`]. Neither is sent. A rate close to a listed
     /// rate sends the listed rate, see [`NowPlaying::listed_rate`]. To get
-    /// back to normal speed after a scan, send [`Command::Play`]. Right after
+    /// back to normal speed after fast forward or rewind, send [`Command::Play`]. Right after
     /// connect, wait until [`NowPlaying::commands`] is filled. On a closed
     /// connection, fails with [`Error::Closed`].
     pub async fn set_playback_rate(&self, rate: f32) -> Result<(), Error> {
