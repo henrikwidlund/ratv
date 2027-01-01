@@ -12,7 +12,14 @@
 //! Keys: `album=<id>` (album of the songs), `seconds=<n>` (time to print states, 20 if not
 //! given), `f4=<n>`, `f5=<n>`, `f6=<n>` (values of the fields 4, 5 and 6 of the track list,
 //! whose meaning is not known; the capture has 0, 1 and 1), `ip=<0|1>` (the plist value
-//! `PQip`, 1 if not given).
+//! `PQip`, 1 if not given), `start=<n>` (start at the song with this index: sends `PQip` 0,
+//! then `PlayItemInPlaybackQueue` with the queue offset `n` and `Play`, both with `sendOptions` 0
+//! and the Music player path), `wait=<ms>` (time to wait before the first
+//! `PlayItemInPlaybackQueue` of `start`, 0 if not given), `hop=<n>` (move to the start song in
+//! steps of at most `n` songs), `retry=<n>` (send a `PlayItemInPlaybackQueue` that fails again,
+//! at most `n` times), `pause=<ms>` (time to wait before each later `PlayItemInPlaybackQueue`,
+//! 0 if not given), `again=<ms>` (time to wait before a `PlayItemInPlaybackQueue` that is sent
+//! again, the value of `pause` if not given).
 //!
 //! The ids are the numbers in `music.apple.com` links: the album id is the
 //! last part of the path, the song id is the value of `i`.
@@ -123,18 +130,22 @@ fn new_uuid() -> UuidText {
     UuidText::new(bytes)
 }
 
-/// Sends `command` to the Music app and prints the result.
+/// Sends `command` to the Music app and prints the result. Returns true if
+/// the device reports no error.
 async fn send(
     client: &Client,
     command: Command,
+    send_options: u32,
     queue: Option<Vec<u8>>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    offset: Option<i32>,
+) -> Result<bool, Box<dyn std::error::Error>> {
     let msg = SendCommandMessage {
         command: Some(command as i32),
         options: Some(CommandOptions {
             command_id: Some(new_uuid().as_str().to_owned()),
-            send_options: Some(1),
+            send_options: Some(send_options),
             system_app_playback_queue_data: queue.map(Into::into),
+            playback_queue_offset: offset,
             ..Default::default()
         }),
         player_path: Some(PlayerPath {
@@ -158,13 +169,30 @@ async fn send(
                 result.handler_return_status_datas,
                 result.command_result,
             );
+            let nested = result.command_result.and_then(|r| r.send_error);
+            Ok(result.send_error.unwrap_or(0) == 0
+                && result.handler_return_status.unwrap_or(0) == 0
+                && nested.unwrap_or(0) == 0)
         }
-        Err(err) => println!(
-            "=== {name}: {:.1} s, failed: {err}",
-            start.elapsed().as_secs_f64()
-        ),
+        Err(err) => {
+            println!(
+                "=== {name}: {:.1} s, failed: {err}",
+                start.elapsed().as_secs_f64()
+            );
+            Ok(false)
+        }
     }
-    Ok(())
+}
+
+/// The options of a start index.
+#[derive(Clone, Copy)]
+struct Start {
+    offset: i32,
+    wait: u64,
+    hop: i32,
+    retry: u64,
+    pause: u64,
+    again: u64,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -186,6 +214,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The values of the capture.
     let mut fields = [0, 1, 1];
     let mut play = true;
+    let mut first = None;
+    let mut wait = 0;
+    let mut hop = i32::MAX;
+    let mut retry = 0;
+    let mut pause = 0;
+    let mut again = None;
     for arg in args.iter().skip(3) {
         let (key, value) = arg.split_once('=').ok_or("expected key=value")?;
         let value: u64 = value.parse()?;
@@ -196,6 +230,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "f5" => fields[1] = value,
             "f6" => fields[2] = value,
             "ip" => play = value != 0,
+            "start" => first = Some(i32::try_from(value)?),
+            "wait" => wait = value,
+            "hop" => hop = i32::try_from(value)?.max(1),
+            "retry" => retry = value,
+            "pause" => pause = value,
+            "again" => again = Some(value),
             _ => return Err(format!("unknown key {key}").into()),
         }
     }
@@ -205,30 +245,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     options.timeout = ANSWER_LIMIT;
     let client = Client::connect(addr, &credentials, &options).await?;
     // Close also after a failed step.
-    let result = probe(&client, &songs, album, fields, play, seconds).await;
+    let result = probe(
+        &client,
+        &songs,
+        album,
+        fields,
+        play,
+        first.map(|offset| Start {
+            offset,
+            wait,
+            hop,
+            retry,
+            pause,
+            again: again.unwrap_or(pause),
+        }),
+        seconds,
+    )
+    .await;
     let closed = client.close().await;
     result?;
     closed?;
     Ok(())
 }
 
-/// Sends the two commands, then prints the pushed states for `seconds`.
+/// Sends the commands, then prints the pushed states for `seconds`.
 async fn probe(
     client: &Client,
     songs: &[u64],
     album: Option<u64>,
     fields: [u64; 3],
     play: bool,
+    first: Option<Start>,
     seconds: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut messages = client.messages();
-    send(client, Command::PrepareForSetQueue, None).await?;
-    send(
-        client,
-        Command::SetPlaybackQueue,
-        Some(queue_data(songs, album, fields, play)),
-    )
-    .await?;
+    let play = play && first.is_none();
+    send(client, Command::PrepareForSetQueue, 1, None, None).await?;
+    let queue = queue_data(songs, album, fields, play);
+    send(client, Command::SetPlaybackQueue, 1, Some(queue), None).await?;
+    if let Some(start) = first {
+        let mut left = start.offset;
+        let mut tries = 0;
+        let mut wait = start.wait;
+        while left > 0 {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            wait = start.pause;
+            let step = left.min(start.hop);
+            let command = Command::PlayItemInPlaybackQueue;
+            if send(client, command, 0, None, Some(step)).await? {
+                left -= step;
+            } else if tries < start.retry {
+                tries += 1;
+                wait = start.again;
+            } else {
+                break;
+            }
+        }
+        println!("=== start: {left} songs left, {tries} more tries");
+        send(client, Command::Play, 0, None, None).await?;
+    }
 
     println!("=== pushed states for {seconds} s");
     let start = tokio::time::Instant::now();
