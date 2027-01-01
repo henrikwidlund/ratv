@@ -48,7 +48,7 @@ flowchart LR
     connect --> comp["Companion<br/>buttons, apps, power,<br/>volume, text, touch, Siri"]
     connect --> ap["AirPlay 2<br/>RTSP, data stream"]
     ap --> mrp["MRP<br/>buttons, now playing, playback,<br/>queue, volume, Siri"]
-    comp -->|"state, rate, position,<br/>artwork, subtitles"| np["AppleTv::now_playing"]
+    comp -->|"state, rate, position,<br/>artwork, captions"| np["AppleTv::now_playing"]
     mrp -->|base value| np
 ```
 
@@ -179,7 +179,8 @@ The Companion task answers each request of the device with the error of a reques
 handler, as the iPhone remote does. A request without an `_x` that fits in 32 bits gets no
 answer.
 
-The answer to `_siriEndpoint` is this error too, as tvOS gives it. The table in
+The answer to `_siriEndpoint` is this error too. ratv sends it in the form that tvOS 27.3 uses
+when it answers an unknown request. The table in
 [Outbox limit](#outbox-limit) tells which of these answers skip the limit.
 
 ## Text input
@@ -550,9 +551,9 @@ The rules:
   last seek of the chain (from a `skip`, a `seek` or a chapter call while paused) builds on the
   target of that seek, if the item is the same and the reported position is at most 0.5 s
   outside the range of the chain.
-- **Fast forward and rewind.** `begin_fast_forward` and `begin_rewind` skip instead when the
-  app lists the skip, and does not list the command or is in `skip_only_apps`. `Scrubs` keeps
-  this, so the `end_*` call after a skip sends nothing.
+- **Fast forward and rewind.** `begin_fast_forward` and `begin_rewind` skip instead when both
+  of these hold: the app lists the skip, and the app either does not list the command or is in
+  `skip_only_apps`. `Scrubs` keeps this, so the `end_*` call after a skip sends nothing.
 - **Play/pause.** With `play_pause_key_when_nothing_plays`, `play_pause` presses the
   `PlayPause` key when nothing plays.
 
@@ -582,12 +583,19 @@ See [ADR 0022](adr/0022-now-playing-is-mrp-with-companion-merged.md).
 
 - With MRP and Companion, MRP gives the base value. When both protocols
   name the same item, Companion sets the state, rate and position if it
-  changed them last, and gives the artwork and whether subtitles are on.
+  changed them last, and gives the artwork and whether captions are on.
   Companion reports state changes about 0.5 s sooner.
 - After Home, MRP can still name an app, or name an older app, but no
   title. The merged value is then empty if Companion says that nothing
   plays (stopped, or no state and no title after it sent data), unless MRP
   named another app after that and that app plays.
+  - An app that MRP names after the last change of the Companion state or
+    title is shown when it plays. A change of only the Companion rate, or
+    of only the MRP state, does not count.
+  - When the handle is made while Companion is known and empty, the first
+    app that MRP names within 2 s does not count either.
+  - If the app stops playing before MRP sends its title, the value is
+    empty again.
 - With Companion only, the merged value is the Companion data.
 - The MRP task sends its first now playing value when the state that the
   device sends at connect is complete: the reply to `CLIENT_UPDATES_CONFIG`
@@ -614,9 +622,9 @@ See [ADR 0011](adr/0011-logs-use-tracing-with-session-spans.md).
 Each connection and pairing has a `session` span with `protocol`, `id` and
 `addr` (`crates/ratv/src/log.rs`). A connection or pairing on a given stream
 has no `addr`. `AppleTv::connect` and `connect_missing` have a `session`
-span with `protocol="apple tv"` and `id`. The spans of their connections are
-inside it. After `connect_missing`, protocols that stayed open keep the span
-of the earlier connect.
+span with `protocol="apple tv"` and `id`, without `addr`. The spans of
+their connections are inside it. After `connect_missing`, protocols that
+stayed open keep the span of the earlier connect.
 
 The `session` spans have level `error`, so they are on at every log level
 except `off`. A `warn` line still shows the fields of its `session` span
@@ -636,5 +644,5 @@ level `error`.
   [CONTRIBUTING.md](../CONTRIBUTING.md) has the rules and the commands.
 - The benchmarks use `criterion`. They are in the `benches` folder of `ratv-codec`, `ratv-hap`,
   `ratv-companion` and `ratv-mrp`. Run the ones of a crate with `cargo bench -p <crate>`.
-- [mrp-virtual-touch.md](mrp-virtual-touch.md) has notes and code for MRP touch. tvOS 26 and
-  tvOS 27 do not accept MRP touch, so ratv does not have it.
+- [mrp-virtual-touch.md](mrp-virtual-touch.md) has notes and code for MRP touch. tvOS
+  26.6.1, 27.2.1 and 27.3 did not accept MRP touch, so ratv does not have it.

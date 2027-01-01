@@ -8,6 +8,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 First release, version 0.1.0.
 
+No version was released before this one. **BREAKING** marks a change that
+breaks code written against an earlier commit of the repository. "At commit
+`3be1bcb`" names the state of the repository on 2026-12-24.
+
 ### Added
 
 **Overview**

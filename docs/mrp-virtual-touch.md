@@ -1,6 +1,6 @@
 # MRP virtual touch (not supported)
 
-tvOS 26 and tvOS 27 do not accept MRP touch, so ratv does not have it. Companion touch (`_hidT`) works, and `AppleTv::swipe` uses it.
+tvOS 26.6.1, 27.2.1 and 27.3 did not accept MRP touch, so ratv does not have it. Companion touch (`_hidT`) works, and `AppleTv::swipe` uses it.
 This file has the MRP touch code, so it can be tested on newer tvOS versions.
 
 ## Results on Apple TV 4K, tvOS 26.6.1
@@ -18,6 +18,10 @@ This file has the MRP touch code, so it can be tested on newer tvOS versions.
 
 Same as tvOS 26.6.1: `error_code: Some(1)` for all descriptors above, and touch events
 without registration do nothing.
+
+## Results on Apple TV 4K (AppleTV18,1), tvOS 27.3
+
+MRP touch did not work in a retest. The answers of the TV were not written down.
 
 ## How to test again
 
@@ -86,8 +90,9 @@ Also needs: `TouchPhase` added to `pub use ratv_mrp::{...}` and `touch` added to
 `use crate::{...}` in this file. `crates/ratv/src/touch.rs` uses `TouchPhase` of
 `ratv-companion`, so MRP touch needs the `companion` feature too: keep the gate of `mod touch`
 and gate the MRP `swipe` with `cfg(feature = "companion")`. The MRP client also needs a
-`lift_touch(x, y)` function that queues an `Ended` event at the point without a wait; it is not
-in this file.
+`lift_touch(x, y)` function that queues an `Ended` event at the point without a wait. Its code is
+not in this file: write it like `lift_touch` of the Companion client
+(`crates/ratv/src/companion/client.rs`).
 
 ```rust
 /// Size of the virtual touch area.

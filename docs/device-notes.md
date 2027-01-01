@@ -12,7 +12,21 @@ over AirPlay 2. HDMI-CEC lets the Apple TV control a TV or receiver over the HDM
 - [Tested](#tested)
 - [Not tested](#not-tested)
 - [Notes about the Apple TV](#notes-about-the-apple-tv)
+  - [Captions](#captions)
+  - [Now playing after Home with a paused item](#now-playing-after-home-with-a-paused-item)
+  - [Power](#power)
+  - [Siri](#siri)
+  - [Keys](#keys)
+  - [MRP touch](#mrp-touch)
+  - [Volume and mute](#volume-and-mute)
+  - [Apps and accounts](#apps-and-accounts)
+  - [Text input](#text-input)
 - [Notes about apps](#notes-about-apps)
+  - [Fast forward and rewind](#fast-forward-and-rewind)
+  - [Skip while paused](#skip-while-paused)
+  - [Play/pause while nothing plays](#playpause-while-nothing-plays)
+  - [Playback speed](#playback-speed)
+  - [Shuffle and repeat](#shuffle-and-repeat)
 
 ## Tested
 
@@ -77,9 +91,11 @@ receiver:
 - `AppleTv::open_url`.
 - `mrp::Client::set_output_volume`.
 - `AppleTv::set_rating`: no app on the test devices sent a rating range.
-- `toggle_captions` on a device with a source version before "600.20": it gets the Companion
-  media control command with number 13, as from the iPhone remote. No test device has such a
-  version. tvOS 27.3 answers command 13 and does nothing.
+- `toggle_captions` on a device with a source version before "600.20". The source version is
+  the value `_sv` that the TV gives in its answer to `_systemInfo` at connect, and "600.20" is
+  the first one with the request `ToggleCaptions`. An older device gets the Companion media
+  control command with number 13, as from the iPhone remote. No test device has such a version.
+  tvOS 27.3 answers command 13 and does nothing.
 - `volume` and `set_volume` over Companion: in the status form they were tested only by a read of
   the value after a set. The output was a receiver with relative volume only, where the sound
   volume does not change in either form. The forms are in
@@ -156,6 +172,12 @@ Seen on tvOS 27.3, build 24K330.
   advertisement before a show. The TV sends no now playing data then, so the call does not
   resume playback.
 
+### MRP touch
+
+- tvOS 26.6.1, 27.2.1 and 27.3 did not accept MRP touch, so ratv does not have it. Touch uses
+  Companion. The results and the code to test again are in
+  [mrp-virtual-touch.md](mrp-virtual-touch.md).
+
 ### Volume and mute
 
 - `set_muted` can return `Ok` and not mute. This was seen on tvOS 27.3 with a receiver that the
@@ -192,23 +214,39 @@ command list arrives, at most until `ClientOptions::state_wait` after the connec
 controls, use `NowPlaying::can_next_chapter` and `can_previous_chapter`: the calls also seek to a
 chapter start when the app does not list the command.
 
-- Fast forward and rewind: for apps in `ClientOptions::skip_only_apps`, `AppleTv` skips forward
+### Fast forward and rewind
+
+- For apps in `ClientOptions::skip_only_apps`, `AppleTv` skips forward
   and back when the app lists skip. The reason: Disney+ lists fast forward and rewind, but does
   not stop when asked. It continues, or goes back to the start position. HBO Max and Netflix do
-  not list them. Skip works in all three.
-- Skip while paused: `AppleTv::skip` seeks while paused, except for apps in `skip_only_apps`.
+  not list them. Skip works in all three. This was seen on tvOS 26.6.1 and
+  27.2.1.
+
+### Skip while paused
+
+- `AppleTv::skip` seeks while paused, except for apps in `skip_only_apps`.
   The reason: the Apple TV app drops skips after a pause. `ClientOptions::seek_skips_while_paused`
   turns this off. The app can start playback after a skip or seek while paused.
-- Play/pause while nothing plays: the MRP command does not go to the app on the screen. It can
+
+### Play/pause while nothing plays
+
+- The MRP command does not go to the app on the screen. It can
   start a song of the Music app behind another app, or do nothing. With
   `ClientOptions::play_pause_key_when_nothing_plays` (off by default), `AppleTv::play_pause`
   presses the `PlayPause` key then, which goes to the app on the screen. On the Home Screen,
   while no app holds an item, the key does nothing.
-- Playback speed: `set_playback_rate` sends only rates that the app lists. It also sends 1.0 when
+
+### Playback speed
+
+- `set_playback_rate` sends only rates that the app lists. It also sends 1.0 when
   the app lists another normal speed. `NowPlaying::accepts_rate` checks this. Other rates fail
   with `Error::NotListed`. The reason: some apps list `ChangePlaybackRate` without any rates, or
-  with scan rates only. Apple Podcasts then skips to the next episode, and the Apple TV app
-  changes its scan speed. Show speeds from `NowPlaying::playback_speeds`, and only when it is not
-  empty and `NowPlaying::supports` is true for `ChangePlaybackRate`.
-- Shuffle and repeat: `AppleTv` fails with `Error::NotListed` when the app sends a command list
+  with fast forward and rewind rates only. Apple Podcasts then skips to the next episode, and the
+  Apple TV app changes its fast forward speed. The Apple TV app was seen on tvOS 26.6.1 and
+  27.2.1. Show speeds from `NowPlaying::playback_speeds`, and only when it is not empty and
+  `NowPlaying::supports` is true for `ChangePlaybackRate`.
+
+### Shuffle and repeat
+
+- `AppleTv` fails with `Error::NotListed` when the app sends a command list
   without the command. Without a command list, they are sent.

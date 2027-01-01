@@ -5,6 +5,22 @@ are welcome.
 
 Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
+## Where to find what
+
+- [README](crates/ratv/README.md): how to use the library.
+- [AGENTS.md](AGENTS.md): the rules for a change, for coding agents and for people.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the crates, tasks and connections work.
+- [docs/device-notes.md](docs/device-notes.md): what was tested on real devices, and how tvOS and
+  apps behave.
+- [docs/protocol-notes.md](docs/protocol-notes.md): details of the messages that ratv sends.
+- [docs/mrp-virtual-touch.md](docs/mrp-virtual-touch.md): MRP touch, which ratv does not have,
+  with the code to test it again.
+- [docs/workflow.md](docs/workflow.md): how a change is planned as an OpenSpec change, and when
+  to write an ADR.
+- [docs/adr/README.md](docs/adr/README.md): the decisions (ADRs) and their reasons.
+- [openspec/README.md](openspec/README.md): the specs of the library and the open changes.
+- [CHANGELOG.md](CHANGELOG.md): the changes of each release.
+
 ## What is merged
 
 Maintainers merge changes that improve the project.
@@ -40,8 +56,9 @@ Please do not:
 - Don't make PRs for style changes only.
 - Don't send big PRs without warning. Open an issue first, so we can agree on a direction before
   you spend a lot of time.
-- Don't commit code that you did not write. If you find code that fits this project, open an issue
-  and discuss it first.
+- Don't commit code that you copied from another project or from another person. If you find
+  code that fits this project, open an issue and discuss it first. Code that you wrote with an
+  AI tool is allowed ([Suggested Workflow](#suggested-workflow), step 8).
 - Don't change license files or headers. If you see a problem with them, open an issue.
 - Don't add new features without an issue and a discussion first.
 

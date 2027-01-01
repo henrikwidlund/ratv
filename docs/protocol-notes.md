@@ -32,8 +32,8 @@ Over Companion, ratv sends what the iPhone remote sends:
   of `Siri` release the key and stop the session.
 - `start_siri` does not wait for the answer to the session start.
 - When the TV stops listening, it sends a request that the iPhone remote does not handle. ratv
-  answers it with the error of a request without a handler, as tvOS gives it, and the session
-  continues.
+  answers it with the error of a request without a handler, in the form that tvOS 27.3 uses
+  when it answers an unknown request. The session continues.
 - When Companion reported that the TV is asleep, `start_siri` only clicks, presses and releases
   the Siri key, and fails with `Error::SiriAsleep`.
 

@@ -20,6 +20,7 @@ Contents:
 
 - [Install](#install)
 - [Usage](#usage)
+  - [Quick start](#quick-start)
   - [Pair](#pair)
   - [Connect](#connect)
   - [AirPlay password](#airplay-password)
@@ -71,14 +72,37 @@ Check [Apple TV setup](#apple-tv-setup) before you pair.
 remote. MRP is the Media Remote Protocol; it runs over AirPlay 2. See
 [Protocols](#protocols) for what each one does.
 
+### Quick start
+
+To try the library, run the examples in a clone of the repository:
+
+```sh
+git clone https://github.com/henrikwidlund/ratv
+cd ratv
+cargo run --example scan                                                 # list devices with their addresses
+cargo run --example companion -- 192.0.2.20:49153 pair tv.credentials    # the TV shows a PIN: type it
+cargo run --example remote -- tv.credentials play                        # send a command
+```
+
+The address for `pair` is the `Companion` line of the TV in the `scan`
+output.
+
+In your own code, the steps are:
+
+1. Find the TV with `scan` and make `Endpoints` from the device, see
+   [Connect](#connect).
+2. Pair one time and save the credentials, see [Pair](#pair).
+3. Connect with `AppleTv::connect` and the saved credentials, see
+   [Connect](#connect).
+
 ### Pair
 
 Pair one time with the PIN that the TV shows. Save the credentials.
 `pair` uses Companion when `endpoints` has a Companion address, else
 AirPlay. Credentials from Companion pairing
-work for Companion and MRP on recent tvOS versions. They contain a secret
-key, so make sure that only the owner can read the file. Get `endpoints`
-from `scan`, as in [Connect](#connect).
+work for Companion and MRP on the tested tvOS versions. They contain a
+secret key, so make sure that only the owner can read the file. Get
+`endpoints` from `scan`, as in [Connect](#connect).
 
 ```rust
 use std::io::Write;
@@ -96,8 +120,14 @@ async fn pair(endpoints: &Endpoints) -> Result<(), Box<dyn std::error::Error>> {
     let mut file = options.open("tv.credentials")?;
     let result = async {
         let prompt = ratv::pair(endpoints, &PairOptions::default()).await?;
-        // `ratv::is_valid_pin` checks a PIN first: `finish` ends the prompt.
-        let credentials = prompt.finish("1234").await?;
+        // The TV shows the PIN now. Ask the user for it.
+        let mut pin = String::new();
+        std::io::stdin().read_line(&mut pin)?;
+        // A prompt can take one PIN only. Check the PIN before `finish`.
+        if !ratv::is_valid_pin(pin.trim()) {
+            return Err("not a PIN".into());
+        }
+        let credentials = prompt.finish(pin.trim()).await?;
         file.write_all(credentials.to_secret_string().expose_secret().as_bytes())?;
         Ok(())
     }
@@ -373,15 +403,8 @@ one of these happens:
 - Companion reports an item that is not stopped, for example while the app
   starts.
 
-More rules for the empty value:
-
-- An app that MRP names after the last change of the Companion state or
-  title is shown when it plays. A change of only the Companion rate, or of
-  only the MRP state, does not count.
-- When the handle is made while Companion is known and empty, the first
-  app that MRP names within 2 s does not count either.
-- If the app stops playing before MRP sends its title, the value is empty
-  again.
+[`docs/ARCHITECTURE.md`](https://github.com/henrikwidlund/ratv/blob/main/docs/ARCHITECTURE.md#now-playing)
+has more rules for the empty value.
 
 `AppleTv::now_playing_known` is true when the value holds data from the
 TV. Then an empty value means that nothing plays.
@@ -594,6 +617,9 @@ Details of the messages that ratv sends: the
 
 ## Examples
 
+Run the examples in a clone of the repository. The address for `pair` is
+from the `scan` output, see [Quick start](#quick-start).
+
 ```sh
 cargo run --example scan                                                 # list devices
 cargo run --example companion -- 192.0.2.20:49153 pair tv.credentials    # pair, save credentials
@@ -631,16 +657,10 @@ RUST_LOG=ratv=debug cargo run --example remote -- tv.credentials play
 ```
 
 Each connection and pairing has a `session` span with `protocol`, `id` and,
-when there is one, `addr`. `AppleTv::connect` and `connect_missing` add a
-parent `session` span with `protocol="apple tv"` and no `addr`. The spans
-have level `error`, so they are on at every log level except `off`. Their
-target is `ratv::log`.
-A filter for only one module, for example `ratv::mrp=debug`, turns the
-spans off, so use a filter for `ratv`. With the `log` feature of `tracing`
-and no `tracing` subscriber, each new span is a `log` record at level
-`error`. With span events on, for example `FmtSpan::NEW`, these events have
-level `ERROR`. See
-[`docs/ARCHITECTURE.md`](https://github.com/henrikwidlund/ratv/blob/main/docs/ARCHITECTURE.md#log-spans).
+when there is one, `addr`. A filter for only one module, for example
+`ratv::mrp=debug`, turns the spans off, so use a filter for `ratv`.
+[`docs/ARCHITECTURE.md`](https://github.com/henrikwidlund/ratv/blob/main/docs/ARCHITECTURE.md#log-spans)
+has the level and the target of the spans.
 
 ## Tested devices and known limits
 
