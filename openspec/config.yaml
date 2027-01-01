@@ -114,7 +114,7 @@ rules:
     - Include the rustdoc for new public items, the test with a real Apple TV when one is
       needed, and the `CHANGELOG.md` entry as explicit checkboxes. Also include each other
       doc that the change touches, for example `crates/ratv/README.md`, `docs/device-notes.md`,
-      `docs/protocol-notes.md` and `docs/ARCHITECTURE.md`.
+      `docs/protocol-notes.md`, `docs/mrp-virtual-touch.md` and `docs/ARCHITECTURE.md`.
 
 operations:
   apply:

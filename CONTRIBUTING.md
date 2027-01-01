@@ -5,6 +5,27 @@ are welcome.
 
 Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
+Contents:
+
+- [Where to find what](#where-to-find-what): which doc holds what
+- [What is merged](#what-is-merged): which changes the maintainers take
+- [DOs and DON'Ts](#dos-and-donts): the short rules
+- [Breaking Changes](#breaking-changes): what a breaking change needs
+- [Suggested Workflow](#suggested-workflow): the steps from issue to merge
+- [Tests](#tests): the rules for waits and fake devices in tests
+- [Fuzzing](#fuzzing): what a change to a parser needs
+- [Setup](#setup): the comment format tool, the commit hook and the code generator
+- [Checks before a pull request](#checks-before-a-pull-request): the commands that CI runs
+- [Testing with real devices](#testing-with-real-devices): when and how to test with an Apple TV
+- [Updating dependencies](#updating-dependencies): how to update the lock files
+- [Commit Messages](#commit-messages): the form of a commit message
+- [PR - CI Process](#pr---ci-process): what CI does for a pull request
+- [PR Feedback](#pr-feedback): how reviews work
+- [Release](#release): the release steps, for maintainers
+  - [Setup for the first release](#setup-for-the-first-release)
+  - [Steps for each release](#steps-for-each-release)
+- [Copyright notice](#copyright-notice): where this file comes from
+
 ## Where to find what
 
 - [README](crates/ratv/README.md): how to use the library.
@@ -35,19 +56,18 @@ Contributions must also follow the other rules in this document.
 Please do:
 
 - Follow the style of the file you change, even if it differs from the general guidelines.
-- Run `tools/fmt-comments.sh` and `cargo clippy` before you push. The script needs a fixed nightly
-  toolchain with rustfmt; [Checks before a pull request](#checks-before-a-pull-request) has the
-  install command. A hook in `.githooks` runs the script before each commit; turn it on with
-  `git config core.hooksPath .githooks`.
+- Run `tools/fmt-comments.sh` and `cargo clippy` before you push. [Setup](#setup) has the
+  toolchain that the script needs, and the hook that runs it before each commit.
 - Use `tcp::connect`, `tcp::write_all` and `tcp::close_gracefully` (`crates/ratv/src/tcp.rs`) for
   TCP connections. `clippy.toml` blocks the direct connect, write, flush and shutdown calls.
 - Keep discussions focused. For a new topic, open a new issue.
 - Add a `CHANGELOG.md` entry for each change that users notice, in the same commit.
 - Update the docs in the same commit when a change makes them wrong or adds something that
   belongs in them: rustdoc, `crates/ratv/README.md`, the READMEs of the other crates,
-  `docs/ARCHITECTURE.md`, `docs/device-notes.md`, `docs/protocol-notes.md` and each other doc
-  that the change makes wrong (for example `CONTRIBUTING.md` when a check changes). ADRs and
-  `openspec/specs/` have their own rules ([docs/workflow.md](docs/workflow.md)).
+  `docs/ARCHITECTURE.md`, `docs/device-notes.md`, `docs/protocol-notes.md`,
+  `docs/mrp-virtual-touch.md` and each other doc that the change makes wrong (for example
+  `CONTRIBUTING.md` when a check changes). ADRs and `openspec/specs/` have their own rules
+  ([docs/workflow.md](docs/workflow.md)).
   [ADR 0051](docs/adr/0051-the-readme-is-for-users-device-and-protocol-notes-have-their-own-files.md)
   says what the README, the notes files and `docs/ARCHITECTURE.md` hold.
 
@@ -155,16 +175,27 @@ A new fuzz target, or a new check in a target, needs a proof that the weekly run
 4. If the runs do not pass this check, change the target and make 5 new runs.
 5. Remove the panic before the commit.
 
+## Setup
+
+- Comments wrap at 100 columns. Stable rustfmt cannot do this, so `tools/fmt-comments.sh` formats
+  the code and wraps the comments with nightly rustfmt of a fixed date. CI checks it. Install the
+  toolchain with:
+    ```
+    rustup toolchain install "$(tools/fmt-comments.sh --toolchain)" --profile minimal --component rustfmt
+    ```
+- A hook in `.githooks` runs the check before each commit. Turn it on with
+  `git config core.hooksPath .githooks`.
+- After a change of a `.proto` file, run `cargo run -p proto-gen` in the repository root. It
+  creates `generated.rs` and `payloads.rs` in `crates/ratv-mrp/src` from the `.proto` files.
+- The fuzz targets are in [`fuzz`](fuzz). [Fuzzing](#fuzzing) has the commands.
+
 ## Checks before a pull request
 
 Run the checks that CI runs. All checks must pass.
 
 What you need first:
 
-- `tools/fmt-comments.sh` needs a nightly toolchain with a fixed date. Install it with:
-    ```
-    rustup toolchain install "$(tools/fmt-comments.sh --toolchain)" --profile minimal --component rustfmt
-    ```
+- The toolchain for `tools/fmt-comments.sh`, see [Setup](#setup).
 - `cargo deny` and `cargo audit` need `cargo-deny` and `cargo-audit`. CI runs the four
   `cargo deny` and `cargo audit` commands of the list below in the workflow
   `.github/workflows/audit.yml`, not on every pull request: on a pull request or a push to `main`

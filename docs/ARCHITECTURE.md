@@ -9,6 +9,68 @@ are in [protocol-notes.md](protocol-notes.md)
 The diagrams show the main paths only. The code is the reference. The reasons for the decisions
 are in the [ADRs](adr/README.md).
 
+Contents:
+
+- [Terms](#terms): the words that this document, the ADRs and the specs use
+- [Components](#components): the crates and how a caller uses them
+- [Module map](#module-map): which file holds what
+- [Tasks](#tasks): which background tasks run
+- [Outbox and requests](#outbox-and-requests): how a call sends a message and gets its answer
+  - [Outbox limit](#outbox-limit)
+  - [Requests that fail](#requests-that-fail)
+  - [Requests of the device](#requests-of-the-device)
+- [Channels](#channels): how device data reaches the callers
+- [Connection](#connection): how a connection is opened, kept and closed
+  - [Connect](#connect)
+  - [No answer](#no-answer)
+  - [Close](#close)
+- [TCP](#tcp): how TCP connects, writes and closes with time limits
+- [Limits](#limits): the bounds of each queue, buffer and frame
+- [Pairing](#pairing): how pairing runs
+- [Text input](#text-input): how the text of the focused text field is kept
+- [Playback](#playback): the rules that `AppleTv` adds for apps
+- [Siri](#siri): how a Siri hold runs on each protocol
+- [Now playing](#now-playing): how the MRP and Companion values are merged
+- [Log spans](#log-spans): which spans the logs have
+- [Tests and tools](#tests-and-tools): where the tests, fuzz targets and benchmarks are
+
+## Terms
+
+- **Apple TV, the device, the TV**: the Apple TV that the library controls. The three names mean
+  the same.
+- **Companion**: the protocol of the iPhone remote.
+- **MRP**: the Media Remote Protocol. It runs over AirPlay 2.
+- **HAP**: the HomeKit Accessory Protocol. Pairing and the encryption of the connections use it
+  (`ratv-hap`).
+- **The iPhone remote**: the remote for the Apple TV that is part of iOS. Over Companion, ratv
+  sends what the iPhone remote sends
+  ([ADR 0045](adr/0045-the-companion-connection-follows-the-iphone-remote.md)).
+- **`mediaremoted`**: the daemon of iOS that is the MRP client. Over MRP, ratv sends what
+  `mediaremoted` sends ([ADR 0046](adr/0046-mrp-follows-the-ios-mediaremoted.md)).
+- **The clients**: `companion::Client` (`crates/ratv/src/companion/client.rs`) and `mrp::Client`
+  (`crates/ratv/src/mrp.rs`). Each one holds the connection of its protocol. "A client" is one of
+  the two.
+- **Handle**: an `AppleTv` value (`crates/ratv/src/apple_tv.rs`). It holds the clients and picks
+  the protocol for each call. Clones of a handle share the connections.
+- **Task**: a tokio task that runs in the background, see [Tasks](#tasks).
+- **Outbox**: the buffer of a client for encoded messages that are not sent yet, see
+  [Outbox and requests](#outbox-and-requests).
+- **`KeyHold` and `ButtonHold`**: a key that is held down. `KeyHold` is the value from
+  `AppleTv::key_down` (`crates/ratv/src/apple_tv.rs`). `ButtonHold` is the same for one client:
+  `companion::ButtonHold` and `mrp::ButtonHold`. The key is released when `release` is called or
+  the value is dropped.
+- **Now playing**: the value that tells what plays, `NowPlaying`. The **merged value** is the one
+  from `AppleTv::now_playing`, which combines MRP and Companion.
+- **After Home**: after a press of the Home key, which shows the Home Screen.
+- **Captions and subtitles**: "captions on or off" is the flag `captions_enabled` that Companion
+  reports: text for the spoken words shows on the screen. Some specs and comments call this flag
+  "subtitles". "Subtitle" has two more meanings: `NowPlaying::subtitle` is the second title line
+  of the item, for example the episode title, and the subtitle languages are the languages that
+  the item lists.
+- **Scan**: the mDNS scan that finds devices (`discovery::scan`). Some specs and ADR 0020 say
+  "scan speed" or "scan rates" for the speeds of fast forward and rewind.
+- **Fake device**: test code that acts as an Apple TV (`crates/ratv/tests/support`).
+
 ## Components
 
 Dependencies between the crates (an arrow means "uses"):
@@ -38,7 +100,7 @@ always used. See [ADR 0003](adr/0003-one-crate-per-protocol-layer.md).
 The protocol crates do no I/O. They take bytes and return bytes. The `ratv`
 crate runs them with tokio. See [ADR 0002](adr/0002-protocol-crates-are-sans-io.md).
 
-How a client uses them. Pairing runs one time. Keep the `Credentials` for
+How a caller uses them. Pairing runs one time. Keep the `Credentials` for
 later connections.
 
 ```mermaid
@@ -56,14 +118,6 @@ flowchart LR
 call that the other protocol also supports uses the other one. The table is
 in the [README](../crates/ratv/README.md). See
 [ADR 0014](adr/0014-apple-tv-picks-the-protocol-per-call.md).
-
-Two names are used in several places in this document:
-
-- The **iPhone remote** is the remote for the Apple TV that is part of iOS. Over Companion, ratv
-  sends what the iPhone remote sends
-  ([ADR 0045](adr/0045-the-companion-connection-follows-the-iphone-remote.md)).
-- `mediaremoted` is the daemon of iOS that is the MRP client. Over MRP, ratv sends what
-  `mediaremoted` sends ([ADR 0046](adr/0046-mrp-follows-the-ios-mediaremoted.md)).
 
 ## Module map
 
@@ -182,35 +236,6 @@ answer.
 The answer to `_siriEndpoint` is this error too. ratv sends it in the form that tvOS 27.3 uses
 when it answers an unknown request. The table in
 [Outbox limit](#outbox-limit) tells which of these answers skip the limit.
-
-## Text input
-
-A Companion connection has one text session.
-
-- The connect sends `_tiStart` one time.
-- A text call sends `_tiStart` only while the session is not started (no answer in time, or an
-  error answer).
-- No text call sends `_tiStop`.
-- At most one `_tiStart` waits. The task reads its answer, and each text call that waits for it
-  gets the same result, at most after `timeout`.
-
-A Companion client keeps the state of the focused text field. The state is one of:
-
-- no field
-- one field: the text before and after the cursor, the title, the secure flag and the session
-  UUID
-- not readable
-
-How the state is used:
-
-- The task sets the state from the `_tiStart` answer and from the `_tiStarted`, `_tiStopped`
-  and `_tiC` events of the device.
-- `text` and `text_field` read it and send no request.
-- A text change sends one `_tiC` event and applies the same change to the kept state, in one
-  step under the lock of the text state, so text calls can run at the same time.
-- The kept text is at most one sent Companion message (`MAX_MESSAGE_LEN`, about 16 MiB).
-- The state is dropped when the connection closes.
-- Lock order: the text state, then the outbox.
 
 ## Channels
 
@@ -518,6 +543,35 @@ and counts. The time limits are in [Connection](#connection) and [TCP](#tcp).
 
 `PinPrompt::finish` takes the PIN that the device shows. A device that requires an AirPlay
 password shows no PIN: `PinPrompt::finish_with_password` then uses the password as the secret.
+
+## Text input
+
+A Companion connection has one text session.
+
+- The connect sends `_tiStart` one time.
+- A text call sends `_tiStart` only while the session is not started (no answer in time, or an
+  error answer).
+- No text call sends `_tiStop`.
+- At most one `_tiStart` waits. The task reads its answer, and each text call that waits for it
+  gets the same result, at most after `timeout`.
+
+A Companion client keeps the state of the focused text field. The state is one of:
+
+- no field
+- one field: the text before and after the cursor, the title, the secure flag and the session
+  UUID
+- not readable
+
+How the state is used:
+
+- The task sets the state from the `_tiStart` answer and from the `_tiStarted`, `_tiStopped`
+  and `_tiC` events of the device.
+- `text` and `text_field` read it and send no request.
+- A text change sends one `_tiC` event and applies the same change to the kept state, in one
+  step under the lock of the text state, so text calls can run at the same time.
+- The kept text is at most one sent Companion message (`MAX_MESSAGE_LEN`, about 16 MiB).
+- The state is dropped when the connection closes.
+- Lock order: the text state, then the outbox.
 
 ## Playback
 

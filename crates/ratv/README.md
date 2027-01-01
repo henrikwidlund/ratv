@@ -748,26 +748,7 @@ The iPhone remote can also do these over Companion. ratv does not do them:
 ## Development
 
 [CONTRIBUTING.md](https://github.com/henrikwidlund/ratv/blob/main/CONTRIBUTING.md)
-has the full list of checks that CI runs, with the checks for each feature
-setup.
-
-Comments wrap at 100 columns. Stable rustfmt cannot do this, so
-`tools/fmt-comments.sh` formats the code and wraps the comments with nightly
-rustfmt of a fixed date. CI checks it. The pre-commit hook in `.githooks`
-checks it before each commit, once it is turned on with
-`git config core.hooksPath .githooks`. Install the toolchain with:
-
-```sh
-rustup toolchain install "$(tools/fmt-comments.sh --toolchain)" --profile minimal --component rustfmt
-```
-
-Fuzz targets:
-[`fuzz`](https://github.com/henrikwidlund/ratv/tree/main/fuzz), for example
-`cargo +nightly fuzz run opack`.
-
-Run `cargo run -p proto-gen` in the repository root. It creates
-`generated.rs` and `payloads.rs` in `crates/ratv-mrp/src` from the `.proto`
-files.
+has the setup, the rules and the checks for a change to the library.
 
 ## Links
 

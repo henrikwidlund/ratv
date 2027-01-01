@@ -5,8 +5,9 @@ change is first written down as a _change_, and agents and humans then build wha
 The durable decisions made during the work are recorded as
 [Architecture Decision Records (ADRs)](adr/README.md).
 This page shows the main flow; the details are in [openspec/README.md](../openspec/README.md)
-and the forked workflow schema at `openspec/schemas/spec-driven-with-adr/`. The decision to adopt
-it is [ADR 0001](adr/0001-adopt-openspec.md).
+and the project's own copy of the workflow schema at
+`openspec/schemas/spec-driven-with-adr/`. The decision to adopt it is
+[ADR 0001](adr/0001-adopt-openspec.md).
 
 ## The flow
 
@@ -17,10 +18,14 @@ flowchart TD
     SMALL -->|"No"| PROP["Propose a change (/openspec-propose)"]
     PROP --> ART["Fill artifacts<br/>proposal → specs → design → adr → tasks"]
     ART --> IMPL["Apply in phases<br/>all CI checks pass"]
-    IMPL --> ARCH["Archive after the merge (/openspec-archive-change)<br/>deltas merge into openspec/specs/"]
+    IMPL --> MERGE["Pull request<br/>review, then merge to main"]
+    MERGE --> ARCH["Archive after the merge (/openspec-archive-change)<br/>deltas merge into openspec/specs/"]
     ART -. "durable decisions" .-> ADR["Record as ADRs<br/>docs/adr/NNNN"]
     IMPL -. "durable decisions" .-> ADR
 ```
+
+The `/openspec-...` names are skills of a coding agent, see [Tooling](#tooling). Without an
+agent, use the CLI commands in [openspec/README.md](../openspec/README.md#working-on-it).
 
 ## What is a change
 

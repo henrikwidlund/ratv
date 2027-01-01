@@ -1,5 +1,7 @@
 # OpenSpec
 
+New here? Start with [docs/workflow.md](../docs/workflow.md).
+
 This project plans non-trivial work with [OpenSpec](https://openspec.dev), a small workflow for
 spec-driven development with AI coding tools: agree on _what_ and _why_ before you write code.
 Project and docs: <https://openspec.dev> · <https://github.com/Fission-AI/OpenSpec>.
@@ -9,15 +11,92 @@ Project and docs: <https://openspec.dev> · <https://github.com/Fission-AI/OpenS
 - **`changes/`** — open change proposals, each a folder of artifacts
   (`proposal → specs → design → adr → tasks`). A completed change is archived into
   `changes/archive/` after the merge to `main`, not in the pull request that implements it.
-- **`specs/`** — the living capability specs of the library, which define its behavior; archiving
-  a change merges its spec deltas in.
-- **`schemas/spec-driven-with-adr/`** — the project's forked workflow schema (from
+- **`specs/`** — the living capability specs: the main record of what the library does.
+  Archiving a change merges its spec deltas in. [The specs](#the-specs) lists them.
+- **`schemas/spec-driven-with-adr/`** — the project's own copy of the workflow schema (from
   [intent-driven-dev/openspec-schemas](https://github.com/intent-driven-dev/openspec-schemas)).
-  Durable Architecture Decision Records live at [`docs/adr/`](../docs/adr/README.md) (immutable;
-  supersede, never edit).
+  Its [README.md](schemas/spec-driven-with-adr/README.md) is the README of the upstream schema.
 - **`config.yaml`** — project context and per-artifact rules (public API, bounds, failure modes,
   fuzzing, device tests, verification), injected into every artifact so authors (human or agent)
   share the same conventions.
+
+Outside this folder:
+
+- **[`docs/adr/`](../docs/adr/README.md)** — the durable Architecture Decision Records (ADRs).
+  An ADR is immutable: supersede it, never edit it.
+
+## The specs
+
+`specs/` has one folder per capability, 21 in all. Each `spec.md` starts with a `## Purpose` and
+then lists the requirements with their scenarios. The terms that the specs use are explained in
+[docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#terms). When a change that adds a capability is
+archived, add its row to the tables here and update the count.
+
+### The handle, errors and logs
+
+| Spec | What it covers |
+| --- | --- |
+| [apple-tv-handle](specs/apple-tv-handle/spec.md) | One handle that connects Companion and MRP, picks the protocol for each call and adds a missing protocol later |
+| [error-model](specs/error-model/spec.md) | Typed errors and the checks that tell a caller what to do next |
+| [logging-and-privacy](specs/logging-and-privacy/spec.md) | What the library logs, at which level and in which span, and what it keeps out of logs and `Debug` output |
+
+### Find, pair and connect
+
+| Spec | What it covers |
+| --- | --- |
+| [device-discovery](specs/device-discovery/spec.md) | Finds Apple TV devices with mDNS, also when multicast is blocked and over IPv6 |
+| [hap-pairing](specs/hap-pairing/spec.md) | Pairing with the PIN, the credentials, the check of each connection and the frame encryption |
+| [connection-lifecycle](specs/connection-lifecycle/spec.md) | The rules that both clients share for connect, time limits, the outbox, close and drop |
+| [companion-connection](specs/companion-connection/spec.md) | The Companion connection: frames, encryption, the connect steps, the session and the event stream |
+| [mrp-connection](specs/mrp-connection/spec.md) | The MRP connection over AirPlay 2: the control, event and data connections, keep-alive, requests and the message stream |
+| [wire-codecs](specs/wire-codecs/spec.md) | The wire formats TLV8, OPACK and binary property lists, with bounds for data from a device |
+
+### Control
+
+| Spec | What it covers |
+| --- | --- |
+| [keys-and-touch](specs/keys-and-touch/spec.md) | Remote control keys and touch input, and the release of each pressed key and each touch |
+| [device-services](specs/device-services/spec.md) | The Companion services: power, apps, user accounts and text input, and the flags of the current app and screen |
+| [playback-control](specs/playback-control/spec.md) | Playback calls that follow the commands that the app says it supports |
+| [volume-and-outputs](specs/volume-and-outputs/spec.md) | Volume, mute and the AirPlay output devices |
+| [siri-voice-input](specs/siri-voice-input/spec.md) | Hold Siri, send recorded voice and release it |
+
+### Now playing
+
+| Spec | What it covers |
+| --- | --- |
+| [mrp-now-playing](specs/mrp-now-playing/spec.md) | The now playing value from MRP: item, state, rate, position, languages, chapters, play queue and commands |
+| [companion-now-playing](specs/companion-now-playing/spec.md) | The now playing value from Companion: faster than MRP, with less data |
+| [merged-now-playing](specs/merged-now-playing/spec.md) | The one value of `AppleTv` that combines MRP and Companion, and the empty value when nothing plays |
+| [artwork](specs/artwork/spec.md) | The image of the item that plays, over MRP, as a sized URL, or from Companion |
+
+### Build, checks and releases
+
+| Spec | What it covers |
+| --- | --- |
+| [build-features-and-platforms](specs/build-features-and-platforms/spec.md) | The cargo features, the protocol crates, the supported platforms and Rust versions, and the build profiles |
+| [quality-gates](specs/quality-gates/spec.md) | The checks that every change must pass, and the test rules that keep them reliable |
+| [release-and-licensing](specs/release-and-licensing/spec.md) | How a version is published and what each package ships: the release workflow, licenses, the audit and the security policy |
+
+### Where is ...?
+
+Some topics are spread over several specs:
+
+- **Now playing:** the MRP value in [mrp-now-playing](specs/mrp-now-playing/spec.md), the
+  Companion value in [companion-now-playing](specs/companion-now-playing/spec.md), the value of
+  `AppleTv` that combines them in [merged-now-playing](specs/merged-now-playing/spec.md), the
+  image in [artwork](specs/artwork/spec.md).
+- **Which protocol a call uses:** the rule and the error without the protocol in
+  [apple-tv-handle](specs/apple-tv-handle/spec.md), the calls in
+  [keys-and-touch](specs/keys-and-touch/spec.md),
+  [device-services](specs/device-services/spec.md),
+  [playback-control](specs/playback-control/spec.md),
+  [siri-voice-input](specs/siri-voice-input/spec.md) and
+  [volume-and-outputs](specs/volume-and-outputs/spec.md).
+- **Connect, time limits and close:** the rules for both clients in
+  [connection-lifecycle](specs/connection-lifecycle/spec.md), the steps of each protocol in
+  [companion-connection](specs/companion-connection/spec.md) and
+  [mrp-connection](specs/mrp-connection/spec.md).
 
 ## Working on it
 
@@ -37,8 +116,6 @@ Do not commit the skills that `init` writes. `.gitignore` covers `.agents/` and 
 folders it writes for Claude Code, Cursor, GitHub Copilot, Codex and Gemini CLI. Other tools write
 other folders. With command delivery or the Copilot cloud files, `init` also writes into
 `.cursor/`, `.gemini/` or `.github/`; do not commit those files.
-
-New here? Start with [docs/workflow.md](../docs/workflow.md).
 
 ## Validation
 
