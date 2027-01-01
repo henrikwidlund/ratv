@@ -74,17 +74,65 @@ album:
   paused. Then `play` of `remote` (`AppleTv::play`; the command that it sent was not logged):
   song 6 played. Each was its own run of `remote`.
 - The Music app was closed in the app switcher first (done by the maintainer, not checked by
-  the probe), `PQip` true: the two commands took 0.3 s and 0.8 s, and song 1 played.
+  the probe; in the later test rounds the app was not in the app switcher), `PQip` true: the
+  two commands took 0.3 s and 0.8 s, and song 1 played.
 - After the command the device pushes a state for `com.apple.TVMusic` with about 10 queue
   items. Their identifiers are made by the device; they are not the song ids.
 
-Not checked: the steps of a start index sent right after each other on one connection; a start
-song beyond the pushed queue items; `PQip` false while another app plays; a list longer than
-12 songs; the device right after a restart; an account without Apple Music;
-`CommandOptions.systemAppPlaybackQueue` (field 78); `PlayItemInPlaybackQueue` and `Play` with a
-player path that names only the Music app; which command `play` of `remote` sent; several
-songs without an album id; songs of more than one album; a start index while the Music app is
-closed; whether the device lists commands for the Music app while it is closed.
+Device facts for the start index, same device, 2027-01-01 and 2027-01-02, from six test
+rounds with the options `start`, `wait`, `hop`, `retry`, `pause` and `again` of
+`music_queue_probe`. A run below is one call of the probe. The probe sent `SetPlaybackQueue`
+with `PQip` false, then `PlayItemInPlaybackQueue` and `Play` with `sendOptions` 0 and a player
+path with only the Music client, all on one connection. The song that played was named by the
+maintainer in the first two rounds and read from the now playing value in the last four. The
+Music app was never open on the screen and was not in the app switcher; it ran in the
+background with the same process id in all runs:
+
+- 12 songs with the album id, the move right after the answer of `SetPlaybackQueue`: song 6
+  played, and song 12 played. `previous`, sent two times, then reached the song before.
+- 3 songs without an album id, and 6 songs of two albums without an album id: the right song
+  played.
+- 500 songs without an album id, `start` 0: song 1 played.
+- One move in the list of 500 songs: the offsets 20, 30, 50, 75 and 90 worked. The offsets
+  100, 250 and 499 were refused, 499 also after a wait of 3 s and 100 after 1.5 s. So the
+  largest move that works is between 90 and 99 songs.
+- Moves with 0.3 s before each: moves of 20 reached song 101 and song 500, moves of 50 and of
+  75 reached song 500. Moves of 20 with no time between them: the third move was refused,
+  and one of the two moves before it had no effect (song 21 played).
+- A refused move has `sendError` 0 and `handlerReturnStatus` 0. Only the nested
+  `commandResult.sendError` has a value: `InvalidOptions` (7), with the text
+  `InvalidCommandOptions`. The `Play` that followed then played song 1.
+- A move right after `SetPlaybackQueue` was sometimes refused in the same way, also for a
+  small offset: once while another app played, and in 6 of 22 runs with 12 songs while
+  the Music app was paused. A first move of 50 in the list of 500 songs was never refused (15
+  runs, paused). A first move below the size limit was never refused when the Music app
+  played before the call.
+- With one move, or with 0.2 s before each later move, a refused move that was sent again
+  every 0.2 s worked at the second resend: in 6 runs the same move was refused two times in a
+  row, and each run ended on the right song. In 4 of them it was the first move, while the
+  Music app was paused.
+- With 0.2 s or 0.3 s before each later move, all refused moves came in the first second
+  after `SetPlaybackQueue`. With no time between the moves, moves were refused during the
+  whole call.
+- A wait of 0.2 s or more before the first move, while the Music app was paused or another
+  app played: it was not refused (9 runs).
+- Moves of 50 with no time between them, a refused move sent again after 0.2 s, `start` 499
+  and 260: each move that was not refused had an answer with no error, but 8 of 8 runs ended
+  before the start song. Between 1 and 4 moves had no effect.
+- Moves of 50 with 0.3 s before each move after the first, also before a resend, `start` 499
+  (6 runs, the Music app paused), 260 (4 runs, the Music app played) and 60 (4 runs, paused):
+  14 of 14 runs ended on the start song. In 13 of them the second move was refused once, and
+  it worked when it was sent again after 0.3 s.
+- Another app played a video, `start` 2: the video was paused and the Music app played in the
+  background; the other app stayed on the screen. Song 3 played in 2 of 3 runs (one of them
+  with a wait of 2 s before the move); in the third the move was refused (see above).
+
+Not checked: the device right after a restart, and the Music app when its process does not
+run; an account without Apple Music; `CommandOptions.systemAppPlaybackQueue` (field 78); which
+command `play` of `remote` sent; a refused first move that is sent again after 0.3 s; a move
+that is sent again while another app plays; whether a move can have no effect also with 0.3 s
+between the moves (14 runs had none); the exact limit of one move; whether the limit depends
+on the list; whether the device lists commands for the Music app while it is not the active app.
 
 ## Goals / Non-Goals
 
@@ -115,22 +163,45 @@ closed; whether the device lists commands for the Music app while it is closed.
   `ClientOptions` is. It has `new(songs)` and no `Default`, because the song list has no
   default. Decided by the maintainer on 2027-01-01: the type can get new fields without a
   break. The type and `MAX_QUEUE_SONGS` are in `ratv::mrp` only, as `ShuffleMode` and the
-  other MRP types that `AppleTv` takes. The ids are `u64`: the track list
-  holds them as protobuf integers, and the ids of the device tests were numbers.
+  other MRP types that `AppleTv` takes. The ids are `u64`: the track list holds them as
+  protobuf integers, and the ids of the device tests were numbers.
   Alternative: three plain arguments (`&[u64]`, `Option<u64>`, `usize`). Rejected by the
   maintainer: a new value later needs a new call or a break.
   Alternative: ids as `&str`. Rejected: the library would parse them, and text that is not a
   catalog id would look valid.
-- **The start index is sent as three steps** when `start` is above 0: `SetPlaybackQueue` with
-  the full list and `PQip` false, then `PlayItemInPlaybackQueue` with the queue offset `start`,
-  then `Play`. Decided by the maintainer on 2027-01-01, over "send only the songs from the
+- **The start index is sent as steps** when `start` is above 0: `SetPlaybackQueue` with
+  the full list and `PQip` false, then one or more `PlayItemInPlaybackQueue` moves to the start
+  song, then `Play`. Decided by the maintainer on 2027-01-01, over "send only the songs from the
   start song on": the full list is then in the queue, and "previous" reaches the earlier songs.
   With `start` 0 the call sends `PQip` true and no more steps, as the capture does.
-- **The queue offset is `start`.** After `SetPlaybackQueue` with `PQip` false the current item
-  is song 1, and the offset counts from the current item: offset 5 moved to song 6 on the
-  device. The offset is used, not the item identifier, because Music rejects the content item
-  id (`messages::play_queue_offset`). So the call does not wait for the queue push of the
-  device and does not need its item identifiers.
+- **The moves add up to `start`, and one move is at most 50 songs.** After `SetPlaybackQueue`
+  with `PQip` false the current item is song 1, and the offset counts from the current item:
+  offset 5 moved to song 6 on the device. The device refused one move of 100 songs and took
+  one of 90, so the call moves in steps of at most 50 (`start` 499 is 9 moves of 50 and one of
+  49). The offset is used, not the item identifier, because Music rejects the content item id
+  (`messages::play_queue_offset`). So the call does not wait for the queue push of the device
+  and does not need its item identifiers.
+  Alternative: a limit of 90 for `start`. Rejected: a host could not start a long playlist at
+  a later song.
+  Alternative: send only the songs from the start song on. Rejected by the maintainer (see
+  above).
+- **The call waits 300 ms before each move after the first.** Decided by the maintainer on
+  2027-01-02. The device took moves that came right after each other without an error, but
+  some of them had no effect, so the wrong song played. With 0.3 s between the moves each run
+  ended on the start song. The first move is sent right after the answer of
+  `SetPlaybackQueue`, so a call with `start` up to 50 has no wait when no move is refused. `start`
+  499 waits 2.7 s, and 3.0 s with the one refused move that the device usually had.
+  Alternative: no wait. Rejected: the wrong song plays and the call returns `Ok`.
+  Alternative: a limit of 50 for `start`, one move. Rejected by the maintainer.
+- **A refused move is sent again.** When the answer to a move has the nested send error
+  `InvalidOptions`, the call sends the same move again after the same wait of 300 ms, at most
+  10 times in one call. The device refused some moves in the first second after
+  `SetPlaybackQueue` and took them 0.3 s later.
+- **The commands of this call read the nested send error.** An answer with a nested
+  `commandResult.sendError` that is not 0 fails with `Error::CommandFailed`, with that value
+  in `send_error`. Decided by the maintainer on 2027-01-02: only the commands of this call do
+  so. The other playback calls keep their rule (`playback-control`, "MRP command results
+  become errors"): their nested value was not tested on a device.
 - **Each step names the Music app.** All commands of the call carry a player path with only
   the client `com.apple.TVMusic`, as the capture does for the two queue commands. The path of
   the active player is not used: another app can be the active one, and `Play` would then go
@@ -144,8 +215,9 @@ closed; whether the device lists commands for the Music app while it is closed.
   - `PrepareForSetQueue` fails: nothing else was sent; what the device did is not known.
   - `SetPlaybackQueue` fails with `Error::CommandFailed` (`handler_status` 2 for a song id that
     is not valid on the device): the Music app has stopped and its old queue is gone.
-  - `PlayItemInPlaybackQueue` fails: the new queue is set and the Music app is paused on the
-    first song.
+  - A `PlayItemInPlaybackQueue` move fails, also after the last try: the new queue is set and
+    the Music app is paused on the first song, or on a song before the start song when an
+    earlier move worked.
   - `Play` fails: the Music app is paused on the start song.
   - After `Error::NoAnswer` the step may still have run.
   Alternative: an own error type that names the step. Rejected: the caller acts in the same
@@ -165,8 +237,8 @@ closed; whether the device lists commands for the Music app while it is closed.
   `play_queue_item` does: the item changes.
 - **The call does not check the command list of the app** (ADR 0020 has this check for the
   playback calls of `AppleTv`). The list is the list of the active app, which can be another
-  app, and the Music app may not run. The two queue commands worked on the device with the
-  Music app closed. `play_queue_item` has no such check either.
+  app. The call worked on the device while the Music app ran in the background and another
+  app was the active one. `play_queue_item` has no such check either.
 - **No new log line.** The call itself logs nothing, so it never logs a song id. Its messages
   are logged as every MRP message is (`logging-and-privacy`).
 - **ADR 0052** supersedes the song part of ADR 0018.
@@ -230,10 +302,15 @@ Bounds:
 - At most `MAX_QUEUE_SONGS` (500) songs. A longer list fails with
   `InvalidArgument(Argument::Songs)` and nothing is sent. A song takes at most 36 bytes in the
   track list, so 500 songs are below 20 KiB, far below the 4 MiB message limit. The number is
-  a choice, not a limit of the device; the device test sends a list of this size (Open
-  Questions).
-- Each step uses the request time limit of the client (`ClientOptions::timeout`). The call
-  sends at most 4 requests, so it ends within 4 time limits.
+  a choice, not a limit of the device; a list of this size worked on the device.
+- One move is at most 50 songs, so a call sends at most 10 moves.
+- The call waits 300 ms before each move after the first, also before a move that is sent
+  again.
+- A refused move is sent again at most 10 times in one call. After that the call fails with
+  `Error::CommandFailed` with `send_error` 7.
+- Each request uses the request time limit of the client (`ClientOptions::timeout`). The call
+  sends at most 23 requests (2 queue commands, 10 moves, 10 more tries, `Play`) and waits at
+  most 5.7 s between them (19 waits of 300 ms).
 - No new queue and no new buffer that lives longer than the call.
 
 ## Risks / Trade-offs
@@ -243,19 +320,27 @@ Failure Mode Analysis (public API and a wire encoder):
 - [A song id that the device does not know] → `Error::CommandFailed` with `handler_status` 2.
   The old queue of the Music app is gone. The rustdoc says so; the library cannot check an id
   first.
+- [A move is refused because it came too soon] → It is sent again after 300 ms, at most 10
+  times in one call. This worked in each of the 13 device runs with this timing that had a
+  refused move.
+- [The device reports a refused command only in the nested result] → The commands of this
+  call read the nested send error. Without this the call would return `Ok` and the first song
+  would play.
 - [A step after `SetPlaybackQueue` fails or gets no answer] → The call fails with the error of
-  that step. The queue is set. The Music app is paused on the first song, or on the start
-  song when only `Play` failed. The rustdoc says so. `Error::is_not_sent` is true only for the
-  failing message, as for every call (`error-model`, "is_not_sent covers only the failing
-  message").
+  that step. The queue is set. The Music app is paused on the first song, on a song before
+  the start song, or on the start song when only `Play` failed. The rustdoc says so.
+  `Error::is_not_sent` is true only for the failing message, as for every call (`error-model`,
+  "is_not_sent covers only the failing message").
 - [The future is dropped between two steps] → The same state as a failed step. No task keeps
   running.
-- [Another app plays] → The queue command pauses it (seen with `PQip` true). With a start
-  index, `Play` names the Music app, so it cannot start the other app. Not checked with `PQip`
-  false (Open Questions).
-- [The start song is beyond the items that the device pushed] → The offset is sent without a
-  look at the pushed items. Not checked on the device (Open Questions). If it fails there, the
-  artifacts change before the call ships (ADR 0019).
+- [Another app plays] → The queue command pauses it, also with `PQip` false. `Play` names the
+  Music app, so it cannot start the other app. The Music app then plays in the background.
+- [The start song is far from the first song] → Moves of at most 50 songs, 300 ms apart.
+  Without the wait the device dropped moves with no error. Song 500 of 500 played on the
+  device with moves of 50 and of 75.
+- [The limit of one move is lower for another list or tvOS version] → The move is refused at
+  each try and the call fails with `Error::CommandFailed`; `Play` is not sent. The device
+  notes name the tested version.
 - [The device is slower than the time limit, for example right after a restart] →
   `Error::NoAnswer`; the command may still run. The caller reads `now_playing`.
 - [Apple changes the queue data in a later tvOS version] → The device answers with an error,
@@ -279,33 +364,41 @@ Verification:
   messages (command, `sendOptions` 1, the Music player path, no other option).
 - Unit tests in `crates/ratv/src/error.rs`: the texts of the two new `Argument` values.
 - Tests against the fake MRP device, which gets a way to answer a given command with a send
-  error or a chosen handler status: `crates/ratv/tests/mrp.rs` for each scenario of the
-  `playback-control` delta, `crates/ratv/tests/both.rs` for the `AppleTv`
-  call and the handle without MRP.
+  error, a chosen handler status or a nested send error, for a chosen number of answers:
+  `crates/ratv/tests/mrp.rs` for each scenario of the `playback-control` delta,
+  `crates/ratv/tests/both.rs` for the `AppleTv` call and the handle without MRP.
 - No fuzz target: no parser changes. No allocation test: not a hot path.
 - Feature sets: the default set and the CI feature loop. The call needs the feature `mrp`.
 - Test with a real Apple TV, each run approved by the maintainer, with the new command of the
-  example `remote`. The runs answer the Open Questions. Each shipped behavior is tested before
-  the work is done (ADR 0019).
+  example `remote`: the call itself repeats the cases that the probe ran (Open Questions).
+  Each shipped behavior is tested before the work is done (ADR 0019).
 
 Rollback: the call, the constant, the builders and the `Argument` values are additive. A
 caller that does not use them gets the behavior of today.
 
 ## Open Questions
 
-Answered by the device test. They do not block the start of the work, but a "no" changes the
-artifacts before the call ships:
+None is open. The device runs of 2027-01-01 and 2027-01-02 (Context, "Device facts for the
+start index") gave these answers. They were run with the probe, not with the call, so the
+device test of the call repeats them:
 
-1. Do the three steps of a start index work when each is sent right after the answer of the
-   step before, on one connection?
-2. Does a start song beyond the about 10 pushed queue items work (for example song 12 of 12)?
+1. Do the steps of a start index work when each is sent right after the answer of the step
+   before, on one connection? Yes while the Music app plays. While it is paused, or another
+   app plays, the first move is sometimes refused. A refused first move worked at the second
+   resend, 0.2 s apart (4 runs, the Music app paused). A refused second move worked when it
+   was sent again after 0.3 s (13 runs). Not checked: a refused first move sent again after
+   0.3 s, and a resend while another app plays. Later moves need 0.3 s between them: without
+   it some moves have no effect.
+2. Does a start song beyond the about 10 pushed queue items work? Yes, up to a move of 90
+   songs. A move of 100 songs is refused. Moves of at most 50 and 75 songs reached song 500.
 3. With `PQip` false while another app plays: is that app paused, and does `Play` start the
-   Music app?
+   Music app? Yes. The Music app plays in the background; the other app stays on the screen.
 4. Do `PlayItemInPlaybackQueue` and `Play` work with a player path that names only the Music
-   app and `sendOptions` 0?
-5. Does a list of 500 songs work?
-6. Do several songs without an album id work, also songs of more than one album?
-7. Does a start index work while the Music app is closed?
+   app and `sendOptions` 0? Yes.
+5. Does a list of 500 songs work? Yes, from song 1 and from song 500.
+6. Do several songs without an album id work, also songs of more than one album? Yes.
+7. Does a start index work while the Music app is closed? Not checked: the Music app ran in
+   the background in all runs and was not in the app switcher, so it could not be closed.
 
 Answered by the maintainer on 2027-01-01: the call takes an options struct, and the limit is
-500 songs.
+500 songs. On 2027-01-02: only the commands of this call read the nested send error.

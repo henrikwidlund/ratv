@@ -45,9 +45,18 @@ no device id and no token.
 
 ### Requirement: A start index above 0 moves to the song and plays
 With `start` above 0, `play_apple_music_songs` SHALL send the full song list with `PQip` false,
-then `PlayItemInPlaybackQueue` with the queue offset `start`, then `Play`. Both later commands
-SHALL carry a new `commandID`, `sendOptions` 0 and the Music player path, and each SHALL be
-sent after the answer of the command before it.
+then `PlayItemInPlaybackQueue` moves whose queue offsets add up to `start`, then `Play`. Each
+move SHALL have the queue offset 50, and the last one the rest when `start` is not a multiple
+of 50. Each of these later commands SHALL carry a new `commandID`, `sendOptions` 0 and the
+Music player path, and each SHALL be sent after the answer of the command before it.
+
+#### Scenario: A start song that needs two moves
+- **WHEN** a caller calls `play_apple_music_songs` with 100 songs and `start` 60
+- **THEN** the device gets `PlayItemInPlaybackQueue` with the queue offset 50, then with the queue offset 10, then `Play`
+
+#### Scenario: A start index that is a multiple of 50
+- **WHEN** a caller calls `play_apple_music_songs` with 200 songs and `start` 100
+- **THEN** the device gets two `PlayItemInPlaybackQueue` with the queue offset 50, then `Play`
 
 #### Scenario: Start at the sixth song
 - **WHEN** a caller calls `play_apple_music_songs` with 12 songs and `start` 5
@@ -82,12 +91,65 @@ SHALL NOT be checked.
 
 #### Scenario: The largest list from its last song
 - **WHEN** a caller calls `play_apple_music_songs` with 500 songs and `start` 499
-- **THEN** the device gets the four commands, with all 500 songs and the queue offset 499
+- **THEN** the device gets `SetPlaybackQueue` with all 500 songs, then 9 moves with the queue offset 50 and one with the queue offset 49, then `Play`
+
+### Requirement: The commands of play_apple_music_songs read the nested send error
+For each command of `play_apple_music_songs`, an answer whose `commandResult` field has a send
+error that is not 0 SHALL count as failed, also when the send error and the handler status of
+the answer are 0. The call SHALL then fail with `Error::CommandFailed` with the nested value in
+`send_error` and the handler status of the answer in `handler_status`, unless "A refused move is sent again" applies. The other playback calls SHALL
+keep "MRP command results become errors".
+
+#### Scenario: A nested error on the queue command
+- **WHEN** the device answers `SetPlaybackQueue` with send error 0, handler status 0 and the nested send error 10
+- **THEN** the call fails with `Error::CommandFailed` with `send_error` 10
+
+#### Scenario: Another playback call
+- **WHEN** the device answers the `Pause` of `mrp::Client::command` with send error 0, handler status 0 and the nested send error 7
+- **THEN** the call returns `Ok`
+
+### Requirement: Moves are 300 ms apart
+`play_apple_music_songs` SHALL send its first `PlayItemInPlaybackQueue` right after the answer
+of `SetPlaybackQueue`. Before each later `PlayItemInPlaybackQueue` of the same call, also one
+that is sent again, it SHALL wait 300 ms after the answer of the one before. It SHALL NOT wait
+before `Play`.
+
+#### Scenario: Two moves
+- **WHEN** a caller gives `start` 60
+- **THEN** the move with the queue offset 10 is sent 300 ms after the answer of the move with the queue offset 50, and `Play` right after the answer of the second move
+
+#### Scenario: One move
+- **WHEN** a caller gives `start` 5 and the device takes the move
+- **THEN** the call does not wait between its commands
+
+### Requirement: A refused move is sent again
+When the answer to a `PlayItemInPlaybackQueue` move of `play_apple_music_songs` has the nested
+send error 7 (`InvalidOptions`), the call SHALL send the same move again with a new
+`commandID`, after the wait of "Moves are 300 ms apart". It SHALL do so at most 10 times in
+one call. After that, a refused move SHALL fail the call with `Error::CommandFailed` with
+`send_error` 7, and `Play` SHALL NOT be sent. A move with another error SHALL NOT be sent
+again.
+
+#### Scenario: The move works at the second try
+- **WHEN** a caller gives `start` 3 and the device refuses the first move with the nested send error 7
+- **THEN** the device gets the move with the queue offset 3 a second time with a new `commandID`, 300 ms after the refused answer, then `Play`, and the call returns `Ok`
+
+#### Scenario: A move fails with another nested error
+- **WHEN** a caller gives `start` 3 and the device answers the move with the nested send error 10
+- **THEN** the move is not sent again, and the call fails with `Error::CommandFailed` with `send_error` 10
+
+#### Scenario: The move is always refused
+- **WHEN** a caller gives `start` 3 and the device refuses each move with the nested send error 7
+- **THEN** the device gets the move 11 times and no `Play`, and the call fails with `Error::CommandFailed` with `send_error` 7
+
+#### Scenario: Refused moves of two steps share the limit
+- **WHEN** a caller gives `start` 60 and the device refuses the first move 6 times and the second move 5 times
+- **THEN** the call fails with `Error::CommandFailed` with `send_error` 7 after the 10th extra try
 
 ### Requirement: A failed step ends play_apple_music_songs
 Each command of `play_apple_music_songs` SHALL follow "MRP command results become errors". When
-a command fails, the call SHALL fail with that error and SHALL send no later command. The call
-SHALL NOT undo a queue that the device has set.
+a command fails, the call SHALL fail with that error and SHALL send no later command, except for
+a refused move that is sent again. The call SHALL NOT undo a queue that the device has set.
 
 #### Scenario: A song id that the device refuses
 - **WHEN** the device answers `SetPlaybackQueue` with handler status 2

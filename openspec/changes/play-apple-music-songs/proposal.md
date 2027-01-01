@@ -38,13 +38,12 @@ Protocol messages, all MRP: `SendCommandMessage` with the commands `PrepareForSe
 of the two queue commands comes from the public pull request 227 of
 `unfoldedcircle/integration-appletv` (a capture of iOS 27 that sends to tvOS 27).
 
-Checked on an Apple TV 4K (AppleTV18,1) with tvOS 27.3.1 on 2027-01-01, with the example
-`music_queue_probe` and the example `remote`: a list of 12 songs with an album id, one song
-without an album id, only the songs 6 to 12 of the album, a song id that is not valid, a queue
-that is set without a start of playback, and a move to a later song followed by `play` of
-`remote`. Must be checked before the work is done: the call
-itself, with each step sent right after the answer of the step before (`design.md`, Open
-Questions).
+Checked on an Apple TV 4K (AppleTV18,1) with tvOS 27.3.1 on 2027-01-01 and 2027-01-02, with
+the example `music_queue_probe` and the example `remote`: lists of 1, 3, 6, 12 and 500 songs,
+with and without an album id, songs of two albums, a song id that is not valid, a start at a
+later song with all steps on one connection, also while another app played, and the retry of
+a refused move. Must be checked before the work is done: the same cases with the call itself
+(`design.md`, Open Questions).
 
 No new dependency. `ratv-mrp` already depends on `ratv-codec`, which has the plist encoder.
 
