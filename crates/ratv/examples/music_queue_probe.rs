@@ -6,8 +6,13 @@
 //! binary plist in `systemAppPlaybackQueueData`.
 //!
 //! ```text
-//! cargo run --example music_queue_probe -- <ip:7000> <credentials file> <song id,song id,...> [album id] [seconds]
+//! cargo run --example music_queue_probe -- <ip:7000> <credentials file> <song id,song id,...> [key=value ...]
 //! ```
+//!
+//! Keys: `album=<id>` (album of the songs), `seconds=<n>` (time to print states, 20 if not
+//! given), `f4=<n>`, `f5=<n>`, `f6=<n>` (values of the fields 4, 5 and 6 of the track list,
+//! whose meaning is not known; the capture has 0, 1 and 1), `ip=<0|1>` (the plist value
+//! `PQip`, 1 if not given).
 //!
 //! The ids are the numbers in `music.apple.com` links: the album id is the
 //! last part of the path, the song id is the value of `i`.
@@ -50,7 +55,7 @@ fn bytes_field(out: &mut Vec<u8>, field: u64, value: &[u8]) {
 
 /// Builds the track list message. Field 1 of the captured message (account,
 /// device id and token of the sender) is left out.
-fn tracklist(songs: &[u64], album: Option<u64>) -> Vec<u8> {
+fn tracklist(songs: &[u64], album: Option<u64>, fields: [u64; 3]) -> Vec<u8> {
     let mut section = Vec::new();
     int_field(&mut section, 1, 1);
     if let Some(album) = album {
@@ -76,16 +81,16 @@ fn tracklist(songs: &[u64], album: Option<u64>) -> Vec<u8> {
 
     let mut out = Vec::new();
     bytes_field(&mut out, 2, &section);
-    int_field(&mut out, 4, 0);
-    int_field(&mut out, 5, 1);
-    int_field(&mut out, 6, 1);
+    int_field(&mut out, 4, fields[0]);
+    int_field(&mut out, 5, fields[1]);
+    int_field(&mut out, 6, fields[2]);
     encode_varint(7 << 3 | 1, &mut out);
     out.extend_from_slice(&4.0_f64.to_le_bytes());
     out
 }
 
 /// Builds the plist for `systemAppPlaybackQueueData`.
-fn queue_data(songs: &[u64], album: Option<u64>) -> Vec<u8> {
+fn queue_data(songs: &[u64], album: Option<u64>, fields: [u64; 3], play: bool) -> Vec<u8> {
     Value::Dict(vec![
         (Cow::Borrowed("PQty"), Value::Int(7)),
         (
@@ -94,14 +99,14 @@ fn queue_data(songs: &[u64], album: Option<u64>) -> Vec<u8> {
         ),
         (
             Cow::Borrowed("PQcd"),
-            Value::Data(Cow::Owned(tracklist(songs, album))),
+            Value::Data(Cow::Owned(tracklist(songs, album, fields))),
         ),
         (
             Cow::Borrowed("PQfn"),
             Value::String(Cow::Borrowed(FEATURE_NAME)),
         ),
         (Cow::Borrowed("PQri"), Value::Int(0)),
-        (Cow::Borrowed("PQip"), Value::Bool(true)),
+        (Cow::Borrowed("PQip"), Value::Bool(play)),
     ])
     .encode()
 }
@@ -176,15 +181,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .split(',')
         .map(str::parse)
         .collect::<Result<Vec<u64>, _>>()?;
-    let album = args.get(3).map(|s| s.parse()).transpose()?;
-    let seconds = args.get(4).map_or(Ok(20), |s| s.parse())?;
+    let mut album = None;
+    let mut seconds = 20;
+    // The values of the capture.
+    let mut fields = [0, 1, 1];
+    let mut play = true;
+    for arg in args.iter().skip(3) {
+        let (key, value) = arg.split_once('=').ok_or("expected key=value")?;
+        let value: u64 = value.parse()?;
+        match key {
+            "album" => album = Some(value),
+            "seconds" => seconds = value,
+            "f4" => fields[0] = value,
+            "f5" => fields[1] = value,
+            "f6" => fields[2] = value,
+            "ip" => play = value != 0,
+            _ => return Err(format!("unknown key {key}").into()),
+        }
+    }
 
     let mut options = ClientOptions::default();
     options.connect_timeout = Some(options.timeout);
     options.timeout = ANSWER_LIMIT;
     let client = Client::connect(addr, &credentials, &options).await?;
     // Close also after a failed step.
-    let result = probe(&client, &songs, album, seconds).await;
+    let result = probe(&client, &songs, album, fields, play, seconds).await;
     let closed = client.close().await;
     result?;
     closed?;
@@ -196,6 +217,8 @@ async fn probe(
     client: &Client,
     songs: &[u64],
     album: Option<u64>,
+    fields: [u64; 3],
+    play: bool,
     seconds: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut messages = client.messages();
@@ -203,7 +226,7 @@ async fn probe(
     send(
         client,
         Command::SetPlaybackQueue,
-        Some(queue_data(songs, album)),
+        Some(queue_data(songs, album, fields, play)),
     )
     .await?;
 
@@ -223,9 +246,10 @@ async fn probe(
                         .and_then(|p| p.client.as_ref())
                         .and_then(|c| c.bundle_identifier.as_deref());
                     println!(
-                        "{:.1} s: state {:?}, app {bundle:?}",
+                        "{:.1} s: state {:?}, app {bundle:?}, queue location {:?}",
                         start.elapsed().as_secs_f64(),
                         msg.playback_state,
+                        msg.playback_queue.as_ref().and_then(|q| q.location),
                     );
                     for item in msg.playback_queue.iter().flat_map(|q| &q.content_items) {
                         if let Some(meta) = &item.metadata {
