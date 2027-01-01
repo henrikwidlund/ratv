@@ -64,6 +64,12 @@ Apple TV 4K (AppleTV18,1) with tvOS 27.3.1, "Allow Access" in the AirPlay settin
   was turned off, `rpFl` (a TXT value of the Companion service) followed about 6 s after the
   change.
 
+A scan of a network with an Apple TV 4K (AppleTV18,1) with tvOS 27.3.1 and a Denon AVC-A10H
+receiver:
+
+- The receiver sends the AirPlay TXT value `pi` and no `psi`. `Device::output_uid` gave a UID for
+  both devices in three scans.
+
 ## Not tested
 
 - Pairing and connects with "Allow Access" set to "Anyone on the Same Network" in the AirPlay

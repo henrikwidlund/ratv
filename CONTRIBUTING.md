@@ -308,7 +308,7 @@ Do this one time, before the first release. It uses the
 [steps for each release](#steps-for-each-release).
 
 1. On GitHub, create the environment `release` with a deployment tag rule `v*`.
-2. Do release steps 1 to 4. In the same change, update the "Install" section of
+2. Do release steps 1 to 5. In the same change, update the "Install" section of
    `crates/ratv/README.md`: remove the line "The crates are not on crates.io yet. Use the
    repository:", and replace the git dependency with the crates.io version, for example
    `ratv = "0.1"`. The README is part of the published crate. `README.md` in the repository root is
@@ -329,7 +329,7 @@ Do this one time, before the first release. It uses the
 4. On crates.io, add a trusted publisher to each of the 7 crates (`ratv`, `ratv-airplay`,
    `ratv-codec`, `ratv-companion`, `ratv-discovery`, `ratv-hap`, `ratv-mrp`): owner
    `henrikwidlund`, repository `ratv`, workflow `release.yml`, environment `release`.
-5. Do release step 5. All crates are already on crates.io, so the workflow publishes nothing,
+5. Do release step 6. All crates are already on crates.io, so the workflow publishes nothing,
    attests the crates and creates the GitHub release.
 
 ### Steps for each release
@@ -341,13 +341,20 @@ Do this one time, before the first release. It uses the
    `cargo update --workspace --manifest-path fuzz/Cargo.toml`, and commit the changed `Cargo.lock`
    and `fuzz/Cargo.lock` too. The two commands change only the versions of the workspace crates in
    the lock files. CI uses `--locked`.
-3. Build the docs as docs.rs does. CI runs this check on each pull request, but docs.rs uses the
+3. Check that each line that names the minimum Rust version has the `rust-version` of the root
+   `Cargo.toml`. CI reads the version from `Cargo.toml`, so it does not find a wrong line in these
+   files. The first command prints `rust-version`, the second prints the lines to compare:
+    ```
+    grep -m1 '^rust-version' Cargo.toml
+    rg -n 'Rust version: [0-9]|cargo \+1\.|\(1\.[0-9]+\)' CONTRIBUTING.md openspec/config.yaml crates/*/README.md
+    ```
+4. Build the docs as docs.rs does. CI runs this check on each pull request, but docs.rs uses the
    nightly toolchain of the day it builds, so run it again. It needs the nightly toolchain:
     ```
     RUSTFLAGS= RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --locked --workspace --no-deps --all-features
     ```
-4. Merge these changes to `main` and wait until CI passes.
-5. Tag the merged commit on `main` and push the tag. CI must have passed for this commit, so tag
+5. Merge these changes to `main` and wait until CI passes.
+6. Tag the merged commit on `main` and push the tag. CI must have passed for this commit, so tag
    the last commit of the push or merge: `git tag vX.Y.Z <commit>` and `git push origin vX.Y.Z`.
    Push one tag at a time. GitHub cancels a waiting release run when a newer one starts to wait. If
    a tag run shows as canceled, run it again.
