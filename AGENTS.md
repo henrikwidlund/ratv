@@ -105,7 +105,7 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Build with the dev profile. Use a release build only when the result depends on it. Run the
   touched tests in one call per crate.
 - A change that only touches comments or docs needs no build or test run, except for the checks
-  in this table. The commands are in
+  in this table. Run the checks of each row that applies. The commands are in
   [CONTRIBUTING.md](CONTRIBUTING.md#checks-before-a-pull-request).
 
   | The change touches | Run |
