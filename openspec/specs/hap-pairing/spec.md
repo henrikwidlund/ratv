@@ -13,9 +13,9 @@ which gives the device side for fake devices in tests, is specified in
 ### Requirement: Pairing picks the protocol from the endpoints
 `pair` SHALL use Companion when the endpoints have a Companion address, else AirPlay. With neither
 address it SHALL fail with `Error::NoEndpoints`. Credentials from Companion pairing SHALL be
-usable for Companion and for MRP connections on recent tvOS versions. `ratv::companion::pair` and
-`ratv::mrp::pair` pair over one protocol, with the same input checks. `build-features-and-platforms`
-gives the features that each of these needs.
+usable for Companion and for MRP connections on the tested tvOS versions. `ratv::companion::pair`
+and `ratv::mrp::pair` pair over one protocol, with the same input checks.
+`build-features-and-platforms` gives the features that each of these needs.
 
 #### Scenario: Both addresses
 - **WHEN** `pair` gets endpoints with a Companion and an AirPlay address
