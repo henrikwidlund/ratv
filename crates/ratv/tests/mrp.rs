@@ -4723,3 +4723,437 @@ async fn airplay_password_after_stalled_record() {
     drop(client);
     second.assert_closes(3).await;
 }
+
+/// `count` song ids: 1000, 1001 and so on.
+fn song_ids(count: usize) -> Vec<u64> {
+    (1000..).take(count).collect()
+}
+
+/// Calls `play_apple_music_songs` with `count` songs, no album and the
+/// start index `start`.
+async fn play_songs(client: &Client, count: usize, start: usize) -> Result<(), Error> {
+    let ids = song_ids(count);
+    let mut songs = mrp::AppleMusicSongs::new(&ids);
+    songs.start = start;
+    client.play_apple_music_songs(&songs).await
+}
+
+/// The send error and the handler status of a failed command.
+#[track_caller]
+fn command_failed(result: Result<(), Error>) -> (i32, i32) {
+    match result {
+        Err(Error::CommandFailed {
+            send_error,
+            handler_status,
+        }) => (send_error, handler_status),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Fails unless `msg` is `command` for the Music app: a player path with
+/// only the client `com.apple.TVMusic`, `sendOptions` with this value and a
+/// `commandID`. Returns the `commandID`.
+#[track_caller]
+fn assert_music_command(
+    msg: &proto::SendCommandMessage,
+    command: Command,
+    send_options: u32,
+) -> String {
+    assert_eq!(msg.command, Some(command as i32));
+    let path = proto::PlayerPath {
+        client: Some(proto::NowPlayingClient {
+            bundle_identifier: Some("com.apple.TVMusic".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(msg.player_path, Some(path));
+    let options = msg.options.as_ref().unwrap();
+    assert_eq!(options.send_options, Some(send_options));
+    let id = options.command_id.clone().unwrap();
+    assert!(is_upper_uuid(&id), "{id}");
+    id
+}
+
+/// The commands that the device got from the command with the index `from`
+/// on, each with its queue offset.
+fn steps(log: &Log, from: usize) -> Vec<(Command, Option<i32>)> {
+    let step = |msg: &proto::SendCommandMessage| {
+        let command = Command::try_from(msg.command.unwrap()).unwrap();
+        let options = msg.options.as_ref();
+        (command, options.and_then(|o| o.playback_queue_offset))
+    };
+    log.command_messages[from..].iter().map(step).collect()
+}
+
+/// The steps of a call with these queue offsets of its moves. `play` adds
+/// the `Play` after the moves.
+fn expected_steps(offsets: &[i32], play: bool) -> Vec<(Command, Option<i32>)> {
+    let mut steps = vec![
+        (Command::PrepareForSetQueue, None),
+        (Command::SetPlaybackQueue, None),
+    ];
+    let moves = offsets
+        .iter()
+        .map(|&o| (Command::PlayItemInPlaybackQueue, Some(o)));
+    steps.extend(moves);
+    if play {
+        steps.push((Command::Play, None));
+    }
+    steps
+}
+
+/// Fails unless the command with the index `later` came at least 300 ms
+/// after the one before it.
+#[track_caller]
+fn assert_waited(log: &Log, later: usize) {
+    let gap = log.command_times[later] - log.command_times[later - 1];
+    assert!(gap >= Duration::from_millis(300), "{gap:?}");
+}
+
+/// `AppleMusicSongs::new` has no album and starts at the first song.
+#[test]
+fn apple_music_songs_new() {
+    let songs = mrp::AppleMusicSongs::new(&[11, 12, 13]);
+    assert_eq!(songs.songs, [11, 12, 13]);
+    assert_eq!(songs.album, None);
+    assert_eq!(songs.start, 0);
+}
+
+/// With `start` 0 the call sends the two queue commands, each with a new
+/// `commandID`, `sendOptions` 1 and the Music player path. The queue data
+/// starts playback and names the album and the songs in order.
+#[tokio::test]
+async fn music_songs_from_first_song() {
+    fn assert_send<T: Send>(_: &T) {}
+
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    wait_app(&client, "com.apple.TVMusic").await;
+    let ids = song_ids(12);
+    let mut songs = mrp::AppleMusicSongs::new(&ids);
+    songs.album = Some(10);
+    // A host can run the call in a task of its own.
+    let call = client.play_apple_music_songs(&songs);
+    assert_send(&call);
+    call.await.unwrap();
+    // No album, and songs in another order.
+    let other = mrp::AppleMusicSongs::new(&[12, 11]);
+    client.play_apple_music_songs(&other).await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let [prepare, queue, _, second_queue] = &log.command_messages[..] else {
+        panic!("{:?}", log.command_messages);
+    };
+    assert_eq!(
+        steps(&log, 0),
+        [expected_steps(&[], false), expected_steps(&[], false)].concat()
+    );
+    let prepare_id = assert_music_command(prepare, Command::PrepareForSetQueue, 1);
+    let queue_id = assert_music_command(queue, Command::SetPlaybackQueue, 1);
+    assert_ne!(prepare_id, queue_id);
+    // No other option.
+    let expected = proto::CommandOptions {
+        command_id: Some(prepare_id),
+        send_options: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(prepare.options, Some(expected));
+    let expected = proto::CommandOptions {
+        command_id: Some(queue_id),
+        send_options: Some(1),
+        system_app_playback_queue_data: queue
+            .options
+            .as_ref()
+            .unwrap()
+            .system_app_playback_queue_data
+            .clone(),
+        ..Default::default()
+    };
+    assert_eq!(queue.options, Some(expected));
+    let expected = MusicQueue {
+        play: true,
+        album: Some(10),
+        songs: ids,
+    };
+    assert_eq!(music_queue(queue), expected);
+    let expected = MusicQueue {
+        play: true,
+        album: None,
+        songs: vec![12, 11],
+    };
+    assert_eq!(music_queue(second_queue), expected);
+}
+
+/// Each command of the call names only the Music app, also when another
+/// app is the active one. The two commands after the queue carry
+/// `sendOptions` 0.
+#[tokio::test]
+async fn music_songs_name_the_music_app() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    push(&client, &device.log, second_app()).await;
+    wait_app(&client, "com.example.Video").await;
+    play_songs(&client, 3, 0).await.unwrap();
+    play_songs(&client, 3, 2).await.unwrap();
+    // Another command names the active app.
+    client.command(Command::Pause).await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let mut expected = expected_steps(&[], false);
+    expected.extend(expected_steps(&[2], true));
+    expected.push((Command::Pause, None));
+    assert_eq!(steps(&log, 0), expected);
+    let send_options = [1, 1, 1, 1, 0, 0];
+    let mut ids = std::collections::HashSet::new();
+    for (msg, send_options) in log.command_messages.iter().zip(send_options) {
+        let command = Command::try_from(msg.command.unwrap()).unwrap();
+        assert!(ids.insert(assert_music_command(msg, command, send_options)));
+    }
+    let pause = log.command_messages.last().unwrap();
+    let path = pause.player_path.as_ref().unwrap();
+    assert_eq!(path.client, Some(video_client()));
+}
+
+/// With a start index the call sends the full list with `PQip` false, then
+/// moves of at most 50 songs that add up to the index, then `Play`. Each
+/// command has its own `commandID`. A later move comes 300 ms after the
+/// answer of the move before it.
+#[tokio::test]
+async fn music_songs_start_index() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    wait_app(&client, "com.apple.TVMusic").await;
+    play_songs(&client, 12, 5).await.unwrap();
+    play_songs(&client, 100, 60).await.unwrap();
+    play_songs(&client, 200, 100).await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let expected = [
+        expected_steps(&[5], true),
+        expected_steps(&[50, 10], true),
+        expected_steps(&[50, 50], true),
+    ];
+    assert_eq!(steps(&log, 0), expected.concat());
+    let [prepare, queue, moved, play] = &log.command_messages[..4] else {
+        panic!("{:?}", log.command_messages);
+    };
+    let ids = [
+        assert_music_command(prepare, Command::PrepareForSetQueue, 1),
+        assert_music_command(queue, Command::SetPlaybackQueue, 1),
+        assert_music_command(moved, Command::PlayItemInPlaybackQueue, 0),
+        assert_music_command(play, Command::Play, 0),
+    ];
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), 4);
+    // The move has only its offset, the `Play` no option of its own.
+    let expected = proto::CommandOptions {
+        command_id: Some(ids[2].clone()),
+        send_options: Some(0),
+        playback_queue_offset: Some(5),
+        ..Default::default()
+    };
+    assert_eq!(moved.options, Some(expected));
+    let expected = proto::CommandOptions {
+        command_id: Some(ids[3].clone()),
+        send_options: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(play.options, Some(expected));
+    for (index, count) in [(1, 12), (5, 100), (10, 200)] {
+        let expected = MusicQueue {
+            play: false,
+            album: None,
+            songs: song_ids(count),
+        };
+        assert_eq!(music_queue(&log.command_messages[index]), expected);
+    }
+    // The second move of the two later calls.
+    assert_waited(&log, 7);
+    assert_waited(&log, 12);
+}
+
+/// The largest list from its last song: 9 moves of 50 songs and one of 49.
+#[tokio::test]
+async fn music_songs_largest_list_from_last_song() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    play_songs(&client, mrp::MAX_QUEUE_SONGS, 499)
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+
+    let log = device.log.lock().unwrap();
+    let mut offsets = [50; 10];
+    offsets[9] = 49;
+    assert_eq!(steps(&log, 0), expected_steps(&offsets, true));
+    let expected = MusicQueue {
+        play: false,
+        album: None,
+        songs: song_ids(500),
+    };
+    assert_eq!(music_queue(&log.command_messages[1]), expected);
+    for later in 3..12 {
+        assert_waited(&log, later);
+    }
+}
+
+/// A song list that is empty or too long and a start index after the last
+/// song fail before anything is sent. The song list is checked first.
+#[tokio::test]
+async fn music_songs_arguments_checked() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    let cases = [
+        (0, 0, Argument::Songs),
+        (501, 0, Argument::Songs),
+        (3, 3, Argument::StartIndex),
+        (501, 600, Argument::Songs),
+    ];
+    for (count, start, argument) in cases {
+        let err = play_songs(&client, count, start).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(a) if a == argument),
+            "{err}"
+        );
+    }
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    assert_eq!(device.log.lock().unwrap().commands, []);
+}
+
+/// A step that fails ends the call with its error, and the later steps are
+/// not sent. A nested send error counts for the commands of the call, and
+/// not for another playback call.
+#[tokio::test]
+async fn music_songs_failed_step_ends_the_call() {
+    use CommandError::{Handler, Nested, Send};
+
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    let queue = Command::SetPlaybackQueue;
+    let moved = Command::PlayItemInPlaybackQueue;
+    // The command that fails, its error, the error of the call, and the
+    // steps that the device gets.
+    let cases = [
+        (
+            Command::PrepareForSetQueue,
+            Send(1),
+            (1, 0),
+            vec![(Command::PrepareForSetQueue, None)],
+        ),
+        (queue, Handler(2), (0, 2), expected_steps(&[], false)),
+        (moved, Handler(404), (0, 404), expected_steps(&[2], false)),
+        (Command::Play, Send(1), (1, 0), expected_steps(&[2], true)),
+        (queue, Nested(10), (10, 0), expected_steps(&[], false)),
+        (
+            Command::PrepareForSetQueue,
+            Nested(10),
+            (10, 0),
+            vec![(Command::PrepareForSetQueue, None)],
+        ),
+        // Only a move is sent again.
+        (Command::Play, Nested(7), (7, 0), expected_steps(&[2], true)),
+    ];
+    for (command, error, failed, expected) in cases {
+        let from = {
+            let mut log = device.log.lock().unwrap();
+            log.command_faults = vec![CommandFault::new(command, error, 1)];
+            log.commands.len()
+        };
+        let result = play_songs(&client, 3, 2).await;
+        assert_eq!(command_failed(result), failed, "{command:?}");
+        assert_eq!(steps(&device.log.lock().unwrap(), from), expected);
+    }
+    // The same call works when no step fails.
+    play_songs(&client, 3, 2).await.unwrap();
+
+    // Another playback call does not read the nested send error.
+    let fault = CommandFault::new(Command::Pause, Nested(7), 1);
+    device.log.lock().unwrap().command_faults = vec![fault];
+    client.command(Command::Pause).await.unwrap();
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    assert_eq!(log.command_faults[0].answers, 0);
+}
+
+/// A move with the nested send error 7 is sent again with a new
+/// `commandID`, 300 ms after the refused answer. A move with another
+/// nested send error is not sent again.
+#[tokio::test]
+async fn music_songs_refused_move_is_sent_again() {
+    use CommandError::Nested;
+
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    let moved = Command::PlayItemInPlaybackQueue;
+    device.log.lock().unwrap().command_faults = vec![CommandFault::new(moved, Nested(7), 1)];
+    play_songs(&client, 4, 3).await.unwrap();
+    {
+        let log = device.log.lock().unwrap();
+        assert_eq!(steps(&log, 0), expected_steps(&[3, 3], true));
+        let first = assert_music_command(&log.command_messages[2], moved, 0);
+        let second = assert_music_command(&log.command_messages[3], moved, 0);
+        assert_ne!(first, second);
+        assert_waited(&log, 3);
+    }
+
+    device.log.lock().unwrap().command_faults = vec![CommandFault::new(moved, Nested(10), 1)];
+    let result = play_songs(&client, 4, 3).await;
+    assert_eq!(command_failed(result), (10, 0));
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    assert_eq!(steps(&log, 5), expected_steps(&[3], false));
+}
+
+/// A move that the device always refuses is sent 11 times. Then the call
+/// fails with the send error 7 and sends no `Play`.
+#[tokio::test]
+async fn music_songs_move_always_refused() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    let moved = Command::PlayItemInPlaybackQueue;
+    let fault = CommandFault::new(moved, CommandError::Nested(7), usize::MAX);
+    device.log.lock().unwrap().command_faults = vec![fault];
+    let result = play_songs(&client, 4, 3).await;
+    assert_eq!(command_failed(result), (7, 0));
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    assert_eq!(steps(&log, 0), expected_steps(&[3; 11], false));
+    for later in 3..13 {
+        assert_waited(&log, later);
+    }
+}
+
+/// The moves of one call share the limit of 10 more tries: the first move
+/// is refused 6 times and the second 5 times.
+#[tokio::test]
+async fn music_songs_refused_moves_share_the_limit() {
+    let device = start_device().await;
+    let client = connect_to(&device).await;
+    let moved = Command::PlayItemInPlaybackQueue;
+    let refused = CommandError::Nested(7);
+    let second = CommandFault {
+        skip: 1,
+        ..CommandFault::new(moved, refused, usize::MAX)
+    };
+    device.log.lock().unwrap().command_faults = vec![CommandFault::new(moved, refused, 6), second];
+    let result = play_songs(&client, 100, 60).await;
+    assert_eq!(command_failed(result), (7, 0));
+    client.close().await.unwrap();
+    device.log.assert_closes(3).await;
+    let log = device.log.lock().unwrap();
+    let mut offsets = [50; 12];
+    offsets[7..].fill(10);
+    assert_eq!(steps(&log, 0), expected_steps(&offsets, false));
+}

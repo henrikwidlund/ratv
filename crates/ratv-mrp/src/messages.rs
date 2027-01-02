@@ -12,11 +12,12 @@ use std::sync::LazyLock;
 use bytes::Bytes;
 use prost::Message as _;
 
+use crate::music_queue;
 use crate::proto::{
     self, AudioBuffer, AudioDataBlock, AudioFormatSettings, AudioStreamPacketDescription,
     AudioTime, ClientUpdatesConfigMessage, Command, CommandOptions, DeviceInfoMessage,
     GetVolumeControlCapabilitiesMessage, GetVolumeMessage, GetVolumeMutedMessage, LanguageOption,
-    ModifyOutputContextRequestMessage, PlaybackQueueRequestMessage,
+    ModifyOutputContextRequestMessage, NowPlayingClient, PlaybackQueueRequestMessage, PlayerPath,
     RegisterVoiceInputDeviceMessage, SendCommandMessage, SendVoiceInputMessage,
     SetConnectionStateMessage, SetVolumeMessage, SetVolumeMutedMessage, TextInputMessage,
     VoiceInputDeviceDescriptor,
@@ -285,6 +286,74 @@ pub fn play_queue_offset(offset: i32) -> SendCommandMessage {
             ..Default::default()
         }),
     )
+}
+
+/// Bundle identifier of the Music app of tvOS.
+const MUSIC_BUNDLE_ID: &str = "com.apple.TVMusic";
+
+/// Makes `msg` a command for the Music app.
+///
+/// Its player path then holds only a client with the bundle identifier
+/// `com.apple.TVMusic`. A player path that `msg` has is replaced.
+/// The device then runs the command in the Music app, also when another
+/// app is the active one.
+#[must_use]
+pub fn for_music(mut msg: SendCommandMessage) -> SendCommandMessage {
+    msg.player_path = Some(PlayerPath {
+        client: Some(NowPlayingClient {
+            bundle_identifier: Some(MUSIC_BUNDLE_ID.to_owned()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    msg
+}
+
+/// First of the two commands that replace the queue of the Music app. Send
+/// [`set_music_queue`] after its answer.
+///
+/// The command has `sendOptions` 1 and the player path of [`for_music`],
+/// as iOS 27 sends it to tvOS 27 (a public capture, pull request 227 of
+/// `unfoldedcircle/integration-appletv`). What the command does on the
+/// device is not known.
+#[must_use]
+pub fn prepare_for_set_queue() -> SendCommandMessage {
+    for_music(command_with(
+        Command::PrepareForSetQueue,
+        Some(CommandOptions {
+            send_options: Some(1),
+            ..Default::default()
+        }),
+    ))
+}
+
+/// Replaces the queue of the Music app with Apple Music catalog songs, in
+/// the order of `songs`.
+///
+/// `album` is the id of the album of all songs, if they are from one
+/// album. With `play` the device starts the first song; without it the
+/// Music app is paused on the first song.
+///
+/// The command has `sendOptions` 1 and the player path of [`for_music`].
+/// The queue data is a binary plist with a track list in it. Its form
+/// comes from the same capture as [`prepare_for_set_queue`]; the account,
+/// the device id and the token of the capture are not sent. The meaning of
+/// most fields of the track list is not known.
+///
+/// Nothing is checked: an empty list and ids that the device does not know
+/// are sent as they are.
+#[must_use]
+pub fn set_music_queue(songs: &[u64], album: Option<u64>, play: bool) -> SendCommandMessage {
+    for_music(command_with(
+        Command::SetPlaybackQueue,
+        Some(CommandOptions {
+            send_options: Some(1),
+            system_app_playback_queue_data: Some(
+                music_queue::queue_data(songs, album, play).into(),
+            ),
+            ..Default::default()
+        }),
+    ))
 }
 
 /// Sets the shuffle mode.
@@ -763,6 +832,87 @@ mod tests {
         let before = own.clone();
         resolve_command(&mut own, ID);
         assert_eq!(own, before);
+    }
+
+    /// The player path of a command for the Music app.
+    fn music_path() -> PlayerPath {
+        PlayerPath {
+            client: Some(NowPlayingClient {
+                bundle_identifier: Some("com.apple.TVMusic".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn music_queue_commands() {
+        assert_eq!(
+            prepare_for_set_queue(),
+            SendCommandMessage {
+                command: Some(58),
+                options: Some(CommandOptions {
+                    send_options: Some(1),
+                    ..Default::default()
+                }),
+                player_path: Some(music_path()),
+            }
+        );
+
+        for (songs, album, play) in [
+            (&[11][..], None, true),
+            (&[11, 12][..], Some(10), false),
+            // An empty list is built.
+            (&[][..], None, true),
+        ] {
+            let queue = set_music_queue(songs, album, play);
+            assert_eq!(queue.command, Some(48));
+            assert_eq!(queue.player_path, Some(music_path()));
+            let options = queue.options.unwrap();
+            let data = options.system_app_playback_queue_data.clone().unwrap();
+            assert_eq!(data, music_queue::queue_data(songs, album, play));
+            // No other option, and no `commandID`.
+            assert_eq!(
+                options,
+                CommandOptions {
+                    send_options: Some(1),
+                    system_app_playback_queue_data: Some(data.clone()),
+                    ..Default::default()
+                }
+            );
+            let plist = ratv_codec::bplist::decode(&data).unwrap();
+            assert_eq!(plist.get("PQip").unwrap().as_bool(), Some(play));
+            // Each song entry starts with field 3 of the section and
+            // `1: 1`. No other field of the track list starts like this.
+            let list = plist.get("PQcd").unwrap().as_bytes().unwrap();
+            let entries = list
+                .windows(4)
+                .filter(|w| w[0] == 0x1A && w[2..] == [0x08, 1]);
+            assert_eq!(entries.count(), songs.len());
+        }
+    }
+
+    #[test]
+    fn for_music_replaces_the_player_path() {
+        let mut play = command(Command::Play);
+        play.player_path = Some(PlayerPath {
+            origin: Some(proto::Origin::default()),
+            client: Some(NowPlayingClient {
+                bundle_identifier: Some("com.example.Video".into()),
+                process_identifier: Some(77),
+                ..Default::default()
+            }),
+            player: Some(proto::NowPlayingPlayer::default()),
+        });
+        let play = for_music(play);
+        assert_eq!(play.player_path, Some(music_path()));
+        assert_eq!(play.command, Some(Command::Play as i32));
+        assert_eq!(play.options, None);
+
+        // Options are kept.
+        let moved = for_music(play_queue_offset(5));
+        assert_eq!(moved.player_path, Some(music_path()));
+        assert_eq!(moved.options.unwrap().playback_queue_offset, Some(5));
     }
 
     #[test]

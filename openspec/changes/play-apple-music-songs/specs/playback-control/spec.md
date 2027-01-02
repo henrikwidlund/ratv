@@ -95,14 +95,19 @@ SHALL NOT be checked.
 
 ### Requirement: The commands of play_apple_music_songs read the nested send error
 For each command of `play_apple_music_songs`, an answer whose `commandResult` field has a send
-error that is not 0 SHALL count as failed, also when the send error and the handler status of
-the answer are 0. The call SHALL then fail with `Error::CommandFailed` with the nested value in
-`send_error` and the handler status of the answer in `handler_status`, unless "A refused move is sent again" applies. The other playback calls SHALL
-keep "MRP command results become errors".
+error that is not 0 SHALL count as failed, also when its own send error and handler status are
+0. The call SHALL then fail with `Error::CommandFailed` with the handler status of the answer
+and, when the answer has no send error of its own, the nested value in `send_error`, unless
+"A refused move is sent again" applies. The other playback calls SHALL keep "MRP command
+results become errors".
 
 #### Scenario: A nested error on the queue command
 - **WHEN** the device answers `SetPlaybackQueue` with send error 0, handler status 0 and the nested send error 10
 - **THEN** the call fails with `Error::CommandFailed` with `send_error` 10
+
+#### Scenario: An answer with its own send error and a nested one
+- **WHEN** the device answers `SetPlaybackQueue` with send error 1 and the nested send error 7
+- **THEN** the call fails with `Error::CommandFailed` with `send_error` 1
 
 #### Scenario: Another playback call
 - **WHEN** the device answers the `Pause` of `mrp::Client::command` with send error 0, handler status 0 and the nested send error 7
@@ -123,8 +128,8 @@ before `Play`.
 - **THEN** the call does not wait between its commands
 
 ### Requirement: A refused move is sent again
-When the answer to a `PlayItemInPlaybackQueue` move of `play_apple_music_songs` has the nested
-send error 7 (`InvalidOptions`), the call SHALL send the same move again with a new
+When the answer to a `PlayItemInPlaybackQueue` move of `play_apple_music_songs` has send error
+0, handler status 0 and the nested send error 7 (`InvalidOptions`), the call SHALL send the same move again with a new
 `commandID`, after the wait of "Moves are 300 ms apart". It SHALL do so at most 10 times in
 one call. After that, a refused move SHALL fail the call with `Error::CommandFailed` with
 `send_error` 7, and `Play` SHALL NOT be sent. A move with another error SHALL NOT be sent
@@ -137,6 +142,10 @@ again.
 #### Scenario: A move fails with another nested error
 - **WHEN** a caller gives `start` 3 and the device answers the move with the nested send error 10
 - **THEN** the move is not sent again, and the call fails with `Error::CommandFailed` with `send_error` 10
+
+#### Scenario: The nested send error 7 with a handler status
+- **WHEN** a caller gives `start` 3 and the device answers the move with handler status 2 and the nested send error 7
+- **THEN** the move is not sent again, and the call fails with `Error::CommandFailed` with `send_error` 7 and `handler_status` 2
 
 #### Scenario: The move is always refused
 - **WHEN** a caller gives `start` 3 and the device refuses each move with the nested send error 7

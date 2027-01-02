@@ -28,7 +28,10 @@
 //! `info` (print all now playing fields), `device_info` (print the MRP device info),
 //! `outputs=<uid>,...` (set the output devices), `languages` (list with tags), `audio=<tag>`,
 //! `subtitles=<tag>` (for example `sv`), `subtitles_off`, `captions` (the captions toggle),
-//! `queue`, `play_item=<n>` (number from `queue`), `chapters`, `next_chapter`, `previous_chapter`,
+//! `queue`, `play_item=<n>` (number from `queue`),
+//! `music=<start>,<album id>,<song id>,...` (plays Apple Music songs from the song with the index
+//! `start`; the album id 0 means no album),
+//! `chapters`, `next_chapter`, `previous_chapter`,
 //! `siri=<file.caf>` (ask Siri with 16 kHz mono Opus audio), `siri_pcm=<file.wav>` (ask Siri with
 //! 16-bit 16 kHz mono PCM, feature `opus`), `siri_mrp_pcm=<file.wav>` (the same over MRP).
 //! `watch` prints changes until the connection ends or Ctrl+C.
@@ -269,6 +272,8 @@ async fn run_value(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std::error
             .await?;
     } else if let Some(v) = value("play_item=") {
         play_item(tv, v.parse()?).await?;
+    } else if let Some(v) = value("music=") {
+        play_music(tv, v).await?;
     } else if let Some(v) = value("audio=") {
         enable_language(tv, false, v).await?;
     } else if let Some(v) = value("subtitles=") {
@@ -346,6 +351,35 @@ async fn run_input_value(tv: &AppleTv, command: &str) -> Result<(), Box<dyn std:
     } else {
         return Err(format!("unknown command {command}").into());
     }
+    Ok(())
+}
+
+/// Plays Apple Music songs. `list` is `<start>,<album id>,<song id>,...`;
+/// the album id 0 means no album. Prints the time and the result of the
+/// call, and the title after 3 s.
+async fn play_music(tv: &AppleTv, list: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let numbers = list
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<Vec<u64>, _>>()?;
+    let [start, album, ids @ ..] = &numbers[..] else {
+        return Err("expected <start>,<album id>,<song id>,...".into());
+    };
+    let mut songs = mrp::AppleMusicSongs::new(ids);
+    songs.album = (*album != 0).then_some(*album);
+    songs.start = usize::try_from(*start)?;
+    let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+    let begin = std::time::Instant::now();
+    let result = tv.play_apple_music_songs(&songs).await;
+    println!(
+        "play_apple_music_songs at {:.3}: {} songs, start {start}, {:.1} s, {result:?}",
+        at.as_secs_f64(),
+        ids.len(),
+        begin.elapsed().as_secs_f64()
+    );
+    result?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    println!("after:  {:?}", details(tv, |_| true).await?.title);
     Ok(())
 }
 

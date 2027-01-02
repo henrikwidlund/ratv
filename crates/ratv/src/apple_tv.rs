@@ -439,7 +439,7 @@ impl Scrubs {
 /// |---------|----------|
 /// | keys | Companion, else MRP |
 /// | play, pause, play/pause, next, previous, skip, fast forward, rewind | MRP, else Companion |
-/// | seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, artwork, volume state, mute | MRP |
+/// | seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, Apple Music songs, artwork, volume state, mute | MRP |
 /// | now playing | MRP, with Companion merged in, else Companion |
 /// | volume | MRP, else Companion |
 /// | power, apps, accounts, text input (`text`, `text_field`, `set_text`, `append_text`, `delete_text`, `clear_text`), swipe, swipe by direction, tap, captions toggle | Companion |
@@ -1765,6 +1765,25 @@ impl AppleTv {
     pub async fn play_queue_item(&self, index: usize) -> Result<(), Error> {
         self.paused.end();
         self.need_mrp()?.play_queue_item(index).await
+    }
+
+    /// Replaces the queue of the Music app with Apple Music catalog songs
+    /// and plays the song `songs.songs[songs.start]`. Needs MRP.
+    ///
+    /// See [`mrp::Client::play_apple_music_songs`] for the steps, the
+    /// errors and the state of the device after a failed step.
+    ///
+    /// The song list and the start index are checked first, so they fail
+    /// with [`Error::InvalidArgument`] also without MRP. The command list
+    /// of the active app is not checked: the Music app gets the commands,
+    /// also when another app is the active one.
+    pub async fn play_apple_music_songs(
+        &self,
+        songs: &mrp::AppleMusicSongs<'_>,
+    ) -> Result<(), Error> {
+        songs.check()?;
+        self.paused.end();
+        self.need_mrp()?.play_apple_music_songs(songs).await
     }
 
     /// Sets the volume, 0.0 to 1.0. Fails with [`Error::VolumeNotAvailable`] if MRP

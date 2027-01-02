@@ -134,6 +134,29 @@ that is sent again while another app plays; whether a move can have no effect al
 between the moves (14 runs had none); the exact limit of one move; whether the limit depends
 on the list; whether the device lists commands for the Music app while it is not the active app.
 
+Device test of the call, the same Apple TV 4K (AppleTV18,1, build 24K330), 2027-01-02. Each
+call was sent with the command `music=` of the example `remote`, on a new connection. The test
+compared the title that the device reported 3 s after the call with the title of the start
+song, and the maintainer listened.
+
+- The album of 12 songs with its album id: `start` 0, 5 and 11 played the start song. After
+  `start` 5, `previous` sent two times reached song 4: each `previous` moved one song back.
+- Another app played a video, `start` 5 of 12: the start song played, the video was paused.
+- The Music app paused, `start` 5 of 12: 10 of 10 runs played the start song. The calls took
+  0.3 s.
+- 100 songs without an album id, `start` 60, another app played a video before each run: 5 of
+  5 runs played the start song. The calls took 1.5 s to 1.9 s.
+- 500 songs without an album id: `start` 0 (1.7 s), `start` 100 (1.1 s) and `start` 499 (5 of
+  5 runs, 3.8 s to 4.1 s) played the start song.
+- 5 songs of several albums without an album id: `start` 0 and 3 played the start song.
+- One song id that is not valid (1): the call failed with `Error::CommandFailed` with
+  `handler_status` 2.
+- A song id that is valid followed by one that is not (1): the call returned `Ok` and the
+  valid song played. Not checked: what the device did with the second entry.
+
+No call played a wrong song. Not checked: how many moves were refused and sent again; the log
+level of the test did not show it.
+
 ## Goals / Non-Goals
 
 **Goals:**
@@ -193,13 +216,14 @@ on the list; whether the device lists commands for the Music app while it is not
   499 waits 2.7 s, and 3.0 s with the one refused move that the device usually had.
   Alternative: no wait. Rejected: the wrong song plays and the call returns `Ok`.
   Alternative: a limit of 50 for `start`, one move. Rejected by the maintainer.
-- **A refused move is sent again.** When the answer to a move has the nested send error
-  `InvalidOptions`, the call sends the same move again after the same wait of 300 ms, at most
+- **A refused move is sent again.** When the answer to a move has send error 0, handler
+  status 0 and the nested send error `InvalidOptions`, the call sends the same move again after the same wait of 300 ms, at most
   10 times in one call. The device refused some moves in the first second after
   `SetPlaybackQueue` and took them 0.3 s later.
 - **The commands of this call read the nested send error.** An answer with a nested
   `commandResult.sendError` that is not 0 fails with `Error::CommandFailed`, with that value
-  in `send_error`. Decided by the maintainer on 2027-01-02: only the commands of this call do
+  in `send_error` when the answer has no send error of its own. Decided by the maintainer on
+  2027-01-02: only the commands of this call do
   so. The other playback calls keep their rule (`playback-control`, "MRP command results
   become errors"): their nested value was not tested on a device.
 - **Each step names the Music app.** All commands of the call carry a player path with only
@@ -366,7 +390,15 @@ Verification:
 - Tests against the fake MRP device, which gets a way to answer a given command with a send
   error, a chosen handler status or a nested send error, for a chosen number of answers:
   `crates/ratv/tests/mrp.rs` for each scenario of the `playback-control` delta,
-  `crates/ratv/tests/both.rs` for the `AppleTv` call and the handle without MRP.
+  `crates/ratv/tests/both.rs` for the `AppleTv` call and the handle without MRP. These tests
+  run in real time: the fake device uses real sockets, and a paused clock jumps to the next
+  timer at each wait for a socket. They check that a later move comes at least 300 ms after
+  the move before it.
+- Unit tests of the move plan in `crates/ratv/src/mrp.rs` (no clock and no socket): the exact
+  wait before each move, a refused move, the limit of 10 more tries and the shared limit.
+  Unit tests there also cover the scenarios "An answer with its own send error and a nested
+  one" and "The nested send error 7 with a handler status", which have no test with the fake
+  device.
 - No fuzz target: no parser changes. No allocation test: not a hot path.
 - Feature sets: the default set and the CI feature loop. The call needs the feature `mrp`.
 - Test with a real Apple TV, each run approved by the maintainer, with the new command of the
@@ -379,8 +411,8 @@ caller that does not use them gets the behavior of today.
 ## Open Questions
 
 None is open. The device runs of 2027-01-01 and 2027-01-02 (Context, "Device facts for the
-start index") gave these answers. They were run with the probe, not with the call, so the
-device test of the call repeats them:
+start index") gave these answers. They were run with the probe, not with the call. The device
+test of the call repeated the cases on 2027-01-02 (Context, "Device test of the call"):
 
 1. Do the steps of a start index work when each is sent right after the answer of the step
    before, on one connection? Yes while the Music app plays. While it is paused, or another

@@ -373,6 +373,9 @@ message is for.
 - The task builds the path at connect and once per read, before it sends the now playing value,
   and only when the active player changed.
 - Its lock and the outbox lock are never held together.
+- The commands of `play_apple_music_songs` do not use this path. Each of them carries its own
+  player path that names only the Music app (`com.apple.TVMusic`), because another app can be
+  the active one. A message with its own player path is sent as it is.
 
 #### A connect that fails
 

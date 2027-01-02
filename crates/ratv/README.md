@@ -13,6 +13,7 @@ What you can do:
 - List and launch apps, open a URL, list and switch user accounts.
 - Read and change the text of the focused text field.
 - Control playback, and read now playing and the play queue.
+- Play given Apple Music songs in the Music app.
 - Read and set volume and mute. List the AirPlay output devices.
 - Send Siri voice input.
 
@@ -354,6 +355,20 @@ async fn connect_mrp(
   supports.
 - `NowPlaying::up_next` is the play queue of the player.
   `play_queue_item` plays an item from it.
+- `play_apple_music_songs` replaces the queue of the Music app with songs
+  of the Apple Music catalog and plays one of them. `mrp::AppleMusicSongs`
+  holds the song ids (at most 500), the album id if all songs are from one
+  album, and the index of the song to start with. The ids are the numbers
+  in `music.apple.com` links and in the answers of the iTunes lookup.
+  - The Music app plays in the background. Launch `com.apple.TVMusic` to
+    show it.
+  - A start index above 0 takes more steps: the call moves to the song in
+    steps of at most 50 songs, 300 ms apart.
+  - When a step fails, the later steps are not sent and the queue is not
+    set back. A list with one song id that the TV does not know fails
+    with `Error::CommandFailed` with `handler_status` 2, and the old queue
+    of the Music app is gone. The rustdoc of the call has the state of the TV
+    after each failure.
 
 Apps decide which commands they support:
 
@@ -529,7 +544,7 @@ Each method uses the protocol that supports it:
 |-----------------------------------------------------------------------------------------------------------------------|-----------------------------------------------|
 | keys                                                                                                                  | Companion, else MRP                           |
 | play, pause, play/pause, next, previous, skip, fast forward, rewind                                                   | MRP, else Companion                           |
-| seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, artwork, volume state, mute             | MRP                                           |
+| seek, stop, shuffle, repeat, speed, rating, like, languages, chapters, queue, Apple Music songs, artwork, volume state, mute | MRP                                           |
 | now playing                                                                                                           | MRP, with Companion merged in, else Companion |
 | volume                                                                                                                | MRP, else Companion                           |
 | power, apps, accounts, text input (read, set, append, delete, clear), swipe, swipe by direction, tap, captions toggle | Companion                                     |
@@ -695,7 +710,7 @@ The iPhone remote can also do these over Companion. ratv does not do them:
   items as watched. This list is not the play queue in
   `NowPlaying::up_next`.
 - Read the Top Shelf items of the app in focus.
-- Play a given movie, show or song.
+- Play a given movie or show.
 - Game controller input.
 - Find My Remote (find the Siri Remote).
 

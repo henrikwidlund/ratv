@@ -123,6 +123,11 @@ struct Log {
     /// Commands that fail with handler status 404, without a command list.
     /// Checked before `late_commands`.
     not_supported: Vec<i32>,
+    /// Answers with an error to chosen commands. Checked before the other
+    /// command flags.
+    command_faults: Vec<CommandFault>,
+    /// When each command came. Same order as `commands`.
+    command_times: Vec<Instant>,
     /// How the client closed the control, event and data connections.
     closes: ClientCloses,
     /// `WWW-Authenticate` value of the 401 answer to a SETUP without
@@ -371,6 +376,175 @@ impl VolumeAnswer {
         };
         Some(mrp(&P::default(), id, code))
     }
+}
+
+/// The error in an answer of the fake device to a command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CommandError {
+    /// The send error of the answer.
+    Send(i32),
+    /// The handler status of the answer.
+    Handler(i32),
+    /// The send error of the `commandResult` field. The send error and the
+    /// handler status of the answer are 0.
+    Nested(i32),
+}
+
+impl CommandError {
+    /// The answer with this error.
+    fn result(self) -> proto::SendCommandResultMessage {
+        let mut result = proto::SendCommandResultMessage {
+            send_error: Some(0),
+            handler_return_status: Some(0),
+            ..Default::default()
+        };
+        match self {
+            Self::Send(error) => result.send_error = Some(error),
+            Self::Handler(status) => result.handler_return_status = Some(status),
+            Self::Nested(error) => {
+                result.command_result = Some(proto::SendCommandResult {
+                    send_error: Some(error),
+                    ..Default::default()
+                });
+            }
+        }
+        result
+    }
+}
+
+/// Answers of the fake device to `command` that carry `error`: the next
+/// `skip` answers are left as they are, the `answers` after them carry the
+/// error. The first fault of a command that has `answers` left is used.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CommandFault {
+    command: Command,
+    error: CommandError,
+    skip: usize,
+    answers: usize,
+}
+
+impl CommandFault {
+    /// The next `answers` answers to `command` carry `error`.
+    const fn new(command: Command, error: CommandError, answers: usize) -> Self {
+        Self {
+            command,
+            error,
+            skip: 0,
+            answers,
+        }
+    }
+}
+
+/// A field of a protobuf message with no `.proto` type.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Field<'a> {
+    Int(u64),
+    Bytes(&'a [u8]),
+    Double(f64),
+}
+
+/// The fields of the encoded message `buf`, in order.
+fn fields(mut buf: &[u8]) -> Vec<(u32, Field<'_>)> {
+    use prost::encoding::{WireType, decode_key, decode_varint};
+
+    let mut out = Vec::new();
+    while !buf.is_empty() {
+        let (field, wire) = decode_key(&mut buf).unwrap();
+        let value = match wire {
+            WireType::Varint => Field::Int(decode_varint(&mut buf).unwrap()),
+            WireType::LengthDelimited => {
+                let len = usize::try_from(decode_varint(&mut buf).unwrap()).unwrap();
+                let (data, rest) = buf.split_at(len);
+                buf = rest;
+                Field::Bytes(data)
+            }
+            WireType::SixtyFourBit => {
+                let (data, rest) = buf.split_at(8);
+                buf = rest;
+                Field::Double(f64::from_le_bytes(data.try_into().unwrap()))
+            }
+            other => panic!("wire type {other:?}"),
+        };
+        out.push((field, value));
+    }
+    out
+}
+
+/// The values of the queue data of a `SetPlaybackQueue` command.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct MusicQueue {
+    /// `PQip`: the device starts playback.
+    play: bool,
+    album: Option<u64>,
+    songs: Vec<u64>,
+}
+
+/// Decodes the queue data of `msg`. Fails unless it has the form that the
+/// Music app takes: the plist keys, and a track list with the section and
+/// the fixed fields, and no other field.
+fn music_queue(msg: &proto::SendCommandMessage) -> MusicQueue {
+    let options = msg.options.as_ref().unwrap();
+    let data = options.system_app_playback_queue_data.as_ref().unwrap();
+    let plist = bplist::decode(data).unwrap();
+    let keys: Vec<&str> = plist.as_dict().unwrap().iter().map(|(k, _)| &**k).collect();
+    assert_eq!(keys, ["PQty", "PQci", "PQcd", "PQfn", "PQri", "PQip"]);
+    let text = |key| plist.get(key).unwrap().as_str().unwrap();
+    assert_eq!(plist.get("PQty").unwrap().as_i64(), Some(7));
+    assert_eq!(text("PQci"), "com.apple.music.playbackqueue.tracklist");
+    assert_eq!(text("PQfn"), "library");
+    assert_eq!(plist.get("PQri").unwrap().as_i64(), Some(0));
+    let play = plist.get("PQip").unwrap().as_bool().unwrap();
+
+    // No field 1: it would hold an account, a device id and a token.
+    let list = fields(plist.get("PQcd").unwrap().as_bytes().unwrap());
+    let [(2, Field::Bytes(section)), fixed @ ..] = &list[..] else {
+        panic!("{list:?}");
+    };
+    let expected = [
+        (4, Field::Int(0)),
+        (5, Field::Int(1)),
+        (6, Field::Int(1)),
+        (7, Field::Double(4.0)),
+    ];
+    assert_eq!(fixed, expected);
+
+    let section = fields(section);
+    let [(1, Field::Int(1)), entries @ .., (4, Field::Bytes(b"library"))] = &section[..] else {
+        panic!("{section:?}");
+    };
+    let (mut album, mut songs) = (None, Vec::new());
+    for (index, entry) in entries.iter().enumerate() {
+        match *entry {
+            (2, Field::Bytes(data)) if index == 0 => {
+                let [(1, Field::Int(1)), (2, Field::Int(id))] = fields(data)[..] else {
+                    panic!("{section:?}");
+                };
+                album = Some(id);
+            }
+            (3, Field::Bytes(data)) => {
+                let [(1, Field::Int(1)), (2, Field::Bytes(ids)), (3, Field::Int(0))] =
+                    fields(data)[..]
+                else {
+                    panic!("{section:?}");
+                };
+                let ids = fields(ids);
+                let [_, (3, Field::Int(song)), ..] = ids[..] else {
+                    panic!("{ids:?}");
+                };
+                let expected = [
+                    (1, Field::Int(1)),
+                    (3, Field::Int(song)),
+                    (4, Field::Int(song)),
+                    (5, Field::Int(0)),
+                    (6, Field::Int(0)),
+                ];
+                assert_eq!(ids, expected);
+                songs.push(song);
+            }
+            _ => panic!("{section:?}"),
+        }
+    }
+    MusicQueue { play, album, songs }
 }
 
 /// Where the fake device leaves out the current item.
@@ -910,7 +1084,18 @@ fn command_reply(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> O
     let cmd = c.command?;
     let mut l = log.lock().unwrap();
     l.commands.push(cmd);
+    l.command_times.push(Instant::now());
     l.command_messages.push(c.clone());
+    let mut faults = l.command_faults.iter_mut();
+    let fault = faults.find(|f| f.command as i32 == cmd && f.answers > 0);
+    let fault = fault.and_then(|f| {
+        if f.skip > 0 {
+            f.skip -= 1;
+            return None;
+        }
+        f.answers -= 1;
+        Some(f.error)
+    });
     if let Some(o) = c.options {
         l.seeks.extend(o.playback_position);
         l.language_options.extend(o.language_option);
@@ -919,6 +1104,9 @@ fn command_reply(env: &Envelope, id: Option<&str>, log: &Arc<Watched<Log>>) -> O
     let not_supported = l.not_supported.contains(&cmd);
     let odd = l.odd_command_reply;
     drop(l);
+    if let Some(error) = fault {
+        return Some(mrp(&error.result(), id, 0));
+    }
     if odd {
         return Some(mrp(&proto::GetVolumeResultMessage::default(), id, 0));
     }

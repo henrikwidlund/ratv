@@ -83,6 +83,158 @@ const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(10);
 /// [`ClientOptions::state_wait`](crate::ClientOptions::state_wait).
 const FIRST_VALUE_WAIT: Duration = Duration::from_millis(500);
 
+/// The largest number of songs of [`Client::play_apple_music_songs`]. A
+/// choice of the library, not a limit of the device.
+pub const MAX_QUEUE_SONGS: usize = 500;
+/// Most songs that one `PlayItemInPlaybackQueue` of
+/// [`Client::play_apple_music_songs`] moves. The device took a move of 90
+/// songs and refused one of 100.
+const MAX_MOVE: i32 = 50;
+/// Wait before each move of [`Client::play_apple_music_songs`] after the
+/// first. The device takes moves with no time between them, but some of
+/// them then have no effect.
+const MOVE_GAP: Duration = Duration::from_millis(300);
+/// Most times that one [`Client::play_apple_music_songs`] call sends a
+/// refused move again.
+const MAX_MOVE_RETRIES: u32 = 10;
+
+/// Apple Music catalog songs for [`Client::play_apple_music_songs`].
+///
+/// ```
+/// use ratv::mrp::AppleMusicSongs;
+///
+/// // An album from its third song.
+/// let ids = [1_440_935_808, 1_440_935_809, 1_440_935_810];
+/// let mut songs = AppleMusicSongs::new(&ids);
+/// songs.album = Some(1_440_935_467);
+/// songs.start = 2;
+/// ```
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct AppleMusicSongs<'a> {
+    /// The song ids, in play order: at least one and at most
+    /// [`MAX_QUEUE_SONGS`].
+    pub songs: &'a [u64],
+    /// The album id, if all songs are from one album.
+    pub album: Option<u64>,
+    /// The index in `songs` of the song to start with.
+    pub start: usize,
+}
+
+impl<'a> AppleMusicSongs<'a> {
+    /// The songs with no album id, from the first song.
+    #[must_use]
+    pub const fn new(songs: &'a [u64]) -> Self {
+        Self {
+            songs,
+            album: None,
+            start: 0,
+        }
+    }
+
+    /// Checks the song list, then the start index.
+    pub(crate) const fn check(&self) -> Result<(), Error> {
+        if self.songs.is_empty() || self.songs.len() > MAX_QUEUE_SONGS {
+            return Err(Error::InvalidArgument(Argument::Songs));
+        }
+        if self.start >= self.songs.len() {
+            return Err(Error::InvalidArgument(Argument::StartIndex));
+        }
+        Ok(())
+    }
+}
+
+/// The error values of the answer to a command. All are 0 for an answer
+/// that is no command result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CommandAnswer {
+    send_error: i32,
+    handler_status: i32,
+    /// The send error of the `commandResult` field.
+    nested_send_error: i32,
+}
+
+impl CommandAnswer {
+    /// Fails if the send error or the handler status is not 0. With
+    /// `nested`, a nested send error also fails, and it is the send error
+    /// of the error when the answer has no send error of its own.
+    const fn check(self, nested: bool) -> Result<(), Error> {
+        let send_error = if nested && self.send_error == 0 {
+            self.nested_send_error
+        } else {
+            self.send_error
+        };
+        if send_error == 0 && self.handler_status == 0 {
+            Ok(())
+        } else {
+            Err(Error::CommandFailed {
+                send_error,
+                handler_status: self.handler_status,
+            })
+        }
+    }
+
+    /// True if the answer has no send error of its own, the handler status
+    /// 0 and the nested send error `InvalidOptions`. A
+    /// `PlayItemInPlaybackQueue` that comes too soon after
+    /// `SetPlaybackQueue` is answered like this.
+    const fn is_refused(self) -> bool {
+        self.send_error == 0
+            && self.handler_status == 0
+            && self.nested_send_error == proto::send_error::Enum::InvalidOptions as i32
+    }
+}
+
+/// The `PlayItemInPlaybackQueue` moves of one
+/// [`Client::play_apple_music_songs`] call to its start song.
+///
+/// One move is at most [`MAX_MOVE`] songs. The first move is sent at once,
+/// each later one [`MOVE_GAP`] after the answer of the one before. A
+/// refused move is sent again, at most [`MAX_MOVE_RETRIES`] times in all.
+#[derive(Debug)]
+struct Moves {
+    /// Songs between the current item and the start song.
+    left: i32,
+    /// Refused moves that were sent again.
+    retries: u32,
+    /// True after the first move.
+    sent: bool,
+}
+
+impl Moves {
+    /// The moves to the song with the index `start`.
+    const fn new(start: i32) -> Self {
+        Self {
+            left: start,
+            retries: 0,
+            sent: false,
+        }
+    }
+
+    /// The wait before the next move and its queue offset. `None` when the
+    /// current item is the start song.
+    fn next(&mut self) -> Option<(Duration, i32)> {
+        if self.left <= 0 {
+            return None;
+        }
+        let wait = if self.sent { MOVE_GAP } else { Duration::ZERO };
+        self.sent = true;
+        Some((wait, self.left.min(MAX_MOVE)))
+    }
+
+    /// Takes the answer to the move with the queue offset `offset`. Fails
+    /// if the move failed and is not sent again.
+    fn answered(&mut self, offset: i32, answer: CommandAnswer) -> Result<(), Error> {
+        if answer.is_refused() && self.retries < MAX_MOVE_RETRIES {
+            self.retries += 1;
+        } else {
+            answer.check(true)?;
+            self.left -= offset;
+        }
+        Ok(())
+    }
+}
+
 /// Voice packets kept until the device records: 30 s.
 const MAX_PENDING: usize = 1500;
 /// Bytes that encoded voice packets share: about 1.4 s of audio at the
@@ -1528,23 +1680,40 @@ impl Client {
 
     /// Sends a command with the options and the player path that iOS sends:
     /// a new `commandID`, `sendOptions` 0 and the path of the active player.
-    async fn run_command(&self, mut msg: proto::SendCommandMessage) -> Result<(), Error> {
+    /// A `sendOptions` value and a player path that `msg` has are kept.
+    /// The send error of the `commandResult` field of the answer is not
+    /// read.
+    async fn run_command(&self, msg: proto::SendCommandMessage) -> Result<(), Error> {
+        self.command_answer(msg).await?.check(false)
+    }
+
+    /// Sends a command of [`play_apple_music_songs`](Self::play_apple_music_songs),
+    /// as [`run_command`](Self::run_command) does. A send error in the
+    /// `commandResult` field of the answer also fails.
+    async fn run_music_command(&self, msg: proto::SendCommandMessage) -> Result<(), Error> {
+        self.command_answer(msg).await?.check(true)
+    }
+
+    /// Sends a command, see [`run_command`](Self::run_command), and returns
+    /// the error values of its answer.
+    async fn command_answer(
+        &self,
+        mut msg: proto::SendCommandMessage,
+    ) -> Result<CommandAnswer, Error> {
         messages::resolve_command(&mut msg, new_uuid().as_str());
         let env = self.request_with_path(&msg).await?;
         let Ok(result) = env.payload::<proto::SendCommandResultMessage>() else {
             tracing::debug!(parent: &self.inner.span, kind = env.kind(), "command reply without a result");
-            return Ok(());
+            return Ok(CommandAnswer::default());
         };
-        let send_error = result.send_error.unwrap_or(0);
-        let handler_status = result.handler_return_status.unwrap_or(0);
-        if send_error == 0 && handler_status == 0 {
-            Ok(())
-        } else {
-            Err(Error::CommandFailed {
-                send_error,
-                handler_status,
-            })
-        }
+        Ok(CommandAnswer {
+            send_error: result.send_error.unwrap_or(0),
+            handler_status: result.handler_return_status.unwrap_or(0),
+            nested_send_error: result
+                .command_result
+                .and_then(|r| r.send_error)
+                .unwrap_or(0),
+        })
     }
 
     /// Requests the image of the current item in about this size in pixels.
@@ -1680,6 +1849,101 @@ impl Client {
     pub async fn play_queue_item(&self, index: usize) -> Result<(), Error> {
         let offset = i32::try_from(index).map_or(i32::MAX, |i| i.saturating_add(1));
         self.run_command(messages::play_queue_offset(offset)).await
+    }
+
+    /// Replaces the queue of the Music app with these Apple Music catalog
+    /// songs and plays the song `songs.songs[songs.start]`.
+    ///
+    /// The ids are the numbers in `music.apple.com` links (the album id is
+    /// the last part of the path, the song id is the value of `i`) and in
+    /// the answers of the public iTunes lookup. Set
+    /// [`album`](AppleMusicSongs::album) only when all songs are from that
+    /// album. The device needs an Apple Music subscription, as far as
+    /// known. Songs that are only in the library of a user, playlists and
+    /// radio stations cannot be played.
+    ///
+    /// The Music app does not come to the front: it plays in the
+    /// background, and another app that plays is paused. To show the Music
+    /// app, launch `com.apple.TVMusic` over Companion.
+    ///
+    /// # Steps
+    ///
+    /// Each step is sent after the answer of the step before, and each
+    /// names the Music app, also when another app is the active one:
+    ///
+    /// 1. `PrepareForSetQueue`.
+    /// 2. `SetPlaybackQueue` with all songs. With `start` 0 the device starts the first song, and
+    ///    the call ends here.
+    /// 3. `PlayItemInPlaybackQueue` moves to the start song, each of at most 50 songs. The call
+    ///    waits 300 ms before each move after the first. The device sometimes refuses a move that
+    ///    comes soon after step 2. A refused move is sent again after 300 ms, at most 10 times in
+    ///    one call. So the waits of one call add up to at most 5.7 s; the time of the answers comes
+    ///    on top.
+    /// 4. `Play`.
+    ///
+    /// The full list is in the queue also with a start index, so "previous"
+    /// reaches the songs before the start song.
+    ///
+    /// Send no other playback command to the Music app until the call
+    /// returns: it would come between the steps.
+    ///
+    /// # Errors
+    ///
+    /// An empty list and a list of more than [`MAX_QUEUE_SONGS`] songs fail
+    /// with [`Error::InvalidArgument`] with [`Argument::Songs`], and a
+    /// `start` that is not in the list with [`Argument::StartIndex`]. The
+    /// list is checked first. Nothing is sent then. The ids are not
+    /// checked.
+    ///
+    /// A step that the device does not run fails with
+    /// [`Error::CommandFailed`], and the later steps are not sent. For
+    /// these steps, a send error that is only in the `commandResult` field
+    /// of the answer also counts; it is then the `send_error` of the
+    /// error. The queue is not set back. The state of the device then:
+    ///
+    /// - Step 1 fails: what the device did is not known.
+    /// - Step 2 fails: the Music app has stopped and its old queue is gone. A list with one song id
+    ///   that the device does not know gives `handler_status` 2. A list with a known id and then an
+    ///   unknown one gave no error.
+    /// - A move fails: the new queue is set and the Music app is paused on the first song, or on a
+    ///   song before the start song when an earlier move worked. A move that is still refused after
+    ///   the last try gives `send_error` 7.
+    /// - Step 4 fails: the Music app is paused on the start song.
+    ///
+    /// Each step can also fail as [`request`](Self::request) does. After
+    /// [`Error::NoAnswer`] the step may still have run.
+    /// [`Error::is_not_sent`] is about the failing step only: the steps
+    /// before it were sent. If the returned future is dropped, the steps
+    /// that were sent stay in effect.
+    ///
+    /// # Not known
+    ///
+    /// The call was tested on an Apple TV 4K with tvOS 27.3.1. Not
+    /// tested: a device right after a restart, the Music app when its
+    /// process does not run, an account without Apple Music, and an album
+    /// id that does not match the songs.
+    pub async fn play_apple_music_songs(&self, songs: &AppleMusicSongs<'_>) -> Result<(), Error> {
+        songs.check()?;
+        let play = songs.start == 0;
+        self.run_music_command(messages::prepare_for_set_queue())
+            .await?;
+        let queue = messages::set_music_queue(songs.songs, songs.album, play);
+        self.run_music_command(queue).await?;
+        if play {
+            return Ok(());
+        }
+        // The check keeps `start` below `MAX_QUEUE_SONGS`.
+        let start = i32::try_from(songs.start).unwrap_or(i32::MAX);
+        let mut moves = Moves::new(start);
+        while let Some((wait, offset)) = moves.next() {
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+            let msg = messages::for_music(messages::play_queue_offset(offset));
+            moves.answered(offset, self.command_answer(msg).await?)?;
+        }
+        let play = messages::for_music(messages::command(Command::Play));
+        self.run_music_command(play).await
     }
 
     /// Sets the volume, 0.0 to 1.0, of one output device. UIDs are in [`Volume::outputs`].
@@ -2364,6 +2628,211 @@ mod tests {
         }
         refill_voice(&mut other, Bytes::from_static(b"y"), 1280);
         assert_eq!(other, messages::voice_input(Bytes::from_static(b"y"), 1280));
+    }
+
+    /// An answer with only the nested send error `error`.
+    const fn nested(error: i32) -> CommandAnswer {
+        CommandAnswer {
+            send_error: 0,
+            handler_status: 0,
+            nested_send_error: error,
+        }
+    }
+
+    /// Runs the moves to the song `start`. The answers to the moves are
+    /// `answers`, then answers without an error. Returns the result, and
+    /// the queue offset of each move with the sum of the waits before it
+    /// in milliseconds.
+    fn moves(start: i32, answers: &[CommandAnswer]) -> (Result<(), Error>, Vec<(i32, u128)>) {
+        let mut answers = answers.iter().copied();
+        let mut moves = Moves::new(start);
+        let (mut sent, mut time) = (Vec::new(), Duration::ZERO);
+        while let Some((wait, offset)) = moves.next() {
+            time += wait;
+            sent.push((offset, time.as_millis()));
+            if let Err(err) = moves.answered(offset, answers.next().unwrap_or_default()) {
+                return (Err(err), sent);
+            }
+        }
+        (Ok(()), sent)
+    }
+
+    /// The moves add up to the start index. One move is at most 50 songs.
+    /// The first move is sent at once, each later one 300 ms after the
+    /// answer of the one before.
+    #[test]
+    fn moves_are_300_ms_apart() {
+        let (result, sent) = moves(2, &[]);
+        assert!(result.is_ok());
+        assert_eq!(sent, [(2, 0)]);
+        let (result, sent) = moves(5, &[]);
+        assert!(result.is_ok());
+        assert_eq!(sent, [(5, 0)]);
+        let (result, sent) = moves(50, &[]);
+        assert!(result.is_ok());
+        assert_eq!(sent, [(50, 0)]);
+        let (result, sent) = moves(60, &[]);
+        assert!(result.is_ok());
+        assert_eq!(sent, [(50, 0), (10, 300)]);
+        let (result, sent) = moves(100, &[]);
+        assert!(result.is_ok());
+        assert_eq!(sent, [(50, 0), (50, 300)]);
+        let (result, sent) = moves(499, &[]);
+        assert!(result.is_ok());
+        let mut expected: Vec<_> = (0..9).map(|i| (50, i * 300)).collect();
+        expected.push((49, 2700));
+        assert_eq!(sent, expected);
+        // No move for the first song.
+        assert_eq!(moves(0, &[]).1, []);
+    }
+
+    /// A move with the nested send error 7 is sent again after 300 ms, at
+    /// most 10 times in one call. A move with another error is not.
+    #[test]
+    fn refused_move_is_sent_again() {
+        let failed = |result: Result<(), Error>| match result {
+            Err(Error::CommandFailed {
+                send_error,
+                handler_status,
+            }) => (send_error, handler_status),
+            other => panic!("{other:?}"),
+        };
+
+        let (result, sent) = moves(3, &[nested(7)]);
+        assert!(result.is_ok());
+        assert_eq!(sent, [(3, 0), (3, 300)]);
+
+        // The refused second move, as on the device.
+        let (result, sent) = moves(60, &[nested(0), nested(7)]);
+        assert!(result.is_ok());
+        assert_eq!(sent, [(50, 0), (10, 300), (10, 600)]);
+
+        // Always refused: the first try and 10 more.
+        let (result, sent) = moves(3, &[nested(7); 12]);
+        assert_eq!(failed(result), (7, 0));
+        let expected: Vec<_> = (0..11).map(|i| (3, i * 300)).collect();
+        assert_eq!(sent, expected);
+
+        // The moves of one call share the limit: 6 more tries for the
+        // first move, 4 for the second.
+        let mut answers = [nested(7); 12];
+        answers[6] = nested(0);
+        let (result, sent) = moves(60, &answers);
+        assert_eq!(failed(result), (7, 0));
+        let mut expected: Vec<_> = (0..7).map(|i| (50, i * 300)).collect();
+        expected.extend((7..12).map(|i| (10, i * 300)));
+        assert_eq!(sent, expected);
+
+        // Another nested error.
+        let (result, sent) = moves(60, &[nested(10)]);
+        assert_eq!(failed(result), (10, 0));
+        assert_eq!(sent, [(50, 0)]);
+        // A send error of the answer itself, also with the value 7.
+        let own = CommandAnswer {
+            send_error: 7,
+            handler_status: 0,
+            nested_send_error: 7,
+        };
+        let (result, sent) = moves(3, &[own]);
+        assert_eq!(failed(result), (7, 0));
+        assert_eq!(sent.len(), 1);
+        // A handler status.
+        let status = CommandAnswer {
+            send_error: 0,
+            handler_status: 404,
+            nested_send_error: 0,
+        };
+        let (result, sent) = moves(3, &[status]);
+        assert_eq!(failed(result), (0, 404));
+        assert_eq!(sent.len(), 1);
+        // The nested send error 7 with a handler status.
+        let both = CommandAnswer {
+            send_error: 0,
+            handler_status: 2,
+            nested_send_error: 7,
+        };
+        let (result, sent) = moves(3, &[both]);
+        assert_eq!(failed(result), (7, 2));
+        assert_eq!(sent.len(), 1);
+    }
+
+    /// The nested send error counts only when it is asked for, and the
+    /// send error of the answer comes first.
+    #[test]
+    fn command_answer_check() {
+        assert!(CommandAnswer::default().check(true).is_ok());
+        assert!(nested(7).check(false).is_ok());
+        assert!(matches!(
+            nested(7).check(true),
+            Err(Error::CommandFailed {
+                send_error: 7,
+                handler_status: 0
+            })
+        ));
+        let both = CommandAnswer {
+            send_error: 1,
+            handler_status: 2,
+            nested_send_error: 7,
+        };
+        for with_nested in [false, true] {
+            assert!(matches!(
+                both.check(with_nested),
+                Err(Error::CommandFailed {
+                    send_error: 1,
+                    handler_status: 2
+                })
+            ));
+        }
+        let own = CommandAnswer {
+            send_error: 1,
+            handler_status: 0,
+            nested_send_error: 7,
+        };
+        assert!(matches!(
+            own.check(true),
+            Err(Error::CommandFailed {
+                send_error: 1,
+                handler_status: 0
+            })
+        ));
+        // The handler status of the answer stays.
+        let with_status = CommandAnswer {
+            send_error: 0,
+            handler_status: 2,
+            nested_send_error: 7,
+        };
+        assert!(matches!(
+            with_status.check(true),
+            Err(Error::CommandFailed {
+                send_error: 7,
+                handler_status: 2
+            })
+        ));
+        assert!(nested(7).is_refused());
+        assert!(!nested(10).is_refused());
+        assert!(!both.is_refused());
+        assert!(!with_status.is_refused());
+    }
+
+    #[test]
+    fn apple_music_songs_check() {
+        let ids = [1; MAX_QUEUE_SONGS + 1];
+        let songs = |count, start| {
+            let mut songs = AppleMusicSongs::new(&ids[..count]);
+            songs.start = start;
+            songs.check()
+        };
+        assert!(songs(1, 0).is_ok());
+        assert!(songs(MAX_QUEUE_SONGS, MAX_QUEUE_SONGS - 1).is_ok());
+        let argument = |result| match result {
+            Err(Error::InvalidArgument(argument)) => argument,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(argument(songs(0, 0)), Argument::Songs);
+        // The song list is checked first.
+        assert_eq!(argument(songs(MAX_QUEUE_SONGS + 1, 600)), Argument::Songs);
+        assert_eq!(argument(songs(3, 3)), Argument::StartIndex);
+        assert_eq!(argument(songs(3, usize::MAX)), Argument::StartIndex);
     }
 
     /// After a long write, one feedback request is sent, not a burst.

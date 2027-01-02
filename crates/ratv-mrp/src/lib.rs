@@ -24,6 +24,7 @@ mod envelope;
 mod error;
 pub mod hid;
 pub mod messages;
+mod music_queue;
 mod player;
 #[cfg(feature = "opus")]
 mod voice;

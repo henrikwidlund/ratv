@@ -353,6 +353,106 @@ mod mrp_device {
                 assert_eq!(log.buttons, []);
             }
 
+            /// `play_apple_music_songs` goes to MRP. It changes the item,
+            /// so it ends the chain of seeks while paused: the next skip
+            /// starts from the report. The fake MRP device does not change
+            /// its position of 100 s.
+            #[tokio::test]
+            async fn apple_music_songs_use_mrp_and_end_paused_skip_chain() {
+                use ratv::mrp::{AppleMusicSongs, PlaybackState};
+
+                fn assert_send<T: Send>(_: &T) {}
+
+                let device = mrp::start_device().await;
+                device.log.lock().unwrap().paused = true;
+                let comp_log = companion::Fake::new(companion::Log {
+                    paused: true,
+                    ..companion::Log::default()
+                });
+                let comp_addr = listen(mrp::controller(), comp_log.clone()).await;
+                let endpoints = Endpoints::new(
+                    Some(comp_addr),
+                    Some(format!("127.0.0.1:{}", device.port).parse().unwrap()),
+                );
+                let tv = AppleTv::connect(&endpoints, &mrp::credentials(), &mrp::options())
+                    .await
+                    .unwrap();
+                let mut np = tv.now_playing();
+                let paused = np.wait_for(|n| n.state == Some(PlaybackState::Paused));
+                tokio::time::timeout(mrp::WAIT_LIMIT, paused)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                tv.skip(10.0).await.unwrap();
+                tv.skip(10.0).await.unwrap();
+                let mut songs = AppleMusicSongs::new(&[11, 12, 13]);
+                songs.album = Some(10);
+                songs.start = 1;
+                // A host can run the call in a task of its own.
+                let call = tv.play_apple_music_songs(&songs);
+                assert_send(&call);
+                call.await.unwrap();
+                tv.skip(10.0).await.unwrap();
+                tv.close().await.unwrap();
+                assert_graceful(&device.log, &comp_log).await;
+                let seek = Command::SeekToPlaybackPosition;
+                let commands = [
+                    seek,
+                    seek,
+                    Command::PrepareForSetQueue,
+                    Command::SetPlaybackQueue,
+                    Command::PlayItemInPlaybackQueue,
+                    Command::Play,
+                    seek,
+                ];
+                assert_sent(&device.log, &comp_log, &commands, &[], &[]);
+                let log = device.log.lock().unwrap();
+                assert_eq!(log.seeks, [110.0, 120.0, 110.0]);
+                let expected = mrp::MusicQueue {
+                    play: false,
+                    album: Some(10),
+                    songs: vec![11, 12, 13],
+                };
+                assert_eq!(mrp::music_queue(&log.command_messages[3]), expected);
+                let moved = log.command_messages[4].options.as_ref().unwrap();
+                assert_eq!(moved.playback_queue_offset, Some(1));
+            }
+
+            /// `play_apple_music_songs` needs MRP. On a handle with only
+            /// Companion it fails, and Companion gets nothing. The song
+            /// list is checked before the protocol.
+            #[tokio::test]
+            async fn apple_music_songs_without_mrp_fail() {
+                use ratv::mrp::AppleMusicSongs;
+                use ratv::{Argument, Error, Protocol};
+
+                let comp_log = companion::Fake::default();
+                let comp_addr = listen(mrp::controller(), comp_log.clone()).await;
+                let endpoints = Endpoints::new(Some(comp_addr), None);
+                let tv = AppleTv::connect(&endpoints, &mrp::credentials(), &mrp::options())
+                    .await
+                    .unwrap();
+                let one = AppleMusicSongs::new(&[11]);
+                let err = tv.play_apple_music_songs(&one).await.unwrap_err();
+                assert!(matches!(err, Error::NotConnected(Protocol::Mrp)), "{err}");
+                let none = AppleMusicSongs::new(&[]);
+                let err = tv.play_apple_music_songs(&none).await.unwrap_err();
+                assert!(
+                    matches!(err, Error::InvalidArgument(Argument::Songs)),
+                    "{err}"
+                );
+                let mut late = AppleMusicSongs::new(&[11]);
+                late.start = 1;
+                let err = tv.play_apple_music_songs(&late).await.unwrap_err();
+                assert!(
+                    matches!(err, Error::InvalidArgument(Argument::StartIndex)),
+                    "{err}"
+                );
+                tv.close().await.unwrap();
+                comp_log.assert_closes(1).await;
+                companion::assert_sent(&comp_log, &[], &[]);
+            }
+
             /// A handle with only MRP.
             async fn connect_mrp_only() -> (mrp::Fake, AppleTv) {
                 let device = mrp::start_device().await;

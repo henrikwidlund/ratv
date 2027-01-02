@@ -27,6 +27,7 @@ over AirPlay 2. HDMI-CEC lets the Apple TV control a TV or receiver over the HDM
   - [Play/pause while nothing plays](#playpause-while-nothing-plays)
   - [Playback speed](#playback-speed)
   - [Shuffle and repeat](#shuffle-and-repeat)
+  - [Apple Music songs](#apple-music-songs)
 
 ## Tested
 
@@ -65,6 +66,12 @@ Apple TV 4K (AppleTV18,1) with tvOS 27.3.1, with "Require Password" on in the Ai
   one after the other, the next connect with a password got the AirPlay status 453. For this
   error `Error::is_password_locked` is true. How long the lock lasts is not known. In one test it
   was gone about 12 minutes later, after "Require Password" was turned off and on.
+
+Apple TV 4K (AppleTV18,1) with tvOS 27.3.1:
+
+- `play_apple_music_songs` with lists of 1 to 500 songs, with and without an album id, from
+  the first song, from a song in the list and from the last song, while the Music app played,
+  while it was paused and while another app played.
 
 Apple TV 4K (AppleTV18,1) with tvOS 27.3.1, "Allow Access" in the AirPlay settings:
 
@@ -250,3 +257,33 @@ chapter start when the app does not list the command.
 
 - `AppleTv` fails with `Error::NotListed` when the app sends a command list
   without the command. Without a command list, they are sent.
+
+### Apple Music songs
+
+`play_apple_music_songs` sets the queue of the Music app and moves to the start song in steps
+of at most 50 songs, 300 ms apart. It sends a refused move again. The reasons are below. All of
+it was seen on an Apple TV 4K (AppleTV18,1) with tvOS 27.3.1. The facts about single moves
+come from a test tool that sent the messages of the call; the call itself then played the right
+song in each of 28 runs.
+
+- The Music app stays in the background. An app that plays is paused and stays on the screen.
+- A list with one song id that the device does not know fails with handler status 2. The Music
+  app then stops and its old queue is gone. A list with a known id and then an unknown one gave
+  no error, and the known song played.
+- Lists of 1 to 500 songs worked, with and without an album id, also songs of two albums
+  without an album id.
+- A move (`PlayItemInPlaybackQueue`) counts from the current item. One move of 90 songs worked,
+  one of 100 songs was refused.
+- Moves with no time between them got answers with no error, but some of them had no effect,
+  so the wrong song played. With 300 ms between the moves, each of 14 runs ended on the start
+  song.
+- A move right after `SetPlaybackQueue` is sometimes refused, mostly while the Music app is
+  paused or another app plays. The same move worked when it was sent again.
+- A refused move has send error 0 and handler status 0. Only the send error inside the
+  `commandResult` field of the answer is set, to 7 (`InvalidOptions`).
+- After a start index, "previous" reaches the songs before the start song.
+- Calls with one move took 0.3 s to 0.4 s. A call with `start` 499 in a list of 500 songs took
+  about 4 s.
+
+Not tested: a device right after a restart, the Music app when its process does not run, an
+account without Apple Music, and an album id that does not match the songs.

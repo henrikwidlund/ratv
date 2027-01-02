@@ -34,6 +34,10 @@ pub enum Argument {
     Password,
     /// The size of an MRP message: more than 4 MiB after encoding.
     MessageSize,
+    /// A song list that is empty or has too many songs.
+    Songs,
+    /// A start index that is not in the song list.
+    StartIndex,
 }
 
 impl Argument {
@@ -57,6 +61,8 @@ impl Argument {
             Self::Pin => "PIN",
             Self::Password => "password",
             Self::MessageSize => "message size",
+            Self::Songs => "songs",
+            Self::StartIndex => "start index",
         }
     }
 }
@@ -107,8 +113,9 @@ pub enum Error {
     NoEndpoints,
     /// A value is outside its range, for example a volume of NaN, an option
     /// of a connect or pairing call is not valid, a PIN is not only digits,
-    /// a pairing password is empty, text is not a MAC address, or an MRP
-    /// message is over 4 MiB after encoding.
+    /// a pairing password is empty, text is not a MAC address, an MRP
+    /// message is over 4 MiB after encoding, a song list is empty or too
+    /// long, or a start index is not in the song list.
     #[error("invalid {0}")]
     InvalidArgument(Argument),
     /// The app's command list does not have this command. For
@@ -839,6 +846,8 @@ mod tests {
             (Argument::Pin, "invalid PIN"),
             (Argument::Password, "invalid password"),
             (Argument::MessageSize, "invalid message size"),
+            (Argument::Songs, "invalid songs"),
+            (Argument::StartIndex, "invalid start index"),
         ];
         for (argument, text) in texts {
             assert_eq!(Error::InvalidArgument(argument).to_string(), text);

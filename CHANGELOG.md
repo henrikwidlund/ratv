@@ -166,6 +166,24 @@ breaks code written against an earlier commit of the repository. "At commit
 - Audio and subtitle languages: turn on and off, turn off subtitles.
 - Play queue (`NowPlaying::up_next`): read the items after the current one
   and play one with `play_queue_item`.
+- `play_apple_music_songs` on `mrp::Client` and `AppleTv` replaces the
+  queue of the Music app with songs of the Apple Music catalog and plays
+  one of them. `mrp::AppleMusicSongs` holds the song ids (at most
+  `mrp::MAX_QUEUE_SONGS`, 500), an album id and the index of the song to
+  start with.
+  - The Music app plays in the background, also when another app is on
+    the screen.
+  - A start index above 0 is reached with moves of at most 50 songs,
+    300 ms apart. A move that the device refuses is sent again, at most
+    10 times in one call.
+  - A song list that is empty or too long fails with
+    `Error::InvalidArgument(Argument::Songs)`, a start index that is not
+    in the list with `Argument::StartIndex`. A step that the device does
+    not run fails with `Error::CommandFailed` (`handler_status` 2 for a
+    list with one song id that the device does not know); the later steps are not sent.
+  - `ratv-mrp`: `messages::prepare_for_set_queue`,
+    `messages::set_music_queue` and `messages::for_music` build the
+    commands.
 - Output devices: list (`Volume::outputs`), set, add and remove, and set
   their volume.
 - Apps: list, launch, open a URL. Accounts: list and switch.
