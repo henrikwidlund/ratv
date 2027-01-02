@@ -64,7 +64,7 @@ code runs while the token is set.
 The publish job SHALL get its crates.io token from trusted publishing in the GitHub environment
 `release`, and SHALL publish the crates in dependency order with `--locked`. Trusted publishing
 works only for a crate that is already on crates.io. So the first version of each crate is
-published by hand, outside the workflow, as CONTRIBUTING ("Setup for the first release")
+published by hand, outside the workflow, as `docs/release.md` ("Setup for the first release")
 describes.
 
 #### Scenario: Normal release
