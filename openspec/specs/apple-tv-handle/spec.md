@@ -470,3 +470,15 @@ and a closed Companion connection SHALL NOT move the call to MRP. What it sends 
 #### Scenario: The merged value has no caption state
 - **WHEN** both protocols are open, MRP and Companion report different titles, Companion reported captions off, and `toggle_captions` is called
 - **THEN** the device gets `ToggleCaptions` with `CaptionsEnabled` "YES", and the call does not fail with `Error::CaptionsUnknown`
+
+### Requirement: play_apple_music_songs uses MRP only
+`AppleTv::play_apple_music_songs` SHALL use MRP only. The argument checks of the call SHALL come
+before the check for an MRP client. The behavior of the call is in `playback-control`.
+
+#### Scenario: Handle without MRP
+- **WHEN** a handle has only Companion and `play_apple_music_songs` is called with one song and `start` 0
+- **THEN** the call fails with `Error::NotConnected(Protocol::Mrp)`
+
+#### Scenario: Empty list on a handle without MRP
+- **WHEN** a handle has only Companion and `play_apple_music_songs` is called with no songs
+- **THEN** the call fails with `Error::InvalidArgument(Argument::Songs)`

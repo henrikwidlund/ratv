@@ -57,7 +57,7 @@ archived, add its row to the tables here and update the count.
 | --- | --- |
 | [keys-and-touch](specs/keys-and-touch/spec.md) | Remote control keys and touch input, and the release of each pressed key and each touch |
 | [device-services](specs/device-services/spec.md) | The Companion services: power, apps, user accounts and text input, and the flags of the current app and screen |
-| [playback-control](specs/playback-control/spec.md) | Playback calls that follow the commands that the app says it supports |
+| [playback-control](specs/playback-control/spec.md) | Playback calls that follow the commands that the app says it supports, and the call that plays Apple Music songs |
 | [volume-and-outputs](specs/volume-and-outputs/spec.md) | Volume, mute and the AirPlay output devices |
 | [siri-voice-input](specs/siri-voice-input/spec.md) | Hold Siri, send recorded voice and release it |
 

@@ -100,9 +100,9 @@ of the connect options is empty, text is not a MAC address, or an MRP message is
 ### Requirement: Argument names the value that is not valid
 `Error::InvalidArgument` SHALL name the argument with one `Argument` value: `Volume`, `Position`,
 `Seconds`, `Rate`, `Rating`, `PacketSize`, `Timeout`, `ConnectTimeout`, `StallTimeout`,
-`WriteTimeout`, `Name`, `MacAddress`, `Pin`, `Password` or `MessageSize`. The error text SHALL be
-`invalid ` followed by `Argument::as_str`, which is lowercase except for `MAC` and `PIN`.
-`Argument` SHALL be `#[non_exhaustive]`.
+`WriteTimeout`, `Name`, `MacAddress`, `Pin`, `Password`, `MessageSize`, `Songs` or `StartIndex`.
+The error text SHALL be `invalid ` followed by `Argument::as_str`, which is lowercase except for
+`MAC` and `PIN`. `Argument` SHALL be `#[non_exhaustive]`.
 
 #### Scenario: Packet size text
 - **WHEN** a Siri packet is too large
@@ -115,6 +115,14 @@ of the connect options is empty, text is not a MAC address, or an MRP message is
 #### Scenario: Password text
 - **WHEN** a pairing password is empty
 - **THEN** the error text is `invalid password`
+
+#### Scenario: Songs text
+- **WHEN** a song list is empty
+- **THEN** the error text is `invalid songs`
+
+#### Scenario: Start index text
+- **WHEN** a start index is not in the song list
+- **THEN** the error text is `invalid start index`
 
 ### Requirement: Protocol has a display name
 `Protocol` SHALL display as `Companion` or `MRP`. The text of `Error::NotConnected` SHALL be the
