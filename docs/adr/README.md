@@ -143,8 +143,9 @@ Each ADR is in at least one topic. "(superseded)" marks an ADR that a later ADR 
   [0028](0028-dual-license-mit-or-apache-2-0.md),
   [0029](0029-ship-the-bunatv-license-with-ratv-mrp.md),
   [0031](0031-releases-come-from-tags.md),
-  [0043](0043-provenance-is-attested-in-its-own-job.md).
-  Read 0031, then 0043. The release steps are in [CONTRIBUTING.md](../../CONTRIBUTING.md#release).
+  [0043](0043-provenance-is-attested-in-its-own-job.md),
+  [0053](0053-the-release-steps-are-in-docs-release-md.md).
+  Read 0031, then 0043 and 0053, which each replaced a part of it. The release steps are in [docs/release.md](../release.md).
 
 ### By number
 
@@ -188,11 +189,11 @@ The `Status` column uses these forms:
 | [0028](0028-dual-license-mit-or-apache-2-0.md) | Dual license MIT or Apache-2.0, and allowed dependency licenses | Accepted |
 | [0029](0029-ship-the-bunatv-license-with-ratv-mrp.md) | Ship the bunatv license with ratv-mrp | Accepted |
 | [0030](0030-every-feature-set-is-checked-in-ci.md) | Every feature set is checked in CI | Superseded by [0034](0034-every-feature-set-is-checked-in-ci-discovery-sets-included.md) |
-| [0031](0031-releases-come-from-tags.md) | Releases come from tags; git only until the first release | Accepted; part superseded by [0043](0043-provenance-is-attested-in-its-own-job.md) |
+| [0031](0031-releases-come-from-tags.md) | Releases come from tags; git only until the first release | Accepted; part superseded by [0043](0043-provenance-is-attested-in-its-own-job.md) and [0053](0053-the-release-steps-are-in-docs-release-md.md) |
 | [0032](0032-tests-wait-for-events-with-one-limit.md) | Tests wait for events, with one limit | Accepted |
 | [0033](0033-a-pressed-key-is-always-released-no-release-without-a-press.md) | A pressed key is always released, and no release without a press | Accepted; supersedes [0021](0021-a-pressed-key-is-always-released.md) |
 | [0034](0034-every-feature-set-is-checked-in-ci-discovery-sets-included.md) | Every feature set is checked in CI, discovery sets included | Accepted; supersedes [0030](0030-every-feature-set-is-checked-in-ci.md) |
-| [0035](0035-ci-builds-the-docs-as-docs-rs-does.md) | CI builds the docs as docs.rs does | Accepted |
+| [0035](0035-ci-builds-the-docs-as-docs-rs-does.md) | CI builds the docs as docs.rs does | Accepted; part superseded by [0053](0053-the-release-steps-are-in-docs-release-md.md) |
 | [0036](0036-personal-data-stays-out-of-logs-and-debug.md) | Personal data and secrets stay out of logs and Debug output | Accepted; supersedes [0012](0012-personal-data-and-secrets-stay-out-of-logs.md) |
 | [0037](0037-performance-first-every-allocation-test-checks-the-effect.md) | Performance first; every allocation test checks the effect | Accepted; supersedes [0025](0025-performance-first-allocations-are-measured.md) |
 | [0038](0038-a-skip-while-paused-is-a-seek.md) | A skip while paused is sent as a seek | Accepted |
@@ -210,3 +211,4 @@ The `Status` column uses these forms:
 | [0050](0050-the-reach-of-a-fuzz-check-is-proved-with-five-runs.md) | The reach of a fuzz check is proved with five runs | Accepted; supersedes part of [0049](0049-a-fuzz-target-builds-what-a-short-run-does-not-find.md) |
 | [0051](0051-the-readme-is-for-users-device-and-protocol-notes-have-their-own-files.md) | The README is for users; device notes and protocol notes have their own files | Accepted; supersedes [0017](0017-readme-for-users-architecture-for-contributors.md) |
 | [0052](0052-playing-given-apple-music-songs-is-in-scope.md) | Playing given Apple Music songs is in scope | Accepted; supersedes part of [0018](0018-scope-is-a-remote-control-with-a-display.md) |
+| [0053](0053-the-release-steps-are-in-docs-release-md.md) | The release steps are in docs/release.md | Accepted; supersedes part of [0031](0031-releases-come-from-tags.md) and part of [0035](0035-ci-builds-the-docs-as-docs-rs-does.md) |
