@@ -39,7 +39,8 @@ Also read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
   belongs in them: rustdoc, `crates/ratv/README.md`, the READMEs of the other crates,
   `docs/ARCHITECTURE.md`, `docs/device-notes.md`, `docs/protocol-notes.md`,
   `docs/mrp-virtual-touch.md` and each other doc that the change makes wrong (for example
-  `CONTRIBUTING.md` when a check changes). ADRs and `openspec/specs/` have their own rules
+  `CONTRIBUTING.md` when a check changes, or [docs/release.md](docs/release.md) when a release
+  step or `release.yml` changes). ADRs and `openspec/specs/` have their own rules
   ([docs/workflow.md](docs/workflow.md)).
   [ADR 0051](docs/adr/0051-the-readme-is-for-users-device-and-protocol-notes-have-their-own-files.md)
   says what the README, the notes files and `docs/ARCHITECTURE.md` hold.
