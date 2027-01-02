@@ -1904,7 +1904,8 @@ impl Client {
     /// - Step 1 fails: what the device did is not known.
     /// - Step 2 fails: the Music app has stopped and its old queue is gone. A list with one song id
     ///   that the device does not know gives `handler_status` 2. A list with a known id and then an
-    ///   unknown one gave no error.
+    ///   unknown one gave no error. With a user of the device who has no Apple Music subscription,
+    ///   this step gave `handler_status` 104.
     /// - A move fails: the new queue is set and the Music app is paused on the first song, or on a
     ///   song before the start song when an earlier move worked. A move that is still refused after
     ///   the last try gives `send_error` 7.
@@ -1918,10 +1919,10 @@ impl Client {
     ///
     /// # Not known
     ///
-    /// The call was tested on an Apple TV 4K with tvOS 27.3.1. Not
-    /// tested: a device right after a restart, the Music app when its
-    /// process does not run, an account without Apple Music, and an album
-    /// id that does not match the songs.
+    /// The call was tested on an Apple TV 4K with tvOS 27.3.1, also right
+    /// after a restart and while the Music app did not run. The device
+    /// did not check the album id: the songs also played with the id of
+    /// another album. Not tested: other tvOS versions.
     pub async fn play_apple_music_songs(&self, songs: &AppleMusicSongs<'_>) -> Result<(), Error> {
         songs.check()?;
         let play = songs.start == 0;

@@ -284,6 +284,13 @@ song in each of 28 runs.
 - After a start index, "previous" reaches the songs before the start song.
 - Calls with one move took 0.3 s to 0.4 s. A call with `start` 499 in a list of 500 songs took
   about 4 s.
+- With a user of the TV who has no Apple Music subscription, `SetPlaybackQueue` fails with
+  handler status 104 (2 of 2 calls). `PrepareForSetQueue` before it had no error.
+- The device does not check the album id. With the id of another album, and with an id that is
+  not valid, the songs played from the start song.
+- The call works while the Music app does not run, also as the first call after a restart of
+  the TV. `SetPlaybackQueue` then took 1.6 s to 1.8 s, and the first move was refused once and
+  worked when the call sent it again (2 of 2 calls with a start index). A call with `start` 0
+  after the Music app was closed took 0.3 s.
 
-Not tested: a device right after a restart, the Music app when its process does not run, an
-account without Apple Music, and an album id that does not match the songs.
+Not tested: other tvOS versions.
