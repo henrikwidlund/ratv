@@ -1646,14 +1646,14 @@ impl Client {
     /// saw. It can be newer: then the command goes to the player that is
     /// active now, as a command without a path does.
     pub async fn command(&self, command: Command) -> Result<(), Error> {
-        self.run_command(messages::command(command)).await
+        self.run_command(&mut messages::command(command)).await
     }
 
     /// Seeks to `position` seconds. A position that is not finite gives
     /// [`Error::InvalidArgument`].
     pub async fn seek(&self, position: f64) -> Result<(), Error> {
         let position = crate::finite(position, Argument::Position)?;
-        self.run_command(messages::seek(position)).await
+        self.run_command(&mut messages::seek(position)).await
     }
 
     /// Skips `seconds` forward, or backward if negative. A value that is not
@@ -1665,17 +1665,17 @@ impl Client {
         )]
         let seconds = seconds as f32;
         crate::finite(f64::from(seconds), Argument::Seconds)?;
-        self.run_command(messages::skip(seconds)).await
+        self.run_command(&mut messages::skip(seconds)).await
     }
 
     /// Sets the shuffle mode.
     pub async fn set_shuffle(&self, mode: ShuffleMode) -> Result<(), Error> {
-        self.run_command(messages::shuffle(mode)).await
+        self.run_command(&mut messages::shuffle(mode)).await
     }
 
     /// Sets the repeat mode.
     pub async fn set_repeat(&self, mode: RepeatMode) -> Result<(), Error> {
-        self.run_command(messages::repeat(mode)).await
+        self.run_command(&mut messages::repeat(mode)).await
     }
 
     /// Sends a command with the options and the player path that iOS sends:
@@ -1683,25 +1683,29 @@ impl Client {
     /// A `sendOptions` value and a player path that `msg` has are kept.
     /// The send error of the `commandResult` field of the answer is not
     /// read.
-    async fn run_command(&self, msg: proto::SendCommandMessage) -> Result<(), Error> {
+    ///
+    /// `msg` is a reference, so that the future of the caller holds the
+    /// message once.
+    async fn run_command(&self, msg: &mut proto::SendCommandMessage) -> Result<(), Error> {
         self.command_answer(msg).await?.check(false)
     }
 
     /// Sends a command of [`play_apple_music_songs`](Self::play_apple_music_songs),
     /// as [`run_command`](Self::run_command) does. A send error in the
     /// `commandResult` field of the answer also fails.
-    async fn run_music_command(&self, msg: proto::SendCommandMessage) -> Result<(), Error> {
+    async fn run_music_command(&self, msg: &mut proto::SendCommandMessage) -> Result<(), Error> {
         self.command_answer(msg).await?.check(true)
     }
 
     /// Sends a command, see [`run_command`](Self::run_command), and returns
-    /// the error values of its answer.
+    /// the error values of its answer. Sets the options in `msg`, so use a
+    /// new message for each send.
     async fn command_answer(
         &self,
-        mut msg: proto::SendCommandMessage,
+        msg: &mut proto::SendCommandMessage,
     ) -> Result<CommandAnswer, Error> {
-        messages::resolve_command(&mut msg, new_uuid().as_str());
-        let env = self.request_with_path(&msg).await?;
+        messages::resolve_command(msg, new_uuid().as_str());
+        let env = self.request_with_path(msg).await?;
         let Ok(result) = env.payload::<proto::SendCommandResultMessage>() else {
             tracing::debug!(parent: &self.inner.span, kind = env.kind(), "command reply without a result");
             return Ok(CommandAnswer::default());
@@ -1800,55 +1804,59 @@ impl Client {
             .borrow()
             .listed_rate(rate)
             .ok_or(Error::NotListed(Command::ChangePlaybackRate))?;
-        self.run_command(messages::playback_rate(rate)).await
+        self.run_command(&mut messages::playback_rate(rate)).await
     }
 
     /// Rates the current item. The range is in [`NowPlaying::rating_range`].
     /// A rating that is not finite gives [`Error::InvalidArgument`].
     pub async fn set_rating(&self, rating: f32) -> Result<(), Error> {
         crate::finite(f64::from(rating), Argument::Rating)?;
-        self.run_command(messages::rate_track(rating)).await
+        self.run_command(&mut messages::rate_track(rating)).await
     }
 
     /// Likes the current item, or removes the like. See [`NowPlaying::liked`].
     pub async fn set_liked(&self, liked: bool) -> Result<(), Error> {
-        self.run_command(messages::like_track(liked)).await
+        self.run_command(&mut messages::like_track(liked)).await
     }
 
     /// Dislikes the current item, or removes the dislike. See [`NowPlaying::disliked`].
     pub async fn set_disliked(&self, disliked: bool) -> Result<(), Error> {
-        self.run_command(messages::dislike_track(disliked)).await
+        self.run_command(&mut messages::dislike_track(disliked))
+            .await
     }
 
     /// Turns on an audio or subtitle language from [`NowPlaying::audio_languages`]
     /// or [`NowPlaying::subtitle_languages`].
     pub async fn enable_language(&self, option: &LanguageOption) -> Result<(), Error> {
-        self.run_command(messages::enable_language(option)).await
+        self.run_command(&mut messages::enable_language(option))
+            .await
     }
 
     /// Turns off a language. To turn off subtitles, use [`disable_subtitles`](Self::disable_subtitles),
     /// which also works when subtitles are automatic.
     pub async fn disable_language(&self, option: &LanguageOption) -> Result<(), Error> {
-        self.run_command(messages::disable_language(option)).await
+        self.run_command(&mut messages::disable_language(option))
+            .await
     }
 
     /// Turns off subtitles.
     pub async fn disable_subtitles(&self) -> Result<(), Error> {
         // With only the type, the device can show another subtitle track instead.
-        let msg = {
+        let mut msg = {
             let np = self.inner.now_playing.borrow();
             match np.subtitle_language.as_ref() {
                 Some(o) if !np.subtitles_auto() => messages::disable_language(o),
                 _ => messages::disable_subtitles(),
             }
         };
-        self.run_command(msg).await
+        self.run_command(&mut msg).await
     }
 
     /// Plays `NowPlaying::up_next[index]`.
     pub async fn play_queue_item(&self, index: usize) -> Result<(), Error> {
         let offset = i32::try_from(index).map_or(i32::MAX, |i| i.saturating_add(1));
-        self.run_command(messages::play_queue_offset(offset)).await
+        self.run_command(&mut messages::play_queue_offset(offset))
+            .await
     }
 
     /// Replaces the queue of the Music app with these Apple Music catalog
@@ -1926,10 +1934,14 @@ impl Client {
     pub async fn play_apple_music_songs(&self, songs: &AppleMusicSongs<'_>) -> Result<(), Error> {
         songs.check()?;
         let play = songs.start == 0;
-        self.run_music_command(messages::prepare_for_set_queue())
+        self.run_music_command(&mut messages::prepare_for_set_queue())
             .await?;
-        let queue = messages::set_music_queue(songs.songs, songs.album, play);
-        self.run_music_command(queue).await?;
+        self.run_music_command(&mut messages::set_music_queue(
+            songs.songs,
+            songs.album,
+            play,
+        ))
+        .await?;
         if play {
             return Ok(());
         }
@@ -1940,11 +1952,11 @@ impl Client {
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
-            let msg = messages::for_music(messages::play_queue_offset(offset));
-            moves.answered(offset, self.command_answer(msg).await?)?;
+            let mut msg = messages::for_music(messages::play_queue_offset(offset));
+            moves.answered(offset, self.command_answer(&mut msg).await?)?;
         }
-        let play = messages::for_music(messages::command(Command::Play));
-        self.run_music_command(play).await
+        let mut play = messages::for_music(messages::command(Command::Play));
+        self.run_music_command(&mut play).await
     }
 
     /// Sets the volume, 0.0 to 1.0, of one output device. UIDs are in [`Volume::outputs`].
